@@ -1,0 +1,2925 @@
+{
+  "environment": {
+    "date": "2026-11-27T11:46:22.914Z",
+    "revision": "86ce43b3907f3cd8af802a1d550457bc2c4984f6",
+    "ktvmTree": "1ca6b8e22e74cf818c31bfbc14e52fa3f3427c23",
+    "node": "v22.23.1",
+    "v8": "12.4.254.21-node.56",
+    "clang": "clang version 23.1.5 (Fedora 23.1.5-2.fc45)",
+    "os": "Linux 7.3.4-300.fc45.aarch64",
+    "arch": "arm64",
+    "cpu": "unknown",
+    "cpusAvailable": 8
+  },
+  "samples": 9,
+  "warmup": 3,
+  "batch": 4,
+  "workloads": [
+    {
+      "name": "add",
+      "entry": "lsb_add",
+      "lowerMs": 27.7413939999999,
+      "builds": {
+        "default": {
+          "optimizeMs": 56.1137940000001,
+          "validateMs": 4.48136999999997,
+          "wasmBuildAndInstantiateMs": 83.98110399999996,
+          "emitCMs": 6.574928999999884,
+          "clangO3Ms": 556.9746480000001,
+          "procedures": 1,
+          "kernels": 2,
+          "tableBytes": 4096,
+          "unfoldedCalls": 0,
+          "wasmBytes": 37869
+        },
+        "4KiB": {
+          "optimizeMs": 29.515325000000075,
+          "validateMs": 3.1887759999999616,
+          "wasmBuildAndInstantiateMs": 134.79572999999982,
+          "emitCMs": 2.3626020000001517,
+          "clangO3Ms": 406.9412520000001,
+          "procedures": 1,
+          "kernels": 2,
+          "tableBytes": 4096,
+          "unfoldedCalls": 0,
+          "wasmBytes": 37869
+        },
+        "noTables": {
+          "optimizeMs": 16.27188299999989,
+          "validateMs": 0.16025200000012774,
+          "wasmBuildAndInstantiateMs": 67.41946899999994,
+          "emitCMs": 1.1915100000001075,
+          "clangO3Ms": 460.5849410000001,
+          "procedures": 1,
+          "kernels": 2,
+          "tableBytes": 0,
+          "unfoldedCalls": 0,
+          "wasmBytes": 29429
+        },
+        "unfused": {
+          "optimizeMs": 9.4972029999999,
+          "validateMs": 0.5638800000001538,
+          "wasmBuildAndInstantiateMs": 130.9347399999997,
+          "emitCMs": 9.479369000000133,
+          "clangO3Ms": 476.2941530000003,
+          "procedures": 3,
+          "kernels": 0,
+          "tableBytes": 0,
+          "unfoldedCalls": 0,
+          "wasmBytes": 28885
+        }
+      },
+      "cases": [
+        {
+          "size": "64",
+          "inputBytes": 46,
+          "outputBytes": 24,
+          "profile": {
+            "allocations": {
+              "spawn": 1,
+              "demux": 1,
+              "const_unit": 1,
+              "wrap": 1,
+              "kernel": 1
+            },
+            "dispatches": {
+              "spawn": 1,
+              "kernel": 12,
+              "wrap": 1,
+              "const_unit": 1,
+              "demux": 1
+            },
+            "topSpawns": [
+              [
+                "@lsb_add_0",
+                1
+              ]
+            ],
+            "replay": [],
+            "steps": 48,
+            "peakActiveNodes": 4,
+            "peakBitDequeBytes": 144,
+            "splices": 2,
+            "spliceBitsCopied": 0,
+            "muxDemuxFusions": 0,
+            "tableLookups": 32,
+            "specRollbacks": 0,
+            "specUpstreamAborts": 0,
+            "specTailSplices": 0,
+            "afterSettlements": 0
+          },
+          "timings": {
+            "default": {
+              "wasmNs": [
+                15021.000000047025,
+                13239.750000025197,
+                15593.749999993634,
+                13374.999999996362,
+                13823.00000000214,
+                11770.999999953347,
+                16177.249999941523,
+                79083.74999999523,
+                14979.250000010325
+              ],
+              "counters": {
+                "steps": 42,
+                "peakActiveNodes": 4,
+                "peakBitDequeBytes": 144,
+                "tableLookups": 32,
+                "splices": 2,
+                "muxDemuxFusions": 0,
+                "specRollbacks": 0,
+                "specUpstreamAborts": 0,
+                "specTailSplices": 0,
+                "afterSettlements": 0
+              },
+              "native": {
+                "decodeNs": [
+                  687.5,
+                  676.75,
+                  646,
+                  645.75,
+                  646,
+                  656.25,
+                  854.25,
+                  646,
+                  635.5
+                ],
+                "evalNs": [
+                  687.25,
+                  656,
+                  604,
+                  604.25,
+                  604,
+                  593.75,
+                  1135.5,
+                  635.5,
+                  625
+                ],
+                "encodeNs": [
+                  125,
+                  125.25,
+                  125,
+                  125.25,
+                  125,
+                  114.5,
+                  333.5,
+                  125,
+                  125
+                ]
+              }
+            },
+            "4KiB": {
+              "wasmNs": [
+                13437.500000009095,
+                12468.750000039108,
+                15979.249999986678,
+                18229.50000007495,
+                11937.499999930878,
+                11208.500000066124,
+                11968.750000050932,
+                12552.249999998821,
+                12021.000000004278
+              ],
+              "counters": {
+                "steps": 42,
+                "peakActiveNodes": 4,
+                "peakBitDequeBytes": 144,
+                "tableLookups": 32,
+                "splices": 2,
+                "muxDemuxFusions": 0,
+                "specRollbacks": 0,
+                "specUpstreamAborts": 0,
+                "specTailSplices": 0,
+                "afterSettlements": 0
+              },
+              "native": {
+                "decodeNs": [
+                  729,
+                  646,
+                  646,
+                  645.75,
+                  750,
+                  646,
+                  822.5,
+                  854.5,
+                  792
+                ],
+                "evalNs": [
+                  708.5,
+                  614.5,
+                  614.5,
+                  698,
+                  635,
+                  604,
+                  625.25,
+                  749.75,
+                  802
+                ],
+                "encodeNs": [
+                  145.75,
+                  135.5,
+                  125,
+                  135.5,
+                  125,
+                  125,
+                  114.75,
+                  125,
+                  198
+                ]
+              }
+            },
+            "noTables": {
+              "wasmNs": [
+                17114.499999934196,
+                15208.499999971536,
+                18104.24999996485,
+                17729.25000000214,
+                17364.749999956075,
+                15093.750000005457,
+                38396.25000000524,
+                15500.250000059168,
+                17624.999999952706
+              ],
+              "counters": {
+                "steps": 145,
+                "peakActiveNodes": 4,
+                "peakBitDequeBytes": 144,
+                "tableLookups": 0,
+                "splices": 2,
+                "muxDemuxFusions": 0,
+                "specRollbacks": 0,
+                "specUpstreamAborts": 0,
+                "specTailSplices": 0,
+                "afterSettlements": 0
+              },
+              "native": {
+                "decodeNs": [
+                  656.5,
+                  656,
+                  656.5,
+                  667,
+                  677,
+                  667,
+                  666.25,
+                  656,
+                  635.5
+                ],
+                "evalNs": [
+                  708.25,
+                  687.75,
+                  697.75,
+                  697.75,
+                  760.25,
+                  676.5,
+                  698.25,
+                  708.75,
+                  718.5
+                ],
+                "encodeNs": [
+                  114.5,
+                  125,
+                  114.75,
+                  125,
+                  114.75,
+                  125,
+                  125,
+                  125,
+                  125
+                ]
+              }
+            },
+            "unfused": {
+              "wasmNs": [
+                412086.7499999576,
+                409951.2500000628,
+                385607.25000002095,
+                338867.4999999921,
+                368023.99999999127,
+                334763.2499999236,
+                322835.75000008114,
+                339961.0000000166,
+                354482.2499999327
+              ],
+              "counters": {
+                "steps": 3673,
+                "peakActiveNodes": 17,
+                "peakBitDequeBytes": 368,
+                "tableLookups": 0,
+                "splices": 1611,
+                "muxDemuxFusions": 321,
+                "specRollbacks": 0,
+                "specUpstreamAborts": 0,
+                "specTailSplices": 0,
+                "afterSettlements": 0
+              },
+              "native": {
+                "decodeNs": [
+                  666.75,
+                  656.25,
+                  677.5,
+                  645.75,
+                  676.5,
+                  656.25,
+                  666.75,
+                  677,
+                  666.75
+                ],
+                "evalNs": [
+                  71396.5,
+                  83740.5,
+                  71135.5,
+                  71042.5,
+                  76251,
+                  71167.5,
+                  71240.25,
+                  70886,
+                  70011
+                ],
+                "encodeNs": [
+                  146,
+                  176.75,
+                  125,
+                  146,
+                  145.75,
+                  135.25,
+                  156,
+                  156.5,
+                  156.25
+                ]
+              }
+            }
+          }
+        },
+        {
+          "size": "512",
+          "inputBytes": 270,
+          "outputBytes": 136,
+          "profile": {
+            "allocations": {
+              "spawn": 1,
+              "demux": 1,
+              "const_unit": 1,
+              "wrap": 1,
+              "kernel": 1
+            },
+            "dispatches": {
+              "spawn": 1,
+              "kernel": 19,
+              "wrap": 1,
+              "const_unit": 1,
+              "demux": 1
+            },
+            "topSpawns": [
+              [
+                "@lsb_add_0",
+                1
+              ]
+            ],
+            "replay": [],
+            "steps": 279,
+            "peakActiveNodes": 4,
+            "peakBitDequeBytes": 896,
+            "splices": 2,
+            "spliceBitsCopied": 0,
+            "muxDemuxFusions": 0,
+            "tableLookups": 256,
+            "specRollbacks": 0,
+            "specUpstreamAborts": 0,
+            "specTailSplices": 0,
+            "afterSettlements": 0
+          },
+          "timings": {
+            "default": {
+              "wasmNs": [
+                62667.25000000406,
+                60136.00000005681,
+                63448.2499999649,
+                65510.99999990129,
+                59583.7500000016,
+                62958.999999978005,
+                63042.24999996677,
+                67146.49999992162,
+                71188.00000000646
+              ],
+              "counters": {
+                "steps": 270,
+                "peakActiveNodes": 4,
+                "peakBitDequeBytes": 1024,
+                "tableLookups": 256,
+                "splices": 2,
+                "muxDemuxFusions": 0,
+                "specRollbacks": 0,
+                "specUpstreamAborts": 0,
+                "specTailSplices": 0,
+                "afterSettlements": 0
+              },
+              "native": {
+                "decodeNs": [
+                  4343.5,
+                  4291.25,
+                  4219,
+                  4197.75,
+                  4229,
+                  4218.75,
+                  4218.5,
+                  4177,
+                  4239.75
+                ],
+                "evalNs": [
+                  31948.25,
+                  4427.5,
+                  4343.75,
+                  4364.75,
+                  4323,
+                  4333.5,
+                  4312.5,
+                  4312.5,
+                  4322.75
+                ],
+                "encodeNs": [
+                  687.75,
+                  572.75,
+                  572.75,
+                  551.75,
+                  541.5,
+                  551.75,
+                  583.25,
+                  552.5,
+                  552.25
+                ]
+              }
+            },
+            "4KiB": {
+              "wasmNs": [
+                60417.25000000042,
+                59511.00000004317,
+                63115.00000003889,
+                60844.24999994553,
+                127511.49999996868,
+                71844.25000002648,
+                59802.500000046166,
+                61177.49999998523,
+                60750.50000004012
+              ],
+              "counters": {
+                "steps": 270,
+                "peakActiveNodes": 4,
+                "peakBitDequeBytes": 1024,
+                "tableLookups": 256,
+                "splices": 2,
+                "muxDemuxFusions": 0,
+                "specRollbacks": 0,
+                "specUpstreamAborts": 0,
+                "specTailSplices": 0,
+                "afterSettlements": 0
+              },
+              "native": {
+                "decodeNs": [
+                  4208.5,
+                  4177,
+                  4198,
+                  4146,
+                  4177,
+                  4146,
+                  4198.25,
+                  4156.5,
+                  4313
+                ],
+                "evalNs": [
+                  4354.25,
+                  4302.25,
+                  4302,
+                  4291.75,
+                  4385.5,
+                  4302,
+                  4353.75,
+                  4281.25,
+                  4708
+                ],
+                "encodeNs": [
+                  531,
+                  541.5,
+                  562.75,
+                  531,
+                  531.25,
+                  552.25,
+                  531.25,
+                  551.75,
+                  40760.75
+                ]
+              }
+            },
+            "noTables": {
+              "wasmNs": [
+                88667.24999995768,
+                83927.7499999298,
+                76573.49999999497,
+                104469.4999999365,
+                84302.7500000062,
+                75979.74999998769,
+                80021.50000004348,
+                76615.24999991799,
+                77584.00000000166
+              ],
+              "counters": {
+                "steps": 1083,
+                "peakActiveNodes": 4,
+                "peakBitDequeBytes": 1024,
+                "tableLookups": 0,
+                "splices": 2,
+                "muxDemuxFusions": 0,
+                "specRollbacks": 0,
+                "specUpstreamAborts": 0,
+                "specTailSplices": 0,
+                "afterSettlements": 0
+              },
+              "native": {
+                "decodeNs": [
+                  4198.25,
+                  4896,
+                  4801.75,
+                  4312.25,
+                  4229,
+                  4323,
+                  4281.25,
+                  4250.25,
+                  4208.25
+                ],
+                "evalNs": [
+                  4302,
+                  5281.25,
+                  5021,
+                  4333.5,
+                  56927.75,
+                  4375.25,
+                  4292,
+                  4229,
+                  4239.5
+                ],
+                "encodeNs": [
+                  583.25,
+                  770.75,
+                  698,
+                  635.25,
+                  656.25,
+                  614.25,
+                  625,
+                  594,
+                  572.75
+                ]
+              }
+            },
+            "unfused": {
+              "wasmNs": [
+                2474062.0000000037,
+                2517562.249999969,
+                2462457.7499999986,
+                2472947.4999999185,
+                2457707.750000054,
+                2484343.2500000517,
+                2471301.4999999814,
+                2462353.4999999492,
+                2490843.2500000116
+              ],
+              "counters": {
+                "steps": 29209,
+                "peakActiveNodes": 17,
+                "peakBitDequeBytes": 1152,
+                "tableLookups": 0,
+                "splices": 12811,
+                "muxDemuxFusions": 2561,
+                "specRollbacks": 0,
+                "specUpstreamAborts": 0,
+                "specTailSplices": 0,
+                "afterSettlements": 0
+              },
+              "native": {
+                "decodeNs": [
+                  4333.5,
+                  4458.5,
+                  8239.5,
+                  4260.5,
+                  4344.25,
+                  4302.75,
+                  4219,
+                  4312.25,
+                  4312.75
+                ],
+                "evalNs": [
+                  597609,
+                  599713.25,
+                  584598.5,
+                  592265,
+                  594921.25,
+                  584317.25,
+                  584973.5,
+                  585390.25,
+                  592411
+                ],
+                "encodeNs": [
+                  625.25,
+                  656,
+                  583.75,
+                  615,
+                  781.25,
+                  593.5,
+                  593.75,
+                  594,
+                  843.75
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "multiply",
+      "entry": "times",
+      "lowerMs": 37.53126599999996,
+      "builds": {
+        "default": {
+          "optimizeMs": 358.2468530000001,
+          "validateMs": 23.337400000000343,
+          "wasmBuildAndInstantiateMs": 73.32947499999955,
+          "emitCMs": 20.546543999999813,
+          "clangO3Ms": 1329.609813,
+          "procedures": 11,
+          "kernels": 11,
+          "tableBytes": 45376,
+          "unfoldedCalls": 8,
+          "wasmBytes": 217986
+        },
+        "noTables": {
+          "optimizeMs": 166.98166000000037,
+          "validateMs": 3.09256699999969,
+          "wasmBuildAndInstantiateMs": 136.4241179999999,
+          "emitCMs": 30.360624000000826,
+          "clangO3Ms": 1793.1942789999994,
+          "procedures": 11,
+          "kernels": 11,
+          "tableBytes": 0,
+          "unfoldedCalls": 8,
+          "wasmBytes": 125105
+        }
+      },
+      "cases": [
+        {
+          "size": "64",
+          "inputBytes": 52,
+          "outputBytes": 45,
+          "profile": {
+            "allocations": {
+              "spawn": 329,
+              "demux": 444,
+              "switch": 580,
+              "match": 521,
+              "kernel": 496,
+              "wrap": 497,
+              "const_unit": 358,
+              "mux": 443,
+              "tee": 139,
+              "splice": 182,
+              "drain": 297,
+              "gate": 162
+            },
+            "dispatches": {
+              "spawn": 548,
+              "switch": 1153,
+              "demux": 444,
+              "wrap": 497,
+              "kernel": 4032,
+              "tee": 510,
+              "match": 529,
+              "mux": 155,
+              "splice": 182,
+              "gate": 459,
+              "drain": 599,
+              "const_unit": 358
+            },
+            "topSpawns": [
+              [
+                "@lsb_add_18",
+                89
+              ],
+              [
+                "@lsb_mul_small_15",
+                86
+              ],
+              [
+                "@lsb_add_17",
+                73
+              ],
+              [
+                "@classify_bits_10",
+                26
+              ],
+              [
+                "@lsb_mul_eval_9",
+                13
+              ]
+            ],
+            "replay": [],
+            "steps": 11753,
+            "peakActiveNodes": 156,
+            "peakBitDequeBytes": 3264,
+            "splices": 3169,
+            "spliceBitsCopied": 1729,
+            "muxDemuxFusions": 443,
+            "tableLookups": 2529,
+            "specRollbacks": 0,
+            "specUpstreamAborts": 0,
+            "specTailSplices": 0,
+            "afterSettlements": 73
+          },
+          "timings": {
+            "default": {
+              "wasmNs": [
+                1051779.2499999814,
+                964716.2500000377,
+                993653.9999998786,
+                932393.0000000473,
+                968101.7500001872,
+                1027487.7500000912,
+                949580.5000001383,
+                897392.9999997381,
+                899351.2500001088
+              ],
+              "counters": {
+                "steps": 9738,
+                "peakActiveNodes": 99,
+                "peakBitDequeBytes": 2416,
+                "tableLookups": 2529,
+                "splices": 3153,
+                "muxDemuxFusions": 403,
+                "specRollbacks": 0,
+                "specUpstreamAborts": 0,
+                "specTailSplices": 0,
+                "afterSettlements": 73
+              },
+              "native": {
+                "decodeNs": [
+                  739.5,
+                  739.5,
+                  708.75,
+                  739.5,
+                  1124.75,
+                  781,
+                  896,
+                  729,
+                  739.5
+                ],
+                "evalNs": [
+                  207960.25,
+                  214689,
+                  201772.5,
+                  212834.75,
+                  271564.75,
+                  202533.25,
+                  234647.75,
+                  215908,
+                  217168.5
+                ],
+                "encodeNs": [
+                  229,
+                  229.5,
+                  218.75,
+                  239.5,
+                  406.5,
+                  239.5,
+                  343.75,
+                  260.75,
+                  260.5
+                ]
+              }
+            },
+            "noTables": {
+              "wasmNs": [
+                1133259.2500000373,
+                1138103.000000001,
+                1142123.999999967,
+                1076915.0000000992,
+                1119113.2499998275,
+                1133238.5000000612,
+                1155988.7499997786,
+                1032893.7499998574,
+                1039737.7499998583
+              ],
+              "counters": {
+                "steps": 21738,
+                "peakActiveNodes": 99,
+                "peakBitDequeBytes": 2416,
+                "tableLookups": 0,
+                "splices": 3153,
+                "muxDemuxFusions": 403,
+                "specRollbacks": 0,
+                "specUpstreamAborts": 0,
+                "specTailSplices": 0,
+                "afterSettlements": 73
+              },
+              "native": {
+                "decodeNs": [
+                  854,
+                  781.25,
+                  708.5,
+                  802.25,
+                  739.5,
+                  760.5,
+                  708.5,
+                  697.75,
+                  708.5
+                ],
+                "evalNs": [
+                  249523,
+                  238939.25,
+                  223709.75,
+                  219866.25,
+                  250335.5,
+                  226783.25,
+                  225616.25,
+                  220929,
+                  228283
+                ],
+                "encodeNs": [
+                  343.75,
+                  323,
+                  250,
+                  218.75,
+                  281.25,
+                  281.25,
+                  239.75,
+                  218.75,
+                  229
+                ]
+              }
+            }
+          }
+        },
+        {
+          "size": "128",
+          "inputBytes": 84,
+          "outputBytes": 77,
+          "profile": {
+            "allocations": {
+              "spawn": 1031,
+              "demux": 1373,
+              "switch": 1763,
+              "match": 1639,
+              "kernel": 1523,
+              "wrap": 1562,
+              "const_unit": 1123,
+              "mux": 1372,
+              "tee": 439,
+              "splice": 539,
+              "drain": 961,
+              "gate": 507
+            },
+            "dispatches": {
+              "spawn": 1718,
+              "switch": 3529,
+              "demux": 1373,
+              "wrap": 1562,
+              "kernel": 12669,
+              "tee": 1589,
+              "match": 1665,
+              "mux": 463,
+              "splice": 539,
+              "gate": 1468,
+              "drain": 1940,
+              "const_unit": 1123
+            },
+            "topSpawns": [
+              [
+                "@lsb_add_18",
+                281
+              ],
+              [
+                "@lsb_mul_small_15",
+                269
+              ],
+              [
+                "@lsb_add_17",
+                229
+              ],
+              [
+                "@classify_bits_10",
+                80
+              ],
+              [
+                "@lsb_mul_eval_9",
+                40
+              ]
+            ],
+            "replay": [],
+            "steps": 37402,
+            "peakActiveNodes": 312,
+            "peakBitDequeBytes": 6864,
+            "splices": 9830,
+            "spliceBitsCopied": 5971,
+            "muxDemuxFusions": 1372,
+            "tableLookups": 8508,
+            "specRollbacks": 0,
+            "specUpstreamAborts": 0,
+            "specTailSplices": 0,
+            "afterSettlements": 229
+          },
+          "timings": {
+            "default": {
+              "wasmNs": [
+                2837242.00000006,
+                2918659.2500000186,
+                2899482.249999892,
+                2757126.750000225,
+                2893576.000000394,
+                2771126.750000349,
+                2838825.4999999846,
+                2894721.4999998324,
+                2752480.999999989
+              ],
+              "counters": {
+                "steps": 31053,
+                "peakActiveNodes": 136,
+                "peakBitDequeBytes": 3488,
+                "tableLookups": 8508,
+                "splices": 9778,
+                "muxDemuxFusions": 1242,
+                "specRollbacks": 0,
+                "specUpstreamAborts": 0,
+                "specTailSplices": 0,
+                "afterSettlements": 229
+              },
+              "native": {
+                "decodeNs": [
+                  1375.25,
+                  1343.5,
+                  3135.5,
+                  1427,
+                  1427.25,
+                  1375,
+                  1437.75,
+                  1427.25,
+                  1427
+                ],
+                "evalNs": [
+                  681932.5,
+                  678755.75,
+                  697849.25,
+                  712974.75,
+                  674859.5,
+                  680224.25,
+                  704849.75,
+                  692578.5,
+                  683099.5
+                ],
+                "encodeNs": [
+                  375,
+                  427,
+                  448,
+                  499.75,
+                  385.25,
+                  385.5,
+                  489.5,
+                  427.25,
+                  416.5
+                ]
+              }
+            },
+            "noTables": {
+              "wasmNs": [
+                3424236.249999922,
+                3324996.000000283,
+                3597394.0000003492,
+                3351902.500000051,
+                3315516.7500003697,
+                3321433.4999997844,
+                3344735.750000382,
+                3295027.0000001183,
+                3319620.999999643
+              ],
+              "counters": {
+                "steps": 71287,
+                "peakActiveNodes": 136,
+                "peakBitDequeBytes": 3488,
+                "tableLookups": 0,
+                "splices": 9778,
+                "muxDemuxFusions": 1242,
+                "specRollbacks": 0,
+                "specUpstreamAborts": 0,
+                "specTailSplices": 0,
+                "afterSettlements": 229
+              },
+              "native": {
+                "decodeNs": [
+                  1385.5,
+                  1447.75,
+                  1406.25,
+                  1354.25,
+                  1395.75,
+                  1385.75,
+                  1427.25,
+                  1343.75,
+                  1385.25
+                ],
+                "evalNs": [
+                  708662,
+                  746683.5,
+                  701870,
+                  755110.25,
+                  746714.25,
+                  726005.75,
+                  726474.5,
+                  693443,
+                  699881
+                ],
+                "encodeNs": [
+                  416.75,
+                  562.25,
+                  395.75,
+                  479.25,
+                  447.75,
+                  562.5,
+                  469,
+                  364.75,
+                  374.75
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "identity",
+      "entry": "__main__",
+      "lowerMs": 0.6073379999997996,
+      "builds": {
+        "default": {
+          "optimizeMs": 4.792498000000705,
+          "validateMs": 0.29796100000021397,
+          "wasmBuildAndInstantiateMs": 5.409252999999808,
+          "emitCMs": 0.5365459999993618,
+          "clangO3Ms": 329.27503100000104,
+          "procedures": 1,
+          "kernels": 0,
+          "tableBytes": 0,
+          "unfoldedCalls": 0,
+          "wasmBytes": 20925
+        }
+      },
+      "cases": [
+        {
+          "size": "32x8",
+          "inputBytes": 107,
+          "outputBytes": 107,
+          "profile": {
+            "allocations": {
+              "spawn": 1,
+              "splice": 1
+            },
+            "dispatches": {
+              "spawn": 1,
+              "splice": 1
+            },
+            "topSpawns": [
+              [
+                "@main___0",
+                1
+              ]
+            ],
+            "replay": [],
+            "steps": 2,
+            "peakActiveNodes": 1,
+            "peakBitDequeBytes": 144,
+            "splices": 1,
+            "spliceBitsCopied": 0,
+            "muxDemuxFusions": 0,
+            "tableLookups": 0,
+            "specRollbacks": 0,
+            "specUpstreamAborts": 0,
+            "specTailSplices": 0,
+            "afterSettlements": 0
+          },
+          "timings": {
+            "default": {
+              "wasmNs": [
+                17989.75000019709,
+                17823.000000134925,
+                17593.999999917287,
+                17635.5000003241,
+                17645.999999786,
+                30750.24999998277,
+                19302.24999978236,
+                23104.249999960302,
+                28218.999999808148
+              ],
+              "counters": {
+                "steps": 2,
+                "peakActiveNodes": 1,
+                "peakBitDequeBytes": 256,
+                "tableLookups": 0,
+                "splices": 1,
+                "muxDemuxFusions": 0,
+                "specRollbacks": 0,
+                "specUpstreamAborts": 0,
+                "specTailSplices": 0,
+                "afterSettlements": 0
+              },
+              "native": {
+                "decodeNs": [
+                  1468.5,
+                  1458.25,
+                  1604.25,
+                  1958.25,
+                  1469,
+                  1604.25,
+                  1687.5,
+                  1677.25,
+                  1645.75
+                ],
+                "evalNs": [
+                  31.5,
+                  31.25,
+                  31.25,
+                  0,
+                  20.75,
+                  31,
+                  31.25,
+                  31.25,
+                  20.75
+                ],
+                "encodeNs": [
+                  426.75,
+                  427,
+                  427,
+                  416.75,
+                  437.25,
+                  427.25,
+                  427,
+                  427,
+                  437.75
+                ]
+              }
+            }
+          }
+        },
+        {
+          "size": "128x8",
+          "inputBytes": 335,
+          "outputBytes": 335,
+          "profile": {
+            "allocations": {
+              "spawn": 1,
+              "splice": 1
+            },
+            "dispatches": {
+              "spawn": 1,
+              "splice": 1
+            },
+            "topSpawns": [
+              [
+                "@main___0",
+                1
+              ]
+            ],
+            "replay": [],
+            "steps": 2,
+            "peakActiveNodes": 1,
+            "peakBitDequeBytes": 528,
+            "splices": 1,
+            "spliceBitsCopied": 0,
+            "muxDemuxFusions": 0,
+            "tableLookups": 0,
+            "specRollbacks": 0,
+            "specUpstreamAborts": 0,
+            "specTailSplices": 0,
+            "afterSettlements": 0
+          },
+          "timings": {
+            "default": {
+              "wasmNs": [
+                77157.00000017023,
+                56635.999999798514,
+                48448.49999972212,
+                47844.25000025294,
+                87136.00000010047,
+                59479.74999980943,
+                57667.250000122294,
+                48917.00000007404,
+                71594.25000008923
+              ],
+              "counters": {
+                "steps": 2,
+                "peakActiveNodes": 1,
+                "peakBitDequeBytes": 1024,
+                "tableLookups": 0,
+                "splices": 1,
+                "muxDemuxFusions": 0,
+                "specRollbacks": 0,
+                "specUpstreamAborts": 0,
+                "specTailSplices": 0,
+                "afterSettlements": 0
+              },
+              "native": {
+                "decodeNs": [
+                  6229.5,
+                  6197.75,
+                  6166.5,
+                  6218.75,
+                  6198,
+                  6260.5,
+                  6156.5,
+                  6145.75,
+                  6562.5
+                ],
+                "evalNs": [
+                  20.75,
+                  31.5,
+                  20.75,
+                  31.25,
+                  0,
+                  41.25,
+                  20.75,
+                  10.5,
+                  21
+                ],
+                "encodeNs": [
+                  1270.75,
+                  1260.25,
+                  1250,
+                  1250,
+                  1250,
+                  1812.75,
+                  1250,
+                  1250,
+                  1239.5
+                ]
+              }
+            }
+          }
+        },
+        {
+          "size": "128x64",
+          "inputBytes": 2127,
+          "outputBytes": 2127,
+          "profile": {
+            "allocations": {
+              "spawn": 1,
+              "splice": 1
+            },
+            "dispatches": {
+              "spawn": 1,
+              "splice": 1
+            },
+            "topSpawns": [
+              [
+                "@main___0",
+                1
+              ]
+            ],
+            "replay": [],
+            "steps": 2,
+            "peakActiveNodes": 1,
+            "peakBitDequeBytes": 4112,
+            "splices": 1,
+            "spliceBitsCopied": 0,
+            "muxDemuxFusions": 0,
+            "tableLookups": 0,
+            "specRollbacks": 0,
+            "specUpstreamAborts": 0,
+            "specTailSplices": 0,
+            "afterSettlements": 0
+          },
+          "timings": {
+            "default": {
+              "wasmNs": [
+                298783.49999989953,
+                304939.9999999878,
+                274179.25000008836,
+                285210.7499998056,
+                344169.5000001346,
+                273991.7499998228,
+                270575.00000000803,
+                269668.74999970966,
+                274012.7500001108
+              ],
+              "counters": {
+                "steps": 2,
+                "peakActiveNodes": 1,
+                "peakBitDequeBytes": 8192,
+                "tableLookups": 0,
+                "splices": 1,
+                "muxDemuxFusions": 0,
+                "specRollbacks": 0,
+                "specUpstreamAborts": 0,
+                "specTailSplices": 0,
+                "afterSettlements": 0
+              },
+              "native": {
+                "decodeNs": [
+                  37906.5,
+                  37677.25,
+                  37906.75,
+                  46771.5,
+                  40698.5,
+                  40198,
+                  38229.5,
+                  45260.75,
+                  38031.5
+                ],
+                "evalNs": [
+                  31.25,
+                  10.5,
+                  10.5,
+                  93.75,
+                  62.25,
+                  20.75,
+                  41.75,
+                  31.25,
+                  20.75
+                ],
+                "encodeNs": [
+                  7281,
+                  7323,
+                  7302,
+                  7677.25,
+                  7458.25,
+                  7448.25,
+                  7416.75,
+                  7416.75,
+                  7427.25
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "reverse",
+      "entry": "reverse",
+      "lowerMs": 10.073373999999603,
+      "builds": {
+        "default": {
+          "optimizeMs": 2.1791839999987133,
+          "validateMs": 0.2019190000009985,
+          "wasmBuildAndInstantiateMs": 7.956398000000263,
+          "emitCMs": 2.083058999998684,
+          "clangO3Ms": 442.42633399999977,
+          "procedures": 2,
+          "kernels": 0,
+          "tableBytes": 0,
+          "unfoldedCalls": 3,
+          "wasmBytes": 24194
+        },
+        "noUnfold": {
+          "optimizeMs": 1.919515000001411,
+          "validateMs": 0.14004299999942305,
+          "wasmBuildAndInstantiateMs": 6.008550000000469,
+          "emitCMs": 0.795006000000285,
+          "clangO3Ms": 355.6536649999998,
+          "procedures": 2,
+          "kernels": 0,
+          "tableBytes": 0,
+          "unfoldedCalls": 0,
+          "wasmBytes": 21793
+        }
+      },
+      "cases": [
+        {
+          "size": "32x8",
+          "inputBytes": 107,
+          "outputBytes": 107,
+          "profile": {
+            "allocations": {
+              "spawn": 10,
+              "const_unit": 1,
+              "wrap": 33,
+              "mux": 41,
+              "demux": 41,
+              "switch": 33,
+              "match": 33,
+              "drain": 1,
+              "gate": 1
+            },
+            "dispatches": {
+              "spawn": 10,
+              "switch": 66,
+              "demux": 73,
+              "match": 33,
+              "gate": 2,
+              "drain": 2,
+              "wrap": 33,
+              "mux": 32,
+              "const_unit": 1
+            },
+            "topSpawns": [
+              [
+                "@reverse_1",
+                9
+              ],
+              [
+                "@reverse_0",
+                1
+              ]
+            ],
+            "replay": [],
+            "steps": 252,
+            "peakActiveNodes": 71,
+            "peakBitDequeBytes": 1792,
+            "splices": 149,
+            "spliceBitsCopied": 0,
+            "muxDemuxFusions": 9,
+            "tableLookups": 0,
+            "specRollbacks": 0,
+            "specUpstreamAborts": 0,
+            "specTailSplices": 0,
+            "afterSettlements": 0
+          },
+          "timings": {
+            "default": {
+              "wasmNs": [
+                66396.49999988251,
+                84552.75000005713,
+                72990.2499997479,
+                59792.24999964572,
+                99386.24999995227,
+                57510.74999989214,
+                59615.000000121654,
+                57646.249999834254,
+                59604.75000028964
+              ],
+              "counters": {
+                "steps": 252,
+                "peakActiveNodes": 71,
+                "peakBitDequeBytes": 1792,
+                "tableLookups": 0,
+                "splices": 149,
+                "muxDemuxFusions": 9,
+                "specRollbacks": 0,
+                "specUpstreamAborts": 0,
+                "specTailSplices": 0,
+                "afterSettlements": 0
+              },
+              "native": {
+                "decodeNs": [
+                  2031,
+                  1666.5,
+                  1718.75,
+                  1583,
+                  1635,
+                  1594.25,
+                  1635.75,
+                  1541.75,
+                  1583.25
+                ],
+                "evalNs": [
+                  9166.75,
+                  7771,
+                  7541.75,
+                  7427.5,
+                  7437.75,
+                  7406,
+                  7458,
+                  7416.75,
+                  7791.75
+                ],
+                "encodeNs": [
+                  583.25,
+                  520.75,
+                  489.75,
+                  489.5,
+                  468.75,
+                  479.25,
+                  479.5,
+                  458.25,
+                  479
+                ]
+              }
+            },
+            "noUnfold": {
+              "wasmNs": [
+                95948.74999993408,
+                103177.99999984345,
+                70698.50000016231,
+                66677.74999959875,
+                71594.25000008923,
+                71052.74999958056,
+                86365.24999974426,
+                117667.50000015236,
+                61229.75000016595
+              ],
+              "counters": {
+                "steps": 300,
+                "peakActiveNodes": 71,
+                "peakBitDequeBytes": 1792,
+                "tableLookups": 0,
+                "splices": 197,
+                "muxDemuxFusions": 33,
+                "specRollbacks": 0,
+                "specUpstreamAborts": 0,
+                "specTailSplices": 0,
+                "afterSettlements": 0
+              },
+              "native": {
+                "decodeNs": [
+                  1500,
+                  1499.75,
+                  1479.25,
+                  1479.25,
+                  1479.25,
+                  1500,
+                  1573,
+                  1968.5,
+                  1573
+                ],
+                "evalNs": [
+                  8687.5,
+                  8687.75,
+                  8677.25,
+                  8645.75,
+                  8604.25,
+                  8614.5,
+                  8552,
+                  34510.75,
+                  8625
+                ],
+                "encodeNs": [
+                  458.75,
+                  458,
+                  458.25,
+                  458.5,
+                  458.5,
+                  458.5,
+                  458.25,
+                  468.75,
+                  447.75
+                ]
+              }
+            }
+          }
+        },
+        {
+          "size": "128x8",
+          "inputBytes": 335,
+          "outputBytes": 335,
+          "profile": {
+            "allocations": {
+              "spawn": 34,
+              "const_unit": 1,
+              "wrap": 129,
+              "mux": 161,
+              "demux": 161,
+              "switch": 129,
+              "match": 129,
+              "drain": 1,
+              "gate": 1
+            },
+            "dispatches": {
+              "spawn": 34,
+              "switch": 258,
+              "demux": 289,
+              "match": 129,
+              "gate": 2,
+              "drain": 2,
+              "wrap": 129,
+              "mux": 128,
+              "const_unit": 1
+            },
+            "topSpawns": [
+              [
+                "@reverse_1",
+                33
+              ],
+              [
+                "@reverse_0",
+                1
+              ]
+            ],
+            "replay": [],
+            "steps": 972,
+            "peakActiveNodes": 263,
+            "peakBitDequeBytes": 6784,
+            "splices": 581,
+            "spliceBitsCopied": 0,
+            "muxDemuxFusions": 33,
+            "tableLookups": 0,
+            "specRollbacks": 0,
+            "specUpstreamAborts": 0,
+            "specTailSplices": 0,
+            "afterSettlements": 0
+          },
+          "timings": {
+            "default": {
+              "wasmNs": [
+                261741.49999997098,
+                251908.24999981487,
+                207085.0000000064,
+                184491.2500000646,
+                221585.00000023196,
+                187605.74999987512,
+                188741.25000002095,
+                236470.75000008044,
+                256960.49999987736
+              ],
+              "counters": {
+                "steps": 972,
+                "peakActiveNodes": 263,
+                "peakBitDequeBytes": 6784,
+                "tableLookups": 0,
+                "splices": 581,
+                "muxDemuxFusions": 33,
+                "specRollbacks": 0,
+                "specUpstreamAborts": 0,
+                "specTailSplices": 0,
+                "afterSettlements": 0
+              },
+              "native": {
+                "decodeNs": [
+                  6271,
+                  6249.75,
+                  6271,
+                  6250,
+                  6270.75,
+                  6229.5,
+                  6239.5,
+                  6198.25,
+                  6250
+                ],
+                "evalNs": [
+                  29042,
+                  28979.75,
+                  35510.75,
+                  28812.75,
+                  28854.5,
+                  28822.75,
+                  28771,
+                  28625,
+                  36177.5
+                ],
+                "encodeNs": [
+                  1312.25,
+                  1312.25,
+                  1333.25,
+                  1312.5,
+                  1312.5,
+                  1333.5,
+                  1323,
+                  1323,
+                  1322.75
+                ]
+              }
+            },
+            "noUnfold": {
+              "wasmNs": [
+                272575.25000004534,
+                237793.49999995247,
+                242606.25000033542,
+                215709.99999994456,
+                227772.4999999009,
+                211595.49999993033,
+                212324.49999979508,
+                223595.75000018594,
+                276116.74999980093
+              ],
+              "counters": {
+                "steps": 1164,
+                "peakActiveNodes": 263,
+                "peakBitDequeBytes": 6784,
+                "tableLookups": 0,
+                "splices": 773,
+                "muxDemuxFusions": 129,
+                "specRollbacks": 0,
+                "specUpstreamAborts": 0,
+                "specTailSplices": 0,
+                "afterSettlements": 0
+              },
+              "native": {
+                "decodeNs": [
+                  5885.5,
+                  6052.25,
+                  6250,
+                  5719,
+                  5812.5,
+                  5625,
+                  5614.75,
+                  5614.75,
+                  5760.5
+                ],
+                "evalNs": [
+                  34542,
+                  65615,
+                  35490,
+                  34312.25,
+                  33989.75,
+                  40781.75,
+                  33229.5,
+                  33292,
+                  36260.75
+                ],
+                "encodeNs": [
+                  1375,
+                  1427.25,
+                  1375,
+                  1344.25,
+                  1323,
+                  1312.5,
+                  1312.25,
+                  1281,
+                  1385.75
+                ]
+              }
+            }
+          }
+        },
+        {
+          "size": "128x64",
+          "inputBytes": 2127,
+          "outputBytes": 2127,
+          "profile": {
+            "allocations": {
+              "spawn": 34,
+              "const_unit": 1,
+              "wrap": 129,
+              "mux": 161,
+              "demux": 161,
+              "switch": 129,
+              "match": 129,
+              "drain": 1,
+              "gate": 1
+            },
+            "dispatches": {
+              "spawn": 34,
+              "switch": 258,
+              "demux": 289,
+              "match": 129,
+              "gate": 2,
+              "drain": 2,
+              "wrap": 129,
+              "mux": 128,
+              "const_unit": 1
+            },
+            "topSpawns": [
+              [
+                "@reverse_1",
+                33
+              ],
+              [
+                "@reverse_0",
+                1
+              ]
+            ],
+            "replay": [],
+            "steps": 972,
+            "peakActiveNodes": 263,
+            "peakBitDequeBytes": 12400,
+            "splices": 581,
+            "spliceBitsCopied": 0,
+            "muxDemuxFusions": 33,
+            "tableLookups": 0,
+            "specRollbacks": 0,
+            "specUpstreamAborts": 0,
+            "specTailSplices": 0,
+            "afterSettlements": 0
+          },
+          "timings": {
+            "default": {
+              "wasmNs": [
+                613973.7499997864,
+                602588.2499998261,
+                621213.2499999825,
+                641182.2499999289,
+                633317.7500000602,
+                653609.4999996749,
+                618025.7500000153,
+                602629.7499997781,
+                625734.4999999077
+              ],
+              "counters": {
+                "steps": 972,
+                "peakActiveNodes": 263,
+                "peakBitDequeBytes": 12400,
+                "tableLookups": 0,
+                "splices": 581,
+                "muxDemuxFusions": 33,
+                "specRollbacks": 0,
+                "specUpstreamAborts": 0,
+                "specTailSplices": 0,
+                "afterSettlements": 0
+              },
+              "native": {
+                "decodeNs": [
+                  37844,
+                  58782,
+                  39354.5,
+                  57396.25,
+                  39625,
+                  39385.75,
+                  39010.5,
+                  39573.5,
+                  42385.5
+                ],
+                "evalNs": [
+                  62261.25,
+                  72406.75,
+                  70083.75,
+                  66292.25,
+                  64469.5,
+                  85625.75,
+                  63480,
+                  66063.25,
+                  73980
+                ],
+                "encodeNs": [
+                  7343.5,
+                  7844,
+                  7656.25,
+                  7614.75,
+                  7479.25,
+                  7521,
+                  9531.25,
+                  13833.25,
+                  8010.25
+                ]
+              }
+            },
+            "noUnfold": {
+              "wasmNs": [
+                634911.5000002712,
+                633859.2499996594,
+                629963.2500004009,
+                651692.7499997109,
+                650547.0000001879,
+                655463.7500003083,
+                648974.2500002648,
+                629286.2500004049,
+                730662.250000023
+              ],
+              "counters": {
+                "steps": 1164,
+                "peakActiveNodes": 263,
+                "peakBitDequeBytes": 12400,
+                "tableLookups": 0,
+                "splices": 773,
+                "muxDemuxFusions": 129,
+                "specRollbacks": 0,
+                "specUpstreamAborts": 0,
+                "specTailSplices": 0,
+                "afterSettlements": 0
+              },
+              "native": {
+                "decodeNs": [
+                  42448.25,
+                  38948.25,
+                  41177.25,
+                  38781.75,
+                  39052.25,
+                  39208.5,
+                  38760.75,
+                  39093.75,
+                  40229.25
+                ],
+                "evalNs": [
+                  68136.25,
+                  67938,
+                  72917.25,
+                  68386,
+                  68313.25,
+                  71104.75,
+                  82980,
+                  67865.25,
+                  75219.5
+                ],
+                "encodeNs": [
+                  7426.75,
+                  7448,
+                  7583.5,
+                  7437.25,
+                  7437.25,
+                  7468.75,
+                  7447.75,
+                  7427,
+                  7416.5
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "json",
+      "entry": "parse_json",
+      "lowerMs": 1102.0451150000008,
+      "builds": {
+        "default": {
+          "optimizeMs": 3757.2107080000005,
+          "validateMs": 92.55621699999938,
+          "wasmBuildAndInstantiateMs": 876.179639,
+          "emitCMs": 844.6291710000023,
+          "clangO3Ms": 9912.364525999998,
+          "clangO1Ms": 7525.7913009999975,
+          "procedures": 108,
+          "kernels": 31,
+          "tableBytes": 45568,
+          "unfoldedCalls": 23,
+          "wasmBytes": 957742
+        },
+        "noUnfold": {
+          "optimizeMs": 3301.0153860000064,
+          "validateMs": 103.28742999999668,
+          "wasmBuildAndInstantiateMs": 797.7479129999992,
+          "emitCMs": 552.8360309999989,
+          "clangO3Ms": 9078.893278000003,
+          "procedures": 108,
+          "kernels": 31,
+          "tableBytes": 45568,
+          "unfoldedCalls": 0,
+          "wasmBytes": 912521
+        }
+      },
+      "cases": [
+        {
+          "size": "1@1",
+          "inputBytes": 455,
+          "outputBytes": 806,
+          "profile": {
+            "allocations": {
+              "spawn": 313,
+              "const_unit": 675,
+              "wrap": 948,
+              "mux": 645,
+              "demux": 645,
+              "match": 813,
+              "drain": 758,
+              "gate": 341,
+              "switch": 799,
+              "tee": 230,
+              "spec": 2,
+              "tap": 13,
+              "kernel": 301,
+              "splice": 154
+            },
+            "dispatches": {
+              "spawn": 302,
+              "gate": 1090,
+              "drain": 1603,
+              "match": 882,
+              "switch": 1533,
+              "demux": 679,
+              "wrap": 938,
+              "mux": 637,
+              "tee": 559,
+              "const_unit": 666,
+              "spec": 5,
+              "tap": 16,
+              "kernel": 3008,
+              "splice": 154
+            },
+            "topSpawns": [
+              [
+                "@r_5mYcDsAVZ8aHW3HSBZhXq7Rs7skZxt_121",
+                104
+              ],
+              [
+                "@AWyrSa3HdyGjMw29py4rfAmXMxK8hTk3_210",
+                53
+              ],
+              [
+                "@r_9cSh2VZsapPJwSncCcNCBHSqvesFWS_217",
+                16
+              ],
+              [
+                "@dj_ws_4",
+                14
+              ],
+              [
+                "@dj_not_ws__5",
+                14
+              ]
+            ],
+            "replay": [
+              {
+                "site": "@dj_decimal_to_float64_75/0",
+                "attempts": 1,
+                "rollbacks": 0,
+                "peakBits": 8,
+                "restoredBits": 0
+              },
+              {
+                "site": "@dj_json_number_46/0",
+                "attempts": 1,
+                "rollbacks": 1,
+                "peakBits": 2,
+                "restoredBits": 2
+              }
+            ],
+            "steps": 12178,
+            "peakActiveNodes": 329,
+            "peakBitDequeBytes": 7568,
+            "splices": 4536,
+            "spliceBitsCopied": 404,
+            "muxDemuxFusions": 604,
+            "tableLookups": 160,
+            "specRollbacks": 1,
+            "specUpstreamAborts": 0,
+            "specTailSplices": 1,
+            "afterSettlements": 0
+          },
+          "timings": {
+            "default": {
+              "wasmNs": [
+                1188238.9999991574,
+                1193989.0000012382,
+                1146665.7500004657,
+                1214520.2500014422,
+                1188874.5000014752,
+                1101988.2500004314,
+                1155311.5000006072,
+                1079175.49999911,
+                1128540.5000016908
+              ],
+              "counters": {
+                "steps": 11357,
+                "peakActiveNodes": 211,
+                "peakBitDequeBytes": 5264,
+                "tableLookups": 160,
+                "splices": 4329,
+                "muxDemuxFusions": 529,
+                "specRollbacks": 1,
+                "specUpstreamAborts": 0,
+                "specTailSplices": 1,
+                "afterSettlements": 0
+              },
+              "native": {
+                "decodeNs": [
+                  573,
+                  510.5,
+                  510.5,
+                  531,
+                  510.25,
+                  520.75,
+                  521,
+                  614.25,
+                  656.25
+                ],
+                "evalNs": [
+                  247304,
+                  242637.25,
+                  245658,
+                  248054.25,
+                  247752.25,
+                  245991.75,
+                  244418.5,
+                  286065.25,
+                  309908.75
+                ],
+                "encodeNs": [
+                  3250,
+                  3312.75,
+                  3239.5,
+                  3218.75,
+                  3239.75,
+                  3229,
+                  3218.75,
+                  3364.5,
+                  3395.5
+                ]
+              },
+              "nativeO1": {
+                "decodeNs": [
+                  521,
+                  687.25,
+                  562.5,
+                  531.25,
+                  510.25,
+                  531.25,
+                  542,
+                  510.25,
+                  521
+                ],
+                "evalNs": [
+                  259387.75,
+                  293533.75,
+                  269575,
+                  266835.75,
+                  261221,
+                  261918.75,
+                  257543.75,
+                  262387.5,
+                  256439.25
+                ],
+                "encodeNs": [
+                  3302,
+                  3468.75,
+                  3364.5,
+                  3333.25,
+                  3312.25,
+                  3291.75,
+                  3291.5,
+                  3270.75,
+                  3271.25
+                ]
+              }
+            },
+            "noUnfold": {
+              "wasmNs": [
+                1157926.249999946,
+                1158520.0000008626,
+                1213874.4999992922,
+                1161978.2500001746,
+                1146426.0000011562,
+                1114602.9999999884,
+                1121519.5000004314,
+                1105832.0000011008,
+                1124477.9999997262
+              ],
+              "counters": {
+                "steps": 11419,
+                "peakActiveNodes": 211,
+                "peakBitDequeBytes": 5264,
+                "tableLookups": 160,
+                "splices": 4387,
+                "muxDemuxFusions": 554,
+                "specRollbacks": 1,
+                "specUpstreamAborts": 0,
+                "specTailSplices": 1,
+                "afterSettlements": 0
+              },
+              "native": {
+                "decodeNs": [
+                  541.75,
+                  750.25,
+                  603.75,
+                  697.75,
+                  521,
+                  521,
+                  531.25,
+                  521,
+                  573
+                ],
+                "evalNs": [
+                  244606.5,
+                  324835.75,
+                  272429.25,
+                  290158.75,
+                  250710.5,
+                  247762.25,
+                  244064.5,
+                  244918.75,
+                  247054.25
+                ],
+                "encodeNs": [
+                  3229,
+                  3510.5,
+                  3365,
+                  3354.5,
+                  3291.25,
+                  3208.5,
+                  3218.75,
+                  3198,
+                  10666.5
+                ]
+              }
+            }
+          }
+        },
+        {
+          "size": "8@1",
+          "inputBytes": 612,
+          "outputBytes": 913,
+          "profile": {
+            "allocations": {
+              "spawn": 2447,
+              "const_unit": 5368,
+              "wrap": 7516,
+              "mux": 5146,
+              "demux": 5146,
+              "match": 6411,
+              "drain": 5864,
+              "gate": 2661,
+              "switch": 6299,
+              "tee": 1742,
+              "spec": 16,
+              "tap": 104,
+              "kernel": 2408,
+              "splice": 1232
+            },
+            "dispatches": {
+              "spawn": 2359,
+              "gate": 8453,
+              "drain": 12410,
+              "match": 6956,
+              "switch": 12032,
+              "demux": 5414,
+              "wrap": 7436,
+              "mux": 5121,
+              "tee": 4276,
+              "const_unit": 5296,
+              "spec": 40,
+              "tap": 128,
+              "kernel": 24093,
+              "splice": 1232
+            },
+            "topSpawns": [
+              [
+                "@r_5mYcDsAVZ8aHW3HSBZhXq7Rs7skZxt_121",
+                832
+              ],
+              [
+                "@AWyrSa3HdyGjMw29py4rfAmXMxK8hTk3_210",
+                424
+              ],
+              [
+                "@r_9cSh2VZsapPJwSncCcNCBHSqvesFWS_217",
+                128
+              ],
+              [
+                "@dj_ws_4",
+                91
+              ],
+              [
+                "@dj_not_ws__5",
+                91
+              ]
+            ],
+            "replay": [
+              {
+                "site": "@dj_decimal_to_float64_75/0",
+                "attempts": 8,
+                "rollbacks": 0,
+                "peakBits": 8,
+                "restoredBits": 0
+              },
+              {
+                "site": "@dj_json_number_46/0",
+                "attempts": 8,
+                "rollbacks": 8,
+                "peakBits": 2,
+                "restoredBits": 16
+              }
+            ],
+            "steps": 96094,
+            "peakActiveNodes": 951,
+            "peakBitDequeBytes": 20976,
+            "splices": 35937,
+            "spliceBitsCopied": 3723,
+            "muxDemuxFusions": 4822,
+            "tableLookups": 1288,
+            "specRollbacks": 8,
+            "specUpstreamAborts": 0,
+            "specTailSplices": 8,
+            "afterSettlements": 0
+          },
+          "timings": {
+            "default": {
+              "wasmNs": [
+                8732061.250000697,
+                27839675.999999598,
+                8948687.750000317,
+                8968802.749999668,
+                8731123.49999974,
+                9130366.49999958,
+                9367795.750000369,
+                9185648.249998849,
+                8704706.749998877
+              ],
+              "counters": {
+                "steps": 89669,
+                "peakActiveNodes": 211,
+                "peakBitDequeBytes": 5600,
+                "tableLookups": 1288,
+                "splices": 34432,
+                "muxDemuxFusions": 4223,
+                "specRollbacks": 8,
+                "specUpstreamAborts": 0,
+                "specTailSplices": 8,
+                "afterSettlements": 0
+              },
+              "native": {
+                "decodeNs": [
+                  3073,
+                  3104,
+                  2833.25,
+                  3239.5,
+                  3125,
+                  2791.5,
+                  2843.75,
+                  2656,
+                  2697.75
+                ],
+                "evalNs": [
+                  1984370.25,
+                  2014756,
+                  2007381.25,
+                  1932328.5,
+                  2023631.25,
+                  1935734.75,
+                  1907036.75,
+                  1906672,
+                  1948286.75
+                ],
+                "encodeNs": [
+                  3791.75,
+                  3823,
+                  3749.75,
+                  3625,
+                  3875,
+                  3687.25,
+                  3593.5,
+                  3572.75,
+                  3594
+                ]
+              },
+              "nativeO1": {
+                "decodeNs": [
+                  2885.25,
+                  3041.75,
+                  2843.75,
+                  2791.75,
+                  2927.25,
+                  3239.5,
+                  2781.25,
+                  3020.5,
+                  2989.25
+                ],
+                "evalNs": [
+                  2040173,
+                  2097236,
+                  2152549,
+                  2035006.25,
+                  2082746.25,
+                  2097173.5,
+                  2052120.75,
+                  2044402.5,
+                  2063298.25
+                ],
+                "encodeNs": [
+                  4364.5,
+                  3729,
+                  3708.25,
+                  3656.5,
+                  3968.75,
+                  3750.25,
+                  3604.5,
+                  3645.75,
+                  3677
+                ]
+              }
+            },
+            "noUnfold": {
+              "wasmNs": [
+                8744217.49999965,
+                8772665.750000669,
+                8777155.249999851,
+                8846718.249998957,
+                8835249.499999918,
+                8859280.9999991,
+                8656560.499999614,
+                8717904.750001254,
+                8888666.500000909
+              ],
+              "counters": {
+                "steps": 90214,
+                "peakActiveNodes": 211,
+                "peakBitDequeBytes": 5600,
+                "tableLookups": 1288,
+                "splices": 34974,
+                "muxDemuxFusions": 4451,
+                "specRollbacks": 8,
+                "specUpstreamAborts": 0,
+                "specTailSplices": 8,
+                "afterSettlements": 0
+              },
+              "native": {
+                "decodeNs": [
+                  2541.5,
+                  2822.75,
+                  4687.5,
+                  2760.5,
+                  3177.25,
+                  2968.75,
+                  2906.25,
+                  2604,
+                  2812.25
+                ],
+                "evalNs": [
+                  1924318,
+                  1941891,
+                  1986755.75,
+                  1936911.5,
+                  2003276.75,
+                  1928005.5,
+                  1996641,
+                  1973776.75,
+                  1989100
+                ],
+                "encodeNs": [
+                  3562.25,
+                  3604.25,
+                  3677.5,
+                  3614.75,
+                  4125,
+                  3625.25,
+                  3698.25,
+                  3625.25,
+                  3656.25
+                ]
+              }
+            }
+          }
+        },
+        {
+          "size": "8@0",
+          "inputBytes": 612,
+          "outputBytes": 913,
+          "profile": {
+            "allocations": {
+              "spawn": 791,
+              "const_unit": 1176,
+              "wrap": 2212,
+              "mux": 1874,
+              "demux": 1850,
+              "match": 2795,
+              "drain": 1728,
+              "gate": 773,
+              "switch": 1963,
+              "tee": 702,
+              "spec": 16,
+              "tap": 136,
+              "kernel": 40,
+              "splice": 8
+            },
+            "dispatches": {
+              "spawn": 703,
+              "gate": 2429,
+              "drain": 3338,
+              "match": 2884,
+              "switch": 4552,
+              "demux": 2126,
+              "wrap": 2132,
+              "mux": 3193,
+              "tee": 1548,
+              "const_unit": 1104,
+              "spec": 272,
+              "tap": 352,
+              "kernel": 421,
+              "splice": 8
+            },
+            "topSpawns": [
+              [
+                "@dj_ws_4",
+                91
+              ],
+              [
+                "@dj_not_ws__5",
+                91
+              ],
+              [
+                "@kuLM3p8fiWJkHc8vAGcAaFMAV6y7xvCZ_284_loop",
+                62
+              ],
+              [
+                "@btrie_set_empty_286",
+                56
+              ],
+              [
+                "@dj_string_loop_19",
+                48
+              ]
+            ],
+            "replay": [
+              {
+                "site": "@dj_scan_int_part_48/0",
+                "attempts": 8,
+                "rollbacks": 0,
+                "peakBits": 1375,
+                "restoredBits": 0
+              },
+              {
+                "site": "@dj_json_number_46/0",
+                "attempts": 8,
+                "rollbacks": 8,
+                "peakBits": 2,
+                "restoredBits": 16
+              }
+            ],
+            "steps": 25078,
+            "peakActiveNodes": 811,
+            "peakBitDequeBytes": 18000,
+            "splices": 11401,
+            "spliceBitsCopied": 667,
+            "muxDemuxFusions": 1526,
+            "tableLookups": 24,
+            "specRollbacks": 8,
+            "specUpstreamAborts": 0,
+            "specTailSplices": 8,
+            "afterSettlements": 0
+          },
+          "timings": {
+            "default": {
+              "wasmNs": [
+                3461830.499998541,
+                3351569.0000003814,
+                3459132.5000001234,
+                3401610.9999993206,
+                3324673.000000985,
+                3772082.999999839,
+                3364235.7499993523,
+                3424944.7500005774,
+                3433611.5000005523
+              ],
+              "counters": {
+                "steps": 26333,
+                "peakActiveNodes": 159,
+                "peakBitDequeBytes": 3296,
+                "tableLookups": 24,
+                "splices": 9976,
+                "muxDemuxFusions": 943,
+                "specRollbacks": 8,
+                "specUpstreamAborts": 0,
+                "specTailSplices": 8,
+                "afterSettlements": 0
+              },
+              "native": {
+                "decodeNs": [
+                  2885.25,
+                  2792,
+                  2896.25,
+                  2802,
+                  2708.5,
+                  2687.5,
+                  3041.5,
+                  2718.75,
+                  2833.5
+                ],
+                "evalNs": [
+                  657099.25,
+                  692620,
+                  685588.75,
+                  660442.75,
+                  696453.5,
+                  725474.75,
+                  676568.25,
+                  696245.25,
+                  663213.75
+                ],
+                "encodeNs": [
+                  4739.5,
+                  3771,
+                  3760.5,
+                  3625.25,
+                  3573,
+                  4750.25,
+                  3687.75,
+                  3718.75,
+                  3521
+                ]
+              },
+              "nativeO1": {
+                "decodeNs": [
+                  2874.75,
+                  2875,
+                  2948.25,
+                  3333.25,
+                  2906.25,
+                  10093.5,
+                  2906.25,
+                  2895.75,
+                  2718.75
+                ],
+                "evalNs": [
+                  786464.75,
+                  718130.75,
+                  739943.5,
+                  797881.5,
+                  774298.25,
+                  739027.25,
+                  706266,
+                  701318.75,
+                  776954.25
+                ],
+                "encodeNs": [
+                  4052.25,
+                  3666.75,
+                  3749.5,
+                  4021,
+                  3708.25,
+                  3645.75,
+                  3750.25,
+                  3624.5,
+                  3698.25
+                ]
+              }
+            },
+            "noUnfold": {
+              "wasmNs": [
+                22245546.750000358,
+                3464351.249998799,
+                3376006.9999989355,
+                3347506.7500003204,
+                3428434.249999555,
+                3484018.2499992806,
+                3357079.4999995995,
+                3362975.500000175,
+                3442101.000000548
+              ],
+              "counters": {
+                "steps": 26814,
+                "peakActiveNodes": 159,
+                "peakBitDequeBytes": 3296,
+                "tableLookups": 24,
+                "splices": 10454,
+                "muxDemuxFusions": 1139,
+                "specRollbacks": 8,
+                "specUpstreamAborts": 0,
+                "specTailSplices": 8,
+                "afterSettlements": 0
+              },
+              "native": {
+                "decodeNs": [
+                  2781.25,
+                  2885.75,
+                  2822.75,
+                  2833.25,
+                  2802,
+                  2854,
+                  3010.5,
+                  2542,
+                  2687.75
+                ],
+                "evalNs": [
+                  689370.25,
+                  713474.5,
+                  684786.75,
+                  713870.5,
+                  720756,
+                  691849.5,
+                  676370.25,
+                  687026.25,
+                  674140.75
+                ],
+                "encodeNs": [
+                  3666.5,
+                  3708.25,
+                  3666.75,
+                  3812.5,
+                  3687.75,
+                  3906,
+                  3635,
+                  3646,
+                  3646
+                ]
+              }
+            }
+          }
+        },
+        {
+          "size": "8@7",
+          "inputBytes": 612,
+          "outputBytes": 913,
+          "profile": {
+            "allocations": {
+              "spawn": 2519,
+              "const_unit": 5576,
+              "wrap": 7780,
+              "mux": 5266,
+              "demux": 5266,
+              "match": 6635,
+              "drain": 5936,
+              "gate": 2733,
+              "switch": 6483,
+              "tee": 1750,
+              "spec": 16,
+              "tap": 104,
+              "kernel": 2680,
+              "splice": 1272
+            },
+            "dispatches": {
+              "spawn": 2431,
+              "gate": 8597,
+              "drain": 12546,
+              "match": 7220,
+              "switch": 12352,
+              "demux": 5534,
+              "wrap": 7700,
+              "mux": 5185,
+              "tee": 4356,
+              "const_unit": 5504,
+              "spec": 40,
+              "tap": 128,
+              "kernel": 26389,
+              "splice": 1272
+            },
+            "topSpawns": [
+              [
+                "@r_5mYcDsAVZ8aHW3HSBZhXq7Rs7skZxt_121",
+                872
+              ],
+              [
+                "@AWyrSa3HdyGjMw29py4rfAmXMxK8hTk3_210",
+                424
+              ],
+              [
+                "@r_9cSh2VZsapPJwSncCcNCBHSqvesFWS_217",
+                128
+              ],
+              [
+                "@dj_ws_4",
+                91
+              ],
+              [
+                "@dj_not_ws__5",
+                91
+              ]
+            ],
+            "replay": [
+              {
+                "site": "@dj_decimal_to_float64_75/0",
+                "attempts": 8,
+                "rollbacks": 0,
+                "peakBits": 12,
+                "restoredBits": 0
+              },
+              {
+                "site": "@dj_json_number_46/0",
+                "attempts": 8,
+                "rollbacks": 8,
+                "peakBits": 2,
+                "restoredBits": 16
+              }
+            ],
+            "steps": 100142,
+            "peakActiveNodes": 951,
+            "peakBitDequeBytes": 20976,
+            "splices": 37153,
+            "spliceBitsCopied": 3995,
+            "muxDemuxFusions": 4942,
+            "tableLookups": 1488,
+            "specRollbacks": 8,
+            "specUpstreamAborts": 0,
+            "specTailSplices": 8,
+            "afterSettlements": 0
+          },
+          "timings": {
+            "default": {
+              "wasmNs": [
+                9137126.999999965,
+                8928958.750000674,
+                9037459.499999385,
+                8948844.250000548,
+                9053803.250000782,
+                8913593.999999648,
+                9075074.499998664,
+                8992167.499998687,
+                9056365.999998888
+              ],
+              "counters": {
+                "steps": 92829,
+                "peakActiveNodes": 213,
+                "peakBitDequeBytes": 5632,
+                "tableLookups": 1488,
+                "splices": 35648,
+                "muxDemuxFusions": 4343,
+                "specRollbacks": 8,
+                "specUpstreamAborts": 0,
+                "specTailSplices": 8,
+                "afterSettlements": 0
+              },
+              "native": {
+                "decodeNs": [
+                  2770.75,
+                  3385.75,
+                  2791.75,
+                  3135.25,
+                  2739.5,
+                  2854.25,
+                  3229.25,
+                  3031.25,
+                  2958.25
+                ],
+                "evalNs": [
+                  2000173,
+                  2073819,
+                  2141361.5,
+                  2003256,
+                  1994078.75,
+                  2092527.75,
+                  2057902.25,
+                  2014026.75,
+                  2055465
+                ],
+                "encodeNs": [
+                  3625,
+                  3791.5,
+                  3708,
+                  3583.5,
+                  3573,
+                  4458.25,
+                  4406.5,
+                  4458.75,
+                  3687.5
+                ]
+              },
+              "nativeO1": {
+                "decodeNs": [
+                  2979.25,
+                  2979.25,
+                  2875,
+                  2823,
+                  3010.25,
+                  3041.75,
+                  2948.25,
+                  2906.5,
+                  2885.75
+                ],
+                "evalNs": [
+                  2112913.25,
+                  2108975.75,
+                  2225414,
+                  2109402.75,
+                  2134132.25,
+                  2106257,
+                  2264247.25,
+                  2129048.5,
+                  2119152.25
+                ],
+                "encodeNs": [
+                  3687.5,
+                  3645.75,
+                  3687.5,
+                  3646,
+                  3864.5,
+                  3698,
+                  3739.75,
+                  3677,
+                  3687.75
+                ]
+              }
+            },
+            "noUnfold": {
+              "wasmNs": [
+                9377056.000001175,
+                9156231.250000928,
+                8948718.999999983,
+                9039626.249999855,
+                9098459.99999925,
+                9258533.99999869,
+                8967792.250001367,
+                28153126.499999415,
+                8989000.749999832
+              ],
+              "counters": {
+                "steps": 93406,
+                "peakActiveNodes": 213,
+                "peakBitDequeBytes": 5632,
+                "tableLookups": 1488,
+                "splices": 36222,
+                "muxDemuxFusions": 4587,
+                "specRollbacks": 8,
+                "specUpstreamAborts": 0,
+                "specTailSplices": 8,
+                "afterSettlements": 0
+              },
+              "native": {
+                "decodeNs": [
+                  2885.5,
+                  2854.25,
+                  2990,
+                  2677.25,
+                  2802.5,
+                  2729.25,
+                  2771,
+                  2739.5,
+                  2812.5
+                ],
+                "evalNs": [
+                  2021454,
+                  2015839,
+                  2085246,
+                  2002849.5,
+                  2008651.75,
+                  2032204.25,
+                  2004818.25,
+                  2088111,
+                  2017256.25
+                ],
+                "encodeNs": [
+                  3687.25,
+                  3625.25,
+                  6864.5,
+                  3656.25,
+                  4083.25,
+                  3573,
+                  3573,
+                  4020.75,
+                  3583.25
+                ]
+              }
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

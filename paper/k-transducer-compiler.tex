@@ -560,15 +560,49 @@ Native \ktvm{} took 1.14~s for $s^9$, compared with 3.63~s for \kvm{}. On Wasm t
 We ran a two-branch \texttt{spec} over \texttt{bits[]} on the v9.0.0 JavaScript reference VM. The first branch consumed leading \texttt{0} tags, returned the empty sequence on the terminator, and failed on a \texttt{1}. The second branch forwarded the original input. Each input contained 1{,}024 digits and a terminator, encoded in 2{,}050 bits.
 We recorded the replay deque's logical length after each tap step. Placing the sole \texttt{1} first gave a peak of 30 bits, one full tap transfer. Placing it last gave a peak of 2{,}050 bits, the entire input payload. Both runs recorded one rollback and returned the original sequence. The rollback counts in Table~\ref{tab:bench} therefore leave open how much input each choice retained. The experiment can be reproduced from the repository root with \texttt{node paper/replay-diagnostic.mjs}.
 
+\subsection{Controlled compiler experiments}
+\label{sec:experiments}
+We ran a second suite specifically to decide which compiler changes to investigate. The runner and archived samples are in \texttt{harness/experiments/}. Five K relations exercise different parts of the implementation. The streaming fixture's \texttt{lsb\_add} and the standard library's \texttt{times} test arithmetic. Identity and \texttt{reverse} take the same packed lists, so changing element width at fixed list length reveals costs that depend on payload size. The JSON parser takes arrays of objects with the same field names and a Unicode string. Replacing one numeric digit in each object changes number conversion while keeping input and output lengths fixed.
+
+Each optimized module ran on Wasm and native ARM64 Linux (Node.js 22.23.1, Clang 23.1.5). We repeated the suite in two fresh processes. Each run discarded three warm-up batches and measured nine batches of four requests per input and variant. The Wasm clock covers the wire runner. For native execution we timed validation and input preparation, evaluation, and output framing and cleanup inside a persistent executable, excluding IPC. Compilation was timed separately. Every timed call had to reproduce the expected output envelope. Each JSON variant also had to return partial failure for a truncated document. An untimed execution on the JavaScript reference VM counted node allocations, procedure spawns, and replay bits for each choice.
+
+\begin{table}[htbp]
+\centering
+\caption{Paired inputs with the default optimizer. Each timing is the median of the nine per-call batch means in one run, in microseconds. Node counts come from the separate reference execution. Each eight-object JSON frame occupies 612 input bytes and 913 output bytes.}
+\label{tab:controlled}
+\footnotesize
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+ & \multicolumn{2}{c}{Wasm} & \multicolumn{2}{c}{Native} & Reference VM \\
+Input & Run A & Run B & Run A & Run B & Nodes allocated \\
+\midrule
+Parse eight objects, digit \texttt{0} & 3,425 & 3,473 & 692 & 697 & 16,064 \\
+Parse eight objects, digit \texttt{1} & 8,969 & 10,956 & 1,955 & 2,144 & 52,360 \\
+Parse eight objects, digit \texttt{7} & 9,037 & 9,246 & 2,062 & 2,031 & 54,016 \\
+Identity, 128 elements of 64 digits & 274 & 290 & 45.7 & 46.3 & 2 \\
+Reverse, same list                  & 621 & 627 & 119 & 113 & 746 \\
+Multiply, 128-bit operands          & 2,839 & 2,751 & 685 & 675 & 13,832 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
 % ============================================================================
 \section{Investigating Changes to the Compiler}
 \label{sec:conclusion}
 % ============================================================================
 
-The concrete module is a convenient starting point for an experiment. Save the network produced by the lowerer, run it on a fixed set of input envelopes, then run the optimized module on the same inputs. For a successful case, compare the output schema and payload. Include a failing case whenever a pass changes which fields or branches are evaluated. The conformance suite in \texttt{ktvm/test-conformance.mjs} uses the tree evaluator as a reference. The optimizer tests in \texttt{ktvm/test-optimize.mjs} also check generated instructions and execution counters. The measurements in Section~\ref{sec:eval} suggest the following experiments.
+For repeated execution on the workloads in Table~\ref{tab:controlled}, we would investigate the following changes in order. The first has a matched control that isolates the cost of processing a nonzero numeral. The second has a direct phase measurement. The third transfers a result observed in one fused loop to a more complex caller and needs a fresh test there.
+\begin{enumerate}
+  \item \textbf{Specialize exact integer conversion.} The JSON library already has a direct path for zero. For the eight literals \texttt{1}, the reference VM spawned \texttt{f64\_div\_steps} 424 times and \texttt{f64\_lsb\_sub\_step} 832 times. The nonzero integer path in \texttt{dj\_decimal\_to\_float64} supplies a constant denominator of one. Test whether specializing that call shortens execution for exactly representable integers. Include signed zero, rounding boundaries, fractions, and exponents in the correctness checks.
+  \item \textbf{Reduce copying during wire validation.} On the wide-list identity case, native input preparation took 38.2 and 38.8~$\mu$s in the two runs, about 84\% of the request. With eight-digit elements it took 6.2 and 5.6~$\mu$s at the same list length. The current native runner validates the payload while copying it from a temporary deque into the root input. Test a scanner that reads the immutable frame directly, using the same identity and reversal inputs and malformed frames.
+  \item \textbf{Reduce repeated arithmetic helper calls.} With tables disabled, 512-digit addition took 597--602~$\mu$s native without fusion and 9.0--9.3~$\mu$s with the fusion pipeline. That loop already benefits from fusion. The 128-bit multiplication still spawns two specializations of \texttt{lsb\_add} 510 times in total on the reference VM. Inspect the call boundaries around those helpers, then measure any change in allocations, code size, and elapsed time on both targets.
+\end{enumerate}
+
+\paragraph{When compilation is on the critical path.}
+For a short-lived command, time to the first result changes the order of investigation. We compiled identical generated C for the JSON parser at two Clang optimization levels. In runs A and B, \texttt{-O1} took 7.53 and 8.47~s, and \texttt{-O3} took 9.91 and 9.84~s. The \texttt{-O3} executable processed the eight \texttt{1} literals faster in both runs. Dividing its extra compilation time by the saving per request gives about 20,700 requests in A and 3,200 in B. Artifact lifetime and measurements on the intended host should guide the choice.
 
 \paragraph{Input retained by ordered choice.}
-The JSON benchmark counts rollbacks. The diagnostic in Section~\ref{sec:eval} suggests adding a measurement at each \texttt{spec} site in \texttt{ktvm/vm.mjs} for the peak number of input bits saved for replay. Where that number is large, the compiler could look for a tag after which every remaining alternative would fail locally without demanding more input. Packrat parsers use inferred cuts to release storage held for backtracking~\cite{mizushima2010cuts}. In K, such a cut must preserve upstream failure and any enclosing choice's replay. A fallback that returns its input, as in the diagnostic, can still succeed after an arbitrarily long prefix.
+In each eight-object parse, the number-parsing choice rolled back eight times and restored just 16 bits in total. The other completed choice peaked at eight saved bits. For these inputs, changing number conversion has a stronger experimental basis than changing replay. The late-failure control in Section~\ref{sec:eval} still motivates testing other parsers and inputs. Packrat parsers use inferred cuts to release storage held for backtracking~\cite{mizushima2010cuts}. A corresponding optimization in K must preserve upstream failure and any enclosing choice's replay.
 
 \paragraph{Repeated scans of packed products.}
 The native profiles attribute time to schema scanning but do not count repeated scans of a particular field. The lazy JavaScript codec in \texttt{codecs/runtime/prefix-codec.mjs} already remembers field offsets as it traverses a product. Gibbon's compilers use locations to traverse packed data and selectively store information for random access~\cite{vollmer2019gibbon,koparkar2021parallel}. One experiment would record selected offsets alongside an immutable input frame when validating it. Count repeated scans avoided, charge the time and space for the index, and compare with the current \texttt{mux}/\texttt{demux} fusion. A single-consumer traversal provides a control.

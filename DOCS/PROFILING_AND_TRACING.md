@@ -13,6 +13,7 @@ Run commands from the repository root; LLVM lanes need Clang.
 | `npm run perf:int` | Integer arithmetic |
 | `npm run perf:ieee` | Binary64 arithmetic |
 | `npm run perf:mult` | Multiplication algorithm comparison |
+| `node harness/experiments/bottlenecks.mjs > results.json` | Paired kTVM compiler-pass, wire, arithmetic, JSON and native build experiments |
 | `npm run benchmark` | End-to-end artifact/execution measurements |
 | `npm run benchmark:html` | Render generated benchmark-results.json |
 
@@ -70,3 +71,9 @@ or performance guarantees. For an in-depth architectural comparison of kVM and
 kTVM across arithmetic, list, IEEE 754, and JSON workloads, see the
 [kVM vs. kTVM comparative study](KVM_VS_KTVM_COMPARATIVE_STUDY.md). Use the
 [test suites](../tests/README.md) for regression verification.
+
+The kTVM experiments include two ARM64 baseline runs, per-phase timings and
+an ordered list of candidate compiler improvements. To compare a new revision,
+run the same fixtures and print medians and interquartile ranges with
+`node harness/experiments/summarize.mjs results.json`.
+See the [experiment design and baseline](../harness/experiments/README.md).
