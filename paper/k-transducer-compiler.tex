@@ -434,6 +434,8 @@ The WebAssembly backend (\texttt{ktvm/wasm/}) generates Wasm text and assembles 
 
 The native backend (\texttt{ktvm/llvm/}) emits C99, which Clang compiles with \texttt{-O3} by default. The resulting executable reads and writes \kwire{} on standard input and output. The runtime has fast paths for fixed-width values and recursive bit sequences, can emit simple constructors without allocating transient nodes, and recycles storage for retired nodes, channels, and buffers.
 
+Streaming in these implementations takes place between internal producers and consumers. The Wasm runner accepts a complete wire buffer, and the native command reads its input before starting the network. Both return the framed result after the root output closes. Even with an incremental input interface, the layout would constrain latency. For example, the streaming \texttt{lsb\_add} fixture accepts a product with fields \texttt{x} and \texttt{y}. The first sum digit of two nonempty operands depends on both low-order digits, yet the wire carries the entire encoding of \texttt{x} before the first digit of \texttt{y}. A one-pass reader must retain information about \texttt{x} across that boundary even though the addition kernel itself needs only one carry bit between digit pairs.
+
 % ============================================================================
 \section{Empirical Evaluation: \ktvm{} vs.\ Heap-Allocated \kvm{}}
 \label{sec:eval}
@@ -516,14 +518,28 @@ At $L=1{,}000$, the \kvm{} Wasm evaluation sample was 2.96~ms, while the mean en
 \paragraph{Arithmetic and parsing.}
 Native \ktvm{} took 1.14~s for $s^9$, compared with 3.63~s for \kvm{}. On Wasm the same computation took 4.66~s and 2.02~s respectively. Tables accelerate inner arithmetic loops, while the outer computation still requires scheduling (about 33.4 million \ktvm{} steps in the Wasm run). These timings measure the combined effect of the optimization passes and the runtime. In the native profiles, schema scanning accounted for about 11\% of samples on $s^9$ and 25\% on the 60-object JSON input. Locating a variable-width field in a packed product requires scanning preceding fields. The 60-object parse completed in 89.8~ms on native \ktvm{} and exited with status~3 on native \kvm{}.
 
+\paragraph{How much input does one rollback retain?}
+We ran a two-branch \texttt{spec} over \texttt{bits[]} on the v9.0.0 JavaScript reference VM. The first branch consumed leading \texttt{0} tags, returned the empty sequence on the terminator, and failed on a \texttt{1}. The second branch forwarded the original input. Each input contained 1{,}024 digits and a terminator, encoded in 2{,}050 bits.
+We recorded the replay deque's logical length after each tap step. Placing the sole \texttt{1} first gave a peak of 30 bits, one full tap transfer. Placing it last gave a peak of 2{,}050 bits, the entire input payload. Both runs recorded one rollback and returned the original sequence. The rollback counts in Table~\ref{tab:bench} therefore leave open how much input each choice retained. The experiment can be reproduced from the repository root with \texttt{node paper/replay-diagnostic.mjs}.
+
 % ============================================================================
-\section{Related Work and Conclusion}
+\section{Related Work and Directions for \ktvm{}}
 \label{sec:conclusion}
 % ============================================================================
 
 K's choice and product combinators take inspiration from CCS~\cite{milner1989ccs} and CSP~\cite{hoare1985csp}. At the implementation level, single-writer, single-reader channels also recall Kahn process networks~\cite{kahn1974semantics}. Ordered choice gives the K machine an additional obligation. A speculative branch may already have consumed some input when it fails, so the runtime must restore that input before the next branch can use it.
 
-Regular tree automata provide the vocabulary for schemas~\cite{comon2008tree}, with related applications to pattern matching on XML trees~\cite{hosoya2003regular}. Gibbon's LoCal calculus~\cite{vollmer2019gibbon} uses locations and regions to compile traversals over serialized algebraic data. K's layout presents a related problem at bit granularity. A value may occupy zero bits, a tag may cross a byte boundary, and a field may have no fixed offset. The schema and the scanner's traversal state together determine where the next value begins. The cycle-ratio criterion for content inspection~\cite{yazdani2006speed} estimates how many bits a generated kernel can process per table lookup along a recurring path.
+\paragraph{What can a single pass guarantee?}
+Alur and D'Antoni's streaming tree transducers read a nested word once, use a stack whose pushes and pops follow the input nesting, and restrict how variables holding pieces of output may be combined. These restrictions yield linear-time evaluation and decidable equivalence for their model~\cite{alur2017stt}. In \ktvm{}, the schema supplies the structure implicit in the bits. A channel has a single reader, but a \texttt{tee} may duplicate its payload and a speculative branch may replay it. A separate line of work by Kodama, Suenaga, and Kobayashi uses ordered linear types to identify tree programs that can consume input in traversal order~\cite{kodama2008ordered}. An analogous compiler analysis could identify K procedures that consume each field once in wire order and expose any field that must be retained. Input order and output delay deserve separate treatment. List reversal can consume the input in order, but it must retain earlier elements until it knows the last one.
+
+\paragraph{When is a prefix observable?}
+XStream interleaves XML parsing, transformation by term rewriting, and emission of the available output prefix~\cite{frisch2007xstream}. Cutler et al.\ give a complementary correctness criterion. In their stream calculus a type derivative describes what may follow a prefix, and their homomorphism theorem establishes that splitting the input into chunks preserves the result~\cite{cutler2024stream}. For a future incremental \ktvm{} interface, the corresponding test would feed the same envelope whole and in fragments, including splits inside a tag or between the schema header and payload. In terminating runs with ample resources, every partition should yield the same output envelope or failure as the whole-frame runner. A temporary lack of bits must suspend the scanner, and a truncated final frame must still be rejected. A transactional sink could accept provisional output and publish it only on success. Time to the first internally produced bit and time to the first externally committed bit would then measure two distinct properties.
+
+\paragraph{When can the machine discard replay?}
+Mizushima, Maeda, and Yamaguchi infer cuts in parsing expression grammars so a packrat parser can release storage held for backtracking~\cite{mizushima2010cuts}. In \ktvm{}, entry-guard analysis already removes speculation when opening tags distinguish the branches. A later tag can also settle a choice. Suppose the compiler can prove that every remaining alternative would fail locally on the prefix already read, without demanding more input. The machine could then discard the replay held for that choice and keep running the active branch. It must still propagate upstream failure and preserve replay needed by any enclosing choice. The identity fallback in the diagnostic above illustrates the limit of this optimization. Even a long run of zeros leaves that fallback viable. Measuring peak replay bits per choice on \texttt{parse\_json} would identify which sites merit this analysis.
+
+\paragraph{Which field boundaries are worth remembering?}
+Regular tree automata and XML pattern matching describe the shapes being traversed~\cite{comon2008tree,hosoya2003regular}. Gibbon's LoCal calculus uses locations and regions to traverse packed algebraic values~\cite{vollmer2019gibbon}. Parallel Gibbon selectively adds random-access information so independent traversals can reach different parts of a packed value~\cite{koparkar2021parallel}. K already has a small-scale analogue in its lazy JavaScript codec, which remembers field offsets as it scans a product. A candidate for \ktvm{} is to record selected bit offsets alongside an immutable input frame during validation and reuse them when several consumers project from the same product. Keeping the offsets outside the frame preserves the wire format. A comparison with the existing \texttt{mux}/\texttt{demux} fusion should charge index construction time and bytes, count repeated scans avoided, and include a single-consumer traversal where the index may never pay for itself.
 
 \paragraph{Conclusion.}
 The first K paper paired a tree with the schema needed to interpret it. In \ktvm{} that schema also determines where a constructor can emit a prefix, where a projection must scan, and where the runtime can hand a buffer from one producer to another. Ordered choice and discarded inputs explain why a scheduler for packed values needs replay and failure propagation in addition to bit operations. The implementation ships with the JavaScript, WebAssembly, and native backends in K v9.0.0~\cite{k2026github}.
@@ -578,6 +594,36 @@ H.~Hosoya and B.~C.~Pierce.
 M.~Vollmer, C.~Koparkar, M.~Rainey, L.~Sakka, M.~Kulkarni, and R.~R.~Newton.
 \newblock {LoCal}: A language for programs operating on serialized data.
 \newblock In \emph{Proceedings of the 40th ACM SIGPLAN Conference on Programming Language Design and Implementation (PLDI 2019)}, pages 48--62. ACM, 2019. \url{https://doi.org/10.1145/3314221.3314631}.
+
+\bibitem{alur2017stt}
+R.~Alur and L.~D'Antoni.
+\newblock Streaming tree transducers.
+\newblock \emph{Journal of the ACM}, 64(5), article 31, 2017. \url{https://doi.org/10.1145/3092842}.
+
+\bibitem{kodama2008ordered}
+K.~Kodama, K.~Suenaga, and N.~Kobayashi.
+\newblock Translation of tree-processing programs into stream-processing programs based on ordered linear type.
+\newblock \emph{Journal of Functional Programming}, 18(3), 333--371, 2008. \url{https://doi.org/10.1017/S0956796807006570}.
+
+\bibitem{frisch2007xstream}
+A.~Frisch and K.~Nakano.
+\newblock Streaming XML transformations using term rewriting.
+\newblock In \emph{Programming Language Technologies for XML (PLAN-X 2007)}, pages 2--13, 2007. \url{https://gallium.inria.fr/~frisch/xstream/long.pdf}.
+
+\bibitem{cutler2024stream}
+J.~W.~Cutler, C.~Watson, E.~Nkurumeh, P.~Hilliard, H.~Goldstein, C.~Stanford, and B.~C.~Pierce.
+\newblock Stream types.
+\newblock \emph{Proceedings of the ACM on Programming Languages}, 8(PLDI), article 204, 2024. \url{https://doi.org/10.1145/3656434}.
+
+\bibitem{mizushima2010cuts}
+K.~Mizushima, A.~Maeda, and Y.~Yamaguchi.
+\newblock Packrat parsers can handle practical grammars in mostly constant space.
+\newblock In \emph{Workshop on Program Analysis for Software Tools and Engineering (PASTE 2010)}, pages 29--36. ACM, 2010. \url{https://doi.org/10.1145/1806672.1806679}.
+
+\bibitem{koparkar2021parallel}
+C.~Koparkar, M.~Rainey, M.~Vollmer, M.~Kulkarni, and R.~R.~Newton.
+\newblock Efficient tree-traversals: Reconciling parallelism and dense data representations.
+\newblock \emph{Proceedings of the ACM on Programming Languages}, 5(ICFP), article 91, 2021. \url{https://doi.org/10.1145/3473596}.
 
 \bibitem{kstudy}
 W.~Fraczak.
