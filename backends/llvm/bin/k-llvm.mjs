@@ -74,7 +74,8 @@ function getBackendFingerprint() {
     "src/kvm2llvm.mjs",
     "src/executable.mjs",
     "runtime/krt.c",
-    "runtime/krt.h"
+    "runtime/krt.h",
+    "runtime/packed-value.inc"
   ]) {
     const full = path.join(root, relPath);
     if (fs.existsSync(full)) {

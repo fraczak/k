@@ -42,3 +42,24 @@ const emptyList = parseIntCodec("[]");
 const emptyWire = encodeToWire(emptyList, INT_LIST_PATTERN);
 const decodedEmpty = decodeWire(emptyWire).value;
 assert.equal(printInt(decodedEmpty), "[]");
+
+// A packed value keeps its source alive and independent of the caller's buffer.
+const ownedFrame = Buffer.from(listWire);
+const ownedList = decodeWire(ownedFrame).value;
+ownedFrame.fill(0);
+assert.equal(printInt(ownedList), "[0,1,2]");
+
+const choice = [["closed-union", [["a", 1], ["b", 1], ["c", 1]]], ["closed-product", []]];
+const frameFor = tag => encodeToWire(Value.variant(tag, Value.product({})), choice);
+const malformedChoice = Buffer.from(frameFor("b"));
+const otherChoice = frameFor("c");
+for (let i = 0; i < malformedChoice.length; i++) malformedChoice[i] |= otherChoice[i];
+assert.throws(() => decodeWire(malformedChoice), /choice/i);
+assert.throws(() => decodeWire(Buffer.concat([listWire, Buffer.from([1])])), /padding/);
+
+const zero = Value.variant("0", Value.product({}));
+const bitSchema = [["closed-union", [["0", 1], ["1", 1]]], ["closed-product", []]];
+const firstZero = decodeWire(encodeToWire(zero, bitSchema));
+const otherZero = decodeWire(encodeToWire(zero));
+assert.notDeepEqual(firstZero.pattern, otherZero.pattern);
+assert.deepEqual(firstZero.value.pattern, firstZero.pattern);

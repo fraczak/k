@@ -79,8 +79,11 @@ A module contains the reachable functions, the arena runtime from
 The entry ABI is `(input_pointer i32) -> (output_pointer i32, ok i32)`.
 `ok = 1` means a defined result; `ok = 0` means ordinary partial failure.
 
-The host decodes a wire value, writes it into linear memory, invokes the
-entry, reads the result under its output pattern, and writes a wire value.
+For wire input, the host validates the frame and supplies an immutable packed
+view. A field projection or variant match asks the host for one child through
+the exported `view_access` table. Constructed nodes live in linear memory
+and can hold those child handles. The host encodes the result before it releases
+the views. Older modules without the table receive arena pointers as before.
 `instantiateWasmArtifact` also exposes `executeValue` for in-memory `Value`
 input/output and optional phase tracing.
 

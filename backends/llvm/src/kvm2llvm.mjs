@@ -58,6 +58,7 @@ export function runtimeDeclarations() {
     "declare void @k_rt_rewind(ptr, %k_rt_mark)",
     "declare ptr @k_rt_compact(ptr, ptr, ptr)",
     "declare ptr @k_rt_alloc(ptr, i64)",
+    "declare ptr @k_value_outer(ptr)",
     "declare ptr @k_unit(ptr)",
     "declare ptr @k_bit0(ptr)",
     "declare ptr @k_bit1(ptr)",
@@ -69,6 +70,7 @@ export function runtimeDeclarations() {
     "declare ptr @k_product_get(ptr, ptr)",
     "declare ptr @k_product_get_n(ptr, ptr, i64)",
     "declare ptr @k_product_get_at(ptr, i64)",
+    "declare i32 @k_field_has_label(ptr, ptr, i64)",
     "declare ptr @k_variant(ptr, ptr, ptr)",
     "declare ptr @k_variant_n(ptr, ptr, i64, ptr)",
     "declare ptr @k_variant_borrowed_n(ptr, ptr, i64, ptr)",
@@ -150,7 +152,14 @@ function lowerRawVariant(ctx, tag, payload) {
   return variant;
 }
 
+function inspectValue(ctx, input) {
+  const outer = ctx.tempName("outer");
+  ctx.lines.push(`  ${outer} = call ptr @k_value_outer(ptr ${input})`);
+  return outer;
+}
+
 function lowerProductGetAt(ctx, input, edgeIndex, label = null) {
+  input = inspectValue(ctx, input);
   const nonNullBlock = ctx.blockName("product_non_null");
   const productBlock = ctx.blockName("product_kind");
   const fieldBlock = ctx.blockName("product_field");
@@ -171,7 +180,7 @@ function lowerProductGetAt(ctx, input, edgeIndex, label = null) {
   const count = loadI64At(ctx, input, K_VALUE_PRODUCT_COUNT_OFFSET, "product_count");
   const inRange = ctx.tempName("product_index_ok");
   ctx.lines.push(`  ${inRange} = icmp ugt i64 ${count}, ${edgeIndex}`);
-  ctx.lines.push(`  br i1 ${inRange}, label %${fieldBlock}, label %${missingBlock}`);
+  ctx.lines.push(`  br i1 ${inRange}, label %${fieldBlock}, label %${label ? fallbackBlock : missingBlock}`);
 
   ctx.lines.push(`${fieldBlock}:`);
   const fields = loadPtrAt(ctx, input, K_VALUE_PRODUCT_FIELDS_OFFSET, "product_fields_ptr");
@@ -179,9 +188,10 @@ function lowerProductGetAt(ctx, input, edgeIndex, label = null) {
   const value = loadPtrAt(ctx, slot, K_FIELD_VALUE_OFFSET, "field");
 
   if (label) {
-    const fLabel = loadPtrAt(ctx, slot, K_FIELD_LABEL_OFFSET, "field_label");
+    const checked = ctx.tempName("field_checked");
+    ctx.lines.push(`  ${checked} = call i32 @k_field_has_label(ptr ${slot}, ptr ${label.pointer}, i64 ${label.length})`);
     const labelMatch = ctx.tempName("label_match");
-    ctx.lines.push(`  ${labelMatch} = icmp eq ptr ${fLabel}, ${label.pointer}`);
+    ctx.lines.push(`  ${labelMatch} = icmp ne i32 ${checked}, 0`);
     ctx.lines.push(`  br i1 ${labelMatch}, label %${doneBlock}, label %${fallbackBlock}`);
 
     ctx.lines.push(`${fallbackBlock}:`);
@@ -681,7 +691,7 @@ function lowerKVMFunction(kvmFunc, symbol, funcName, moduleCtx, linkage = "", op
           const label = ctx.labelRef(inst.label);
           let val;
           if (edgeIndex >= 0 && ctx.runtimeMode !== "compact") {
-            val = lowerProductGetAt(ctx, input, edgeIndex, null);
+            val = lowerProductGetAt(ctx, input, edgeIndex, label);
           } else {
             val = ctx.tempName("field");
             ctx.lines.push(`  ${val} = call ptr @k_product_get_n(ptr ${input}, ptr ${label.pointer}, i64 ${label.length})`);
@@ -692,7 +702,7 @@ function lowerKVMFunction(kvmFunc, symbol, funcName, moduleCtx, linkage = "", op
           break;
         }
         case "project_variant": {
-          const input = getReg(inst.src);
+          const input = inspectValue(ctx, getReg(inst.src));
           nullCheck(ctx, input, failTarget);
           const label = ctx.labelRef(inst.tag);
           const matchBlock = ctx.blockName("tag_match");
@@ -993,12 +1003,11 @@ function lowerIntrinsicCall(ctx, name, input, failTarget) {
   }
 
   if (name.startsWith("float64_")) {
-    const rawVal = loadPtrAt(ctx, input, K_VALUE_VARIANT_PAYLOAD_OFFSET, "f64_payload");
-    const fVal = ctx.tempName("f64");
-    ctx.lines.push(`  ${fVal} = load double, ptr ${rawVal}`);
-
     switch (name) {
       case "float64_neg": {
+        const rawVal = loadPtrAt(ctx, inspectValue(ctx, input), K_VALUE_VARIANT_PAYLOAD_OFFSET, "f64_payload");
+        const fVal = ctx.tempName("f64");
+        ctx.lines.push(`  ${fVal} = load double, ptr ${rawVal}`);
         const res = ctx.tempName("f64_neg");
         ctx.lines.push(`  ${res} = fneg double ${fVal}`);
         return lowerBoxFloat64(ctx, res);
@@ -1009,8 +1018,8 @@ function lowerIntrinsicCall(ctx, name, input, failTarget) {
       case "float64_div": {
         const leftPtr = lowerProductGetAt(ctx, input, 0);
         const rightPtr = lowerProductGetAt(ctx, input, 1);
-        const lRaw = loadPtrAt(ctx, leftPtr, K_VALUE_VARIANT_PAYLOAD_OFFSET, "f64_lpayload");
-        const rRaw = loadPtrAt(ctx, rightPtr, K_VALUE_VARIANT_PAYLOAD_OFFSET, "f64_rpayload");
+        const lRaw = loadPtrAt(ctx, inspectValue(ctx, leftPtr), K_VALUE_VARIANT_PAYLOAD_OFFSET, "f64_lpayload");
+        const rRaw = loadPtrAt(ctx, inspectValue(ctx, rightPtr), K_VALUE_VARIANT_PAYLOAD_OFFSET, "f64_rpayload");
         const lVal = ctx.tempName("f64_l");
         const rVal = ctx.tempName("f64_r");
         ctx.lines.push(`  ${lVal} = load double, ptr ${lRaw}`);
@@ -1026,8 +1035,8 @@ function lowerIntrinsicCall(ctx, name, input, failTarget) {
   if (name.startsWith("int32_")) {
     const leftPtr = lowerProductGetAt(ctx, input, 0);
     const rightPtr = lowerProductGetAt(ctx, input, 1);
-    const lVal = loadI32At(ctx, leftPtr, K_VALUE_VARIANT_PAYLOAD_OFFSET, "i32_l");
-    const rVal = loadI32At(ctx, rightPtr, K_VALUE_VARIANT_PAYLOAD_OFFSET, "i32_r");
+    const lVal = loadI32At(ctx, inspectValue(ctx, leftPtr), K_VALUE_VARIANT_PAYLOAD_OFFSET, "i32_l");
+    const rVal = loadI32At(ctx, inspectValue(ctx, rightPtr), K_VALUE_VARIANT_PAYLOAD_OFFSET, "i32_r");
 
     switch (name) {
       case "int32_add":

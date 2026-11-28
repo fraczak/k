@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { isProduct, isVariant } from "@fraczak/k/Value.mjs";
 import { exportPatternGraph } from "@fraczak/k/codecs/runtime/codec.mjs";
-import { patternToPropertyList } from "@fraczak/k/codecs/runtime/pattern-json.mjs";
+import { patternToPropertyList, propertyListToPattern } from "@fraczak/k/codecs/runtime/pattern-json.mjs";
 import { specializeKVM } from "@fraczak/k/kvm.mjs";
 import { compileObjectToLLVM } from "./llvm.mjs";
 import { compileKVMModuleToLLVM } from "./kvm2llvm.mjs";
@@ -48,8 +48,8 @@ const patternKindConstants = {
   "closed-union": "KP_CLOSED_UNION"
 };
 
-function emitPattern(name, pattern) {
-  if (!Array.isArray(pattern)) throw new Error(`${name} pattern must be a property-list array`);
+function emitPattern(name, propertyList) {
+  const pattern = patternToPropertyList(propertyListToPattern(propertyList));
   const lines = [];
   for (let nodeIndex = 0; nodeIndex < pattern.length; nodeIndex++) {
     const node = pattern[nodeIndex];
@@ -195,7 +195,10 @@ export function compileAndRunLLVM(llvm, { input, expected = null, tmpPrefix = "k
   }
 }
 
-export function stdioDriverSource({ inputPattern = null, outputPattern = null } = {}) {
+export function stdioDriverSource({ inputPattern = null, outputPattern = null, mixedValues = false } = {}) {
+  const decodePrefix = mixedValues ? "k_decode_packed_with_prefix" : "k_decode_wire_value_with_prefix";
+  const decodeEnvelope = mixedValues ? "k_decode_packed_envelope" : "k_decode_wire_envelope";
+  const readEnvelope = mixedValues ? "k_read_packed_envelope" : "k_read_wire_envelope";
   if (inputPattern == null || outputPattern == null) {
     return [
       '#include "krt.h"',
@@ -288,9 +291,9 @@ export function stdioDriverSource({ inputPattern = null, outputPattern = null } 
     "}",
     "",
     "static int run_payload(k_rt *rt, k_wire_prefix *input_prefix, k_wire_prefix *output_prefix, const unsigned char *payload, size_t length) {",
-    "  k_value *fast_input = k_decode_wire_value_with_prefix(payload, length, input_prefix, &compiled_input_pattern, rt);",
+    `  k_value *fast_input = ${decodePrefix}(payload, length, input_prefix, &compiled_input_pattern, rt);`,
     "  if (fast_input != 0) return run_value(rt, output_prefix, fast_input);",
-    "  k_wire_input input = k_decode_wire_envelope(payload, length, rt);",
+    `  k_wire_input input = ${decodeEnvelope}(payload, length, rt);`,
     "  if (input.value == 0 || input.pattern == 0) {",
     "    k_wire_input_free(input);",
     "    return 2;",
@@ -350,14 +353,13 @@ export function stdioDriverSource({ inputPattern = null, outputPattern = null } 
     "      return 6;",
     "    }",
     "    if (tracing) t1 = monotonic_ns();",
-    "    k_value *in_val = k_decode_wire_value_with_prefix(payload, length, &input_prefix, &compiled_input_pattern, rt);",
+    `    k_value *in_val = ${decodePrefix}(payload, length, &input_prefix, &compiled_input_pattern, rt);`,
     "    if (in_val == 0) {",
-    "      k_wire_input envelope = k_decode_wire_envelope(payload, length, rt);",
+    `      k_wire_input envelope = ${decodeEnvelope}(payload, length, rt);`,
     "      if (envelope.value != 0 && envelope.pattern != 0 && k_pattern_compatible(envelope.pattern, &compiled_input_pattern)) {",
     "        in_val = envelope.value;",
-    "      } else {",
-    "        k_wire_input_free(envelope);",
     "      }",
+    "      k_wire_input_free(envelope);",
     "    }",
     "    free(payload);",
     "    if (in_val == 0) {",
@@ -436,7 +438,7 @@ export function stdioDriverSource({ inputPattern = null, outputPattern = null } 
     "  k_rt *input_rt = k_rt_new();",
     "  k_rt *run_rt = k_rt_new();",
     "  if (input_rt == 0 || run_rt == 0) return 1;",
-    "  k_wire_input input = k_read_wire_envelope(stdin, input_rt);",
+    `  k_wire_input input = ${readEnvelope}(stdin, input_rt);`,
     "  if (input.value == 0 || input.pattern == 0) {",
     "    k_wire_input_free(input);",
     "    k_rt_free(run_rt);",
@@ -478,7 +480,7 @@ export function stdioDriverSource({ inputPattern = null, outputPattern = null } 
     "  k_rt *rt = k_rt_new();",
     "  if (rt == 0) return 1;",
     "  k_wire_prefix output_prefix = k_wire_prefix_for_pattern(&compiled_output_pattern);",
-    "  k_wire_input input = k_read_wire_envelope(stdin, rt);",
+    `  k_wire_input input = ${readEnvelope}(stdin, rt);`,
     "  if (input.value == 0 || input.pattern == 0) {",
     "    k_wire_prefix_free(output_prefix);",
     "    k_rt_free(rt);",
@@ -568,6 +570,7 @@ export function compileObjectToExecutable(
     });
   compileLLVMToExecutable(llvm, outputPath, {
     driver: stdioDriverSource({
+      mixedValues: true,
       inputPattern: compiledInputPattern,
       outputPattern
     }),
@@ -602,6 +605,7 @@ export function compileKVMToExecutable(kvmInput, outputPath, {
   });
   compileLLVMToExecutable(llvm, outputPath, {
     driver: stdioDriverSource({
+      mixedValues: true,
       inputPattern: compiledInputPattern,
       outputPattern
     }),

@@ -23,6 +23,7 @@ if (process.argv.includes("-h") || process.argv.includes("--help")) {
 }
 
 const tests = [
+  ["mixed values", node, ["../tests/mixed-values.mjs", "llvm"]],
   ["tests/test-llvm.mjs", node, ["tests/test-llvm.mjs"]],
   [
     "tests/test-open-product-misalignment.mjs",

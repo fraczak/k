@@ -76,6 +76,13 @@ runner checks incoming schemas against the compiled contract and serializes
 the result with its output pattern. Partial failure is distinct from malformed
 input, type errors, or compiler failures.
 
+The object and kVM executable drivers accept wire input as validated packed
+views. Each view owns its backing through its input runtime. Matching or
+projecting caches one outer constructor. New nodes can retain the original
+child handles. Keep the input runtime alive until the result has been consumed.
+The encoder can forward a compatible span directly and can re-encode a
+different layout by label.
+
 The boxed C ABI is:
 
 ```c

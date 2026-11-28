@@ -41,8 +41,7 @@ import {
   wasmPtr,
   writeValueToArena as writeWasmValueToArena
 } from "../backends/wasm/src/wasm.mjs";
-import { emitLLVMModule } from "../backends/llvm/src/llvm.mjs";
-import { compileLLVMToExecutable, stdioDriverSource } from "../backends/llvm/src/executable.mjs";
+import { compileKVMToExecutable } from "../backends/llvm/src/executable.mjs";
 
 const scriptPath = fileURLToPath(import.meta.url);
 const root = path.resolve(path.dirname(scriptPath), "..");
@@ -327,7 +326,7 @@ async function prepareWasmRunner(testCase, relation, inputVal, state) {
 function llvmBackendFingerprint() {
   if (cachedLLVMBackendFingerprint != null) return cachedLLVMBackendFingerprint;
   const hash = sha256();
-  for (const relPath of ["src/llvm.mjs", "src/executable.mjs", "runtime/krt.c", "runtime/krt.h"]) {
+  for (const relPath of ["src/llvm.mjs", "src/kvm2llvm.mjs", "src/executable.mjs", "runtime/krt.c", "runtime/krt.h", "runtime/packed-value.inc"]) {
     hash.update(relPath);
     hash.update("\0");
     hash.update(fs.readFileSync(path.join(llvmRoot, relPath)));
@@ -362,7 +361,7 @@ function compileLLVMExecutable({ kvmArtifact, testCase }) {
   const clangOpt = llvmClangOpt(testCase.suite);
   const artifactBytes = Buffer.from(JSON.stringify(kvmArtifact));
   const hash = sha256();
-  hash.update("k-parent-benchmark-llvm-jit-v3\0");
+  hash.update("k-parent-benchmark-llvm-jit-v4\0");
   hash.update(llvmBackendFingerprint());
   hash.update("\0");
   hash.update(runtimeMode);
@@ -373,15 +372,9 @@ function compileLLVMExecutable({ kvmArtifact, testCase }) {
   const exePath = path.join(llvmCacheDir(), `${hash.digest("hex")}.exe`);
   if (!fs.existsSync(exePath)) {
     const tmpPath = path.join(llvmCacheDir(), `${path.basename(exePath)}.${process.pid}.tmp`);
-    const llvm = emitLLVMModule(kvmArtifact.kir, {
-      relation: kvmArtifact.relation,
-      runtimeMode
-    });
-    compileLLVMToExecutable(llvm, tmpPath, {
-      driver: stdioDriverSource({
-        inputPattern: canonicalPattern(kvmArtifact.inputPattern),
-        outputPattern: canonicalPattern(kvmArtifact.outputPattern)
-      }),
+    compileKVMToExecutable(kvmArtifact, tmpPath, {
+      inputPattern: canonicalPattern(kvmArtifact.inputPattern),
+      runtimeMode,
       clangOpt
     });
     fs.renameSync(tmpPath, exePath);

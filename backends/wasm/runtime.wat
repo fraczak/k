@@ -1,5 +1,18 @@
 (module
   (memory (export "memory") 1)
+  ;; Arena addresses are aligned. Odd handles refer to immutable host values.
+  ;; Standalone callers passing arena addresses need no imports or callbacks.
+  (type $view_access (func (param i32 i32) (result i32)))
+  (table (export "view_access") 1 funcref)
+  (func $variant_get (param $value i32) (param $tag i32) (result i32)
+    (if (i32.and (local.get $value) (i32.const 1))
+      (then (return (call_indirect (type $view_access) (local.get $value)
+                    (i32.sub (i32.const 0) (local.get $tag)) (i32.const 0)))))
+    (if (i32.eqz (local.get $value)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load (local.get $value)) (i32.const 12)) (then (return (i32.const 0))))
+    (if (i32.ne (i32.load offset=4 (local.get $value)) (local.get $tag)) (then (return (i32.const 0))))
+    (i32.load offset=8 (local.get $value)))
+
 
   ;; Start allocation at byte offset 1024 to leave a safety margin and avoid returning 0 (nullptr)
   (global $arena_free (export "arena_free") (mut i32) (i32.const 1024))
@@ -129,6 +142,10 @@
 
     local.get $mark
     global.set $arena_free
+    i32.const 0
+    global.set $oom_flag
+    i32.const 0
+    global.set $oom_size
   )
 
   ;; Compaction staging globals
@@ -240,10 +257,14 @@
           br $break_chain
         end
 
-        ;; 2. Check if < mark
+        ;; Host views and values older than the mark survive compaction.
         local.get $curr
         local.get $mark
         i32.lt_u
+        local.get $curr
+        i32.const 1
+        i32.and
+        i32.or
         if
           local.get $prev_dest
           if
@@ -488,6 +509,10 @@
     (local $size i32)
     (local $N i32)
     (local $i i32)
+
+    (if (i32.and (local.get $prod) (i32.const 1))
+      (then (return (call_indirect (type $view_access) (local.get $prod)
+                    (local.get $targetTagId) (i32.const 0)))))
 
     ;; 1. Null check
     local.get $prod

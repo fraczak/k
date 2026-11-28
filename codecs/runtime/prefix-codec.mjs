@@ -552,16 +552,16 @@ function encodeToWire(value, propertyList) {
 
 function readBitsAt(buffer, bitOffset, width) {
   if (width === 0) return 0;
-  if ((bitOffset + width - 1) >> 3 >= buffer.length) {
+  if (bitOffset + width > buffer.length * 8) {
     throw new Error("Unexpected end of bitstream");
   }
   if (width === 1) {
-    return (buffer[bitOffset >> 3] >> (7 - (bitOffset & 7))) & 1;
+    return (buffer[Math.floor(bitOffset / 8)] >> (7 - (bitOffset & 7))) & 1;
   }
   let v = 0;
   for (let i = 0; i < width; i++) {
     const pos = bitOffset + i;
-    v = (v << 1) | ((buffer[pos >> 3] >> (7 - (pos & 7))) & 1);
+    v = (v << 1) | ((buffer[Math.floor(pos / 8)] >> (7 - (pos & 7))) & 1);
   }
   return v;
 }
@@ -594,7 +594,7 @@ function fastSkipSubtree(
       const edges = node.edges;
       const count = edges.length;
       if (stackPtr + count > stack.length) {
-        const newStack = new Int32Array(stack.length * 2);
+        const newStack = new Int32Array(Math.max(stack.length * 2, stackPtr + count));
         newStack.set(stack);
         stack = newStack;
       }
@@ -628,6 +628,73 @@ function fastSkipSubtree(
     }
   }
   return bitOffset;
+}
+
+// Validate without constructing descendants. Keep each active node's bit
+// position so even zero-width recursive contracts terminate on invalid input.
+function validatePackedPayload(reader, pattern, contract) {
+  const plans = new Map();
+  let expectedId = contract ? 0 : null;
+  function planFor(id, node) {
+    if (expectedId == null || contract[expectedId][0] === "any") return null;
+    const key = id * contract.length + expectedId;
+    if (plans.has(key)) return plans.get(key);
+    const [kind, fields] = contract[expectedId];
+    const product = node.kind === NODE_KIND.CLOSED_PRODUCT || node.kind === NODE_KIND.OPEN_PRODUCT;
+    if (product !== kind.endsWith("product")) throw new TypeError("Input value has the wrong kind for the input pattern");
+    const expected = new Map(fields);
+    const targets = node.edges.map(edge => expected.get(edge.label) ?? null);
+    if (product) {
+      const matched = targets.filter(target => target != null).length;
+      if (matched !== fields.length || (kind === "closed-product" && matched !== targets.length)) {
+        throw new TypeError("Product fields do not match the input pattern");
+      }
+    }
+    const plan = { targets, closedUnion: kind === "closed-union" };
+    plans.set(key, plan);
+    return plan;
+  }
+  const stack = [];
+  const active = new Map();
+  let id = 0;
+  for (;;) {
+    const node = pattern.nodes[id];
+    const position = reader.byteOffset * 8 + reader.bitOffset;
+    const previous = active.get(id);
+    if (previous === position) throw new Error("Non-consuming recursive wire pattern");
+    active.set(id, position);
+    const plan = planFor(id, node);
+    const frame = { id, previous, plan, next: 0 };
+    stack.push(frame);
+    if (node.kind === NODE_KIND.CLOSED_UNION || node.kind === NODE_KIND.OPEN_UNION) {
+      const ordinal = reader.readBits(node.choiceBits ?? choiceWidth(node.edges.length));
+      if (!node.edges[ordinal]) throw new Error(`Invalid choice ${ordinal} at pattern node ${id}`);
+      frame.next = node.edges.length;
+      expectedId = plan?.targets[ordinal] ?? null;
+      if (plan?.closedUnion && expectedId == null) {
+        throw new TypeError(`Variant tag '${node.edges[ordinal].label}' is not present in the input pattern`);
+      }
+      id = node.edges[ordinal].target;
+      continue;
+    }
+    if (node.kind !== NODE_KIND.CLOSED_PRODUCT && node.kind !== NODE_KIND.OPEN_PRODUCT) {
+      throw new Error("A wire payload needs a concrete schema");
+    }
+    while (stack.length) {
+      const top = stack[stack.length - 1];
+      const edges = pattern.nodes[top.id].edges;
+      if (top.next < edges.length) {
+        expectedId = top.plan?.targets[top.next] ?? null;
+        id = edges[top.next++].target;
+        break;
+      }
+      if (top.previous === undefined) active.delete(top.id);
+      else active.set(top.id, top.previous);
+      stack.pop();
+    }
+    if (!stack.length) break;
+  }
+  reader.assertZeroPadding();
 }
 
 class LazyVariant extends Value {
@@ -724,11 +791,6 @@ class LazyConsProduct extends Value {
     super();
     this.type = "{}";
     this.pattern = null;
-    this.buffer = buffer;
-    this.bitOffset = bitOffset;
-    this.pattern = pattern;
-    this.carTarget = carTarget;
-    this.cdrTarget = cdrTarget;
     let carVal = undefined;
     let cdrVal = undefined;
     let cdrOffset = -1;
@@ -896,6 +958,7 @@ function decodeWire(buffer, options = {}) {
   if (!Buffer.isBuffer(buffer)) {
     throw new Error("Wire input must be a Buffer");
   }
+  if (!options.eager) buffer = Buffer.from(buffer);
   const reader = new BitReader(buffer);
   const patternPropertyList = patternFromKValue(
     decodeNode(reader, CORE_PATTERN_PATTERN, 0)
@@ -903,6 +966,12 @@ function decodeWire(buffer, options = {}) {
   const pattern = propertyListToPattern(patternPropertyList);
 
   if (options.eager) {
+    if (options.expectedPattern) {
+      const check = new BitReader(buffer);
+      check.byteOffset = reader.byteOffset;
+      check.bitOffset = reader.bitOffset;
+      validatePackedPayload(check, pattern, options.expectedPattern);
+    }
     const value = decodeNode(reader, pattern, 0);
     reader.assertZeroPadding();
     return {
@@ -912,12 +981,15 @@ function decodeWire(buffer, options = {}) {
   }
 
   const valBitOffset = reader.byteOffset * 8 + reader.bitOffset;
+  validatePackedPayload(reader, pattern, options.expectedPattern);
   const lazyRoot = decodeLazyNode(buffer, valBitOffset, pattern, 0);
+  // Unit and bit leaves are shared by every decode. Keep their envelope on
+  // a request-local value so a later request cannot change a retained result.
+  if (lazyRoot === UNIT || lazyRoot === BIT0 || lazyRoot === BIT1) {
+    return { pattern: patternPropertyList, value: withPattern(lazyRoot, patternPropertyList) };
+  }
   lazyRoot.pattern = patternPropertyList;
-  return {
-    pattern: patternPropertyList,
-    value: withPattern(lazyRoot, patternPropertyList)
-  };
+  return { pattern: patternPropertyList, value: lazyRoot };
 }
 
 function decodeWireLazy(buffer) {

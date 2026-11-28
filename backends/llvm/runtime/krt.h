@@ -75,6 +75,17 @@ k_value *k_rt_compact(k_rt *rt, k_value *root, k_rt_tail_mark *mark_ptr);
 void *k_rt_alloc(k_rt *rt, size_t size);
 void k_rt_free(k_rt *rt);
 
+typedef struct {
+  size_t views;
+  size_t opened;
+  size_t forwarded_bits;
+} k_view_stats;
+k_view_stats k_rt_view_stats(const k_rt *rt);
+
+/* Inspect one constructor. Children retain their own representation. */
+k_value *k_value_outer(k_value *value);
+int k_value_is_packed(const k_value *value);
+
 k_value *k_unit(k_rt *rt);
 k_value *k_bit0(k_rt *rt);
 k_value *k_bit1(k_rt *rt);
@@ -107,6 +118,9 @@ int k_pattern_equal(k_pattern *a, k_pattern *b);
 int k_pattern_compatible(k_pattern *a, k_pattern *b);
 k_wire_prefix k_wire_prefix_for_pattern(k_pattern *pattern);
 void k_wire_prefix_free(k_wire_prefix prefix);
+k_wire_input k_read_packed_envelope(FILE *in, k_rt *rt);
+k_wire_input k_decode_packed_envelope(const unsigned char *bytes, size_t length, k_rt *rt);
+k_value *k_decode_packed_with_prefix(const unsigned char *bytes, size_t length, k_wire_prefix *prefix, k_pattern *pattern, k_rt *rt);
 k_value *k_decode_wire_value_with_prefix(const unsigned char *bytes, size_t length, k_wire_prefix *prefix, k_pattern *pattern, k_rt *rt);
 unsigned char *k_encode_wire_as_with_prefix(k_wire_prefix *prefix, k_pattern *pattern, k_value *value, size_t *out_length);
 unsigned char *k_encode_wire_as(k_pattern *pattern, k_value *value, size_t *out_length);

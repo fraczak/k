@@ -98,3 +98,5 @@ paths. It does not specify a universal pointer layout for every backend.
 `tests/test-kvm-polymorphic.mjs` checks template emission, specialization,
 envelope mismatch, branch pruning, and CLI behavior. Both run under `npm test`.
 The separate backend suites validate target execution.
+
+The representation and ownership requirements for structural operations are specified in [One K instruction set over packed and constructed values](MIXED_VALUES.md).

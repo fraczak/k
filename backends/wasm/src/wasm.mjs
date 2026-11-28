@@ -22,6 +22,7 @@ import { parse } from "@fraczak/k/index.mjs";
 import { compileTypes } from "@fraczak/k/compiler.mjs";
 import codes from "@fraczak/k/codes.mjs";
 import { cloneSubpattern, withPattern } from "@fraczak/k/Value.mjs";
+import { installViewAccess, ValueViews } from "./value-views.mjs";
 import { lowerToWasm, getTagEntries, resetTagIds } from "./kvm2wasm.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -737,7 +738,7 @@ function wasmPtr(ptr) {
   return ptr >>> 0;
 }
 
-function readArenaValue(exports, ptr, pattern, patternNodeId, patternPropertyList, arenaValues, tags) {
+function readArenaValue(exports, ptr, pattern, patternNodeId, patternPropertyList, arenaValues, tags, views = null) {
   let result;
   const stack = [{
     ptr: wasmPtr(ptr),
@@ -752,6 +753,12 @@ function readArenaValue(exports, ptr, pattern, patternNodeId, patternPropertyLis
     const patternNode = pattern.nodes[frame.patternNodeId];
     const view = new DataView(exports.memory.buffer);
 
+    if (views && (frame.ptr & 1)) {
+      const { value, node } = views.entry(frame.ptr);
+      const child = valueWithPatternNode(value, views.inputPattern, node);
+      frame.assign(constrainArenaValue(child, patternPropertyList, frame.patternNodeId));
+      continue;
+    }
     if (arenaValues.has(frame.ptr)) {
       frame.assign(constrainArenaValue(arenaValues.get(frame.ptr), patternPropertyList, frame.patternNodeId));
       continue;
@@ -958,55 +965,47 @@ async function instantiateWasmArtifact(wasmBuffer) {
   const inputPattern = propertyListToPattern(metadata.inputPattern);
   const outputPattern = propertyListToPattern(metadata.outputPattern);
 
+  let activeViews = null;
+  if (exports.view_access) {
+    installViewAccess(exports.view_access, (handle, selector) => activeViews.project(handle, selector));
+  }
   function execute(inputBuffer, options = {}) {
     const t0 = process.hrtime.bigint();
-    const { pattern: valuePattern, value } = decodeWire(inputBuffer);
+    const { pattern: valuePattern, value } = decodeWire(inputBuffer, { expectedPattern: metadata.inputPattern });
     if (!isMonomorphicPattern(metadata.inputPattern)) {
       validateInputEnvelope(metadata.inputPattern, valuePattern);
     }
     const t1 = process.hrtime.bigint();
     const mark = exports.arena_mark ? exports.arena_mark() : 0;
     const arenaValues = new Map();
-    let ptrIn;
+    const previous = activeViews;
     try {
-      ptrIn = writeValueToArena(exports, value, inputPattern, 0, arenaValues, tags, metadata.inputPattern);
+      activeViews = exports.view_access ? new ValueViews(tags, metadata.inputPattern) : null;
+      const ptrIn = activeViews ? activeViews.add(value, 0)
+        : writeValueToArena(exports, value, inputPattern, 0, arenaValues, tags, metadata.inputPattern);
+      const t2 = process.hrtime.bigint();
+      const [ptr, ok] = exports[metadata.entry](ptrIn);
+      if (ok !== 1) throw new Error("Wasm relation execution failed (returned false)");
+      const t3 = process.hrtime.bigint();
+      const output = readArenaValue(exports, wasmPtr(ptr), outputPattern, 0, metadata.outputPattern, arenaValues, tags, activeViews);
+      const t4 = process.hrtime.bigint();
+      const outWire = encodeToWire(output, output.pattern);
+      const t5 = process.hrtime.bigint();
+      if (options.trace) {
+        return { outputWire: outWire, trace: {
+          decodeNs: Number(t1 - t0), flatInNs: Number(t2 - t1), evalNs: Number(t3 - t2),
+          flatOutNs: Number(t4 - t3), encodeNs: Number(t5 - t4), totalNs: Number(t5 - t0),
+          inputViewHandles: activeViews?.entries.length ?? 0
+        } };
+      }
+      return outWire;
     } catch (error) {
       checkWasmOom(exports);
       throw error;
-    }
-    const t2 = process.hrtime.bigint();
-    let result;
-    try {
-      result = exports[metadata.entry](ptrIn);
-    } catch (error) {
-      checkWasmOom(exports);
-      throw error;
-    }
-    if (result[1] !== 1) {
+    } finally {
+      activeViews = previous;
       if (exports.arena_reset) exports.arena_reset(mark);
-      throw new Error("Wasm relation execution failed (returned false)");
     }
-    const t3 = process.hrtime.bigint();
-    const output = readArenaValue(exports, wasmPtr(result[0]), outputPattern, 0, metadata.outputPattern, arenaValues, tags);
-    const t4 = process.hrtime.bigint();
-    const outWire = encodeToWire(output, output.pattern);
-    const t5 = process.hrtime.bigint();
-    if (exports.arena_reset) exports.arena_reset(mark);
-
-    if (options.trace) {
-      return {
-        outputWire: outWire,
-        trace: {
-          decodeNs: Number(t1 - t0),
-          flatInNs: Number(t2 - t1),
-          evalNs: Number(t3 - t2),
-          flatOutNs: Number(t4 - t3),
-          encodeNs: Number(t5 - t4),
-          totalNs: Number(t5 - t0)
-        }
-      };
-    }
-    return outWire;
   }
 
   function executeValue(inputValue, options = {}) {
@@ -1018,43 +1017,27 @@ async function instantiateWasmArtifact(wasmBuffer) {
     const t1 = process.hrtime.bigint();
     const mark = exports.arena_mark ? exports.arena_mark() : 0;
     const arenaValues = new Map();
-    let ptrIn;
     try {
-      ptrIn = writeValueToArena(exports, inputValue, inputPattern, 0, arenaValues, tags, metadata.inputPattern);
+      const ptrIn = writeValueToArena(exports, inputValue, inputPattern, 0, arenaValues, tags, metadata.inputPattern);
+      const t2 = process.hrtime.bigint();
+      const [ptr, ok] = exports[metadata.entry](ptrIn);
+      if (ok !== 1) return undefined;
+      const t3 = process.hrtime.bigint();
+      const output = readArenaValue(exports, wasmPtr(ptr), outputPattern, 0, metadata.outputPattern, arenaValues, tags);
+      const t4 = process.hrtime.bigint();
+      if (options.trace) {
+        return { output, trace: {
+          validateNs: Number(t1 - t0), flatInNs: Number(t2 - t1), evalNs: Number(t3 - t2),
+          flatOutNs: Number(t4 - t3), totalNs: Number(t4 - t0)
+        } };
+      }
+      return output;
     } catch (error) {
       checkWasmOom(exports);
       throw error;
-    }
-    const t2 = process.hrtime.bigint();
-    let result;
-    try {
-      result = exports[metadata.entry](ptrIn);
-    } catch (error) {
-      checkWasmOom(exports);
-      throw error;
-    }
-    if (result[1] !== 1) {
+    } finally {
       if (exports.arena_reset) exports.arena_reset(mark);
-      return undefined;
     }
-    const t3 = process.hrtime.bigint();
-    const output = readArenaValue(exports, wasmPtr(result[0]), outputPattern, 0, metadata.outputPattern, arenaValues, tags);
-    const t4 = process.hrtime.bigint();
-    if (exports.arena_reset) exports.arena_reset(mark);
-
-    if (options.trace) {
-      return {
-        output,
-        trace: {
-          validateNs: Number(t1 - t0),
-          flatInNs: Number(t2 - t1),
-          evalNs: Number(t3 - t2),
-          flatOutNs: Number(t4 - t3),
-          totalNs: Number(t4 - t0)
-        }
-      };
-    }
-    return output;
   }
 
   return {

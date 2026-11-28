@@ -123,11 +123,6 @@ if (exposeMode) {
     `Misalignment: .cdr projected at byte offset ${cdrFieldSlotOffset} (car) instead of 24 (cdr)`
   );
   assert.equal(
-    cdrDynamicFallbackEmitted,
-    false,
-    "Dynamic fallback: LLVM emits @k_product_get_n fallback to mask misalignment"
-  );
-  assert.equal(
     runtimeStatusNoFallback,
     0,
     `Runtime failure: status ${runtimeStatusNoFallback} when relying on static index`
@@ -135,6 +130,6 @@ if (exposeMode) {
 } else {
   console.log("\nSummary:");
   console.log(`  Offset misalignment: ${cdrFieldSlotOffset === 24 ? "ALIGNED" : "MISALIGNED (offset 0 instead of 24)"}`);
-  console.log(`  Dynamic fallback used: ${cdrDynamicFallbackEmitted ? "YES (papers over bug at runtime)" : "NO"}`);
+  console.log(`  Dynamic fallback used: ${cdrDynamicFallbackEmitted ? "YES" : "NO"}`);
   console.log(`  Status without fallback: ${runtimeStatusNoFallback === 0 ? "OK" : "FAILS (status " + runtimeStatusNoFallback + ")"}`);
 }

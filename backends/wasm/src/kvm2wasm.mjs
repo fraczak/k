@@ -530,48 +530,19 @@ export function lowerToWasm(relDef, name, options = {}) {
 
           lines.push(`    ;; project_variant ${inst.tag} (tagId ${tagId}) from $${src} to $${dest}`);
           lines.push(`    local.get $${src}`);
-          lines.push(`    i32.eqz`);
-          lines.push(`    if`);
-          if (failTarget) {
-            lines.push(`      br ${failTarget}`);
-          } else {
-            lines.push(`      i32.const 0`);
-            lines.push(`      i32.const 0`);
-            lines.push(`      return`);
-          }
-          lines.push(`    end`);
-
-          lines.push(`    local.get $${src}`);
-          lines.push(`    i32.load offset=0`);
-          lines.push(`    i32.const 12`);
-          lines.push(`    i32.ne`);
-          lines.push(`    if`);
-          if (failTarget) {
-            lines.push(`      br ${failTarget}`);
-          } else {
-            lines.push(`      i32.const 0`);
-            lines.push(`      i32.const 0`);
-            lines.push(`      return`);
-          }
-          lines.push(`    end`);
-
-          lines.push(`    local.get $${src}`);
-          lines.push(`    i32.load offset=4`);
           lines.push(`    i32.const ${tagId}`);
-          lines.push(`    i32.ne`);
-          lines.push(`    if`);
+          lines.push("    call $variant_get");
+          lines.push(`    local.tee $${dest}`);
+          lines.push("    i32.eqz");
+          lines.push("    if");
           if (failTarget) {
             lines.push(`      br ${failTarget}`);
           } else {
-            lines.push(`      i32.const 0`);
-            lines.push(`      i32.const 0`);
-            lines.push(`      return`);
+            lines.push("      i32.const 0");
+            lines.push("      i32.const 0");
+            lines.push("      return");
           }
-          lines.push(`    end`);
-
-          lines.push(`    local.get $${src}`);
-          lines.push(`    i32.load offset=8`);
-          lines.push(`    local.set $${dest}`);
+          lines.push("    end");
           setPattern(dest, inst.pattern);
           break;
         }
