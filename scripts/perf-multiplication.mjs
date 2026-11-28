@@ -35,9 +35,10 @@ import {
   evaluateInput,
   executeKVM,
   run_converged,
-  valueForCode
+  Value
 } from "@fraczak/k/backend-api.mjs";
-import { parse as parseIntValue } from "@fraczak/k/codecs/int.mjs";
+import { parse as parseIntValue, print as printIntValue, INT_PATTERN } from "@fraczak/k/codecs/int.mjs";
+import { composePattern } from "@fraczak/k/Value.mjs";
 import { compileObjectBuffer } from "@fraczak/k/object.mjs";
 import {
   compileObjectToExecutable
@@ -237,12 +238,18 @@ const arithLibChain = [
 
 const cacheDir = makeCacheDir("k-mult-perf-");
 
-// 2. Prepare Squaring Relations & Binaries
-// For squaring: relation name `s_${algo} = {()x, ()y} ${algo}; s_${algo}`
+// 2. Prepare Relations & Binaries
+// For squaring: relation name `s_${algo} = {()x, ()y} ${algo};`
+// For sizes:    2-arg relation `${algo}` taking `{ x: int[], y: int[] }`
 const algoRelations = {};
 const algoServers = { llvm: {}, wasm: {} };
 
 let commonState = null;
+
+const pairIntPattern = composePattern("closed-product", [["x", INT_PATTERN], ["y", INT_PATTERN]]);
+const sampleInputPattern = mode === "squaring"
+  ? wireInput(parseIntValue("0")).inputPattern
+  : wireInput(Value.product({ x: parseIntValue("0"), y: parseIntValue("0") }), pairIntPattern).inputPattern;
 
 for (const algo of selectedAlgos) {
   const filePath = arithLibChain[arithLibChain.length - 1];
@@ -255,9 +262,12 @@ for (const algo of selectedAlgos) {
 
   if (!commonState) commonState = algoState;
 
-  const relName = `s_${algo}`;
-  await evaluateInput(`${relName} = {()x, ()y} ${algo};`, algoState);
-  codes.load(algoState.codes);
+  let relName = algo;
+  if (mode === "squaring") {
+    relName = `s_${algo}`;
+    await evaluateInput(`${relName} = {()x, ()y} ${algo};`, algoState);
+    codes.load(algoState.codes);
+  }
 
   const prepared = prepareRelation(algoState, relName, {
     sourceLabel: `${filePath}#${relName}`
@@ -267,12 +277,12 @@ for (const algo of selectedAlgos) {
 
   // LLVM
   if (selectedBackends.includes("llvm")) {
-    const exePath = path.join(cacheDir, `perf_mult_llvm_${algo}`);
+    const exePath = path.join(cacheDir, `perf_mult_llvm_${mode}_${algo}`);
     try {
       compileObjectToExecutable(
         algoRelations[algo].object, exePath, {
           clangOpt: "-O2",
-          inputPattern: parseIntValue("0").pattern
+          inputPattern: sampleInputPattern
         }
       );
       algoServers.llvm[algo] = new PersistentExecutable(exePath);
@@ -285,11 +295,11 @@ for (const algo of selectedAlgos) {
 
   // Wasm
   if (selectedBackends.includes("wasm")) {
-    const wasmPath = path.join(cacheDir, `perf_mult_wasm_${algo}.wasm`);
-    const exePath = path.join(cacheDir, `perf_mult_wasm_${algo}.exe`);
+    const wasmPath = path.join(cacheDir, `perf_mult_wasm_${mode}_${algo}.wasm`);
+    const exePath = path.join(cacheDir, `perf_mult_wasm_${mode}_${algo}.exe`);
     try {
       const wasmBuf = await compileWasmArtifactFromObject(
-        algoRelations[algo].object, { entry: "__main__" }
+        algoRelations[algo].object, { entry: algoRelations[algo].relHash }
       );
       fs.writeFileSync(wasmPath, wasmBuf);
       const runBin = fileURLToPath(
@@ -309,6 +319,7 @@ for (const algo of selectedAlgos) {
   }
 }
 
+try {
 // 3. Squaring Mode Benchmark
 if (mode === "squaring") {
   const sInitVal = parseIntValue(squaringInputText);
@@ -536,14 +547,8 @@ if (mode === "squaring") {
     }
 
     console.log();
-
   } finally {
-    // Teardown persistent servers
-    for (const backend of ["llvm", "wasm"]) {
-      for (const algo of selectedAlgos) {
-        algoServers[backend]?.[algo]?.child?.kill();
-      }
-    }
+    // Cleanup handled in outer finally block
   }
 }
 
@@ -565,67 +570,103 @@ if (mode === "sizes") {
   console.log("\n" + th);
   console.log("-".repeat(th.length));
 
-  const relDefTimes = selectedAlgos.includes("times")
-    ? prepareRelation(algoRelations.times.state, "times").relDef
-    : null;
-  const relDefKara = selectedAlgos.includes("karatsuba")
-    ? prepareRelation(algoRelations.karatsuba.state, "karatsuba").relDef
-    : null;
+  const relTimes = selectedAlgos.includes("times") ? algoRelations.times : null;
+  const relKara = selectedAlgos.includes("karatsuba") ? algoRelations.karatsuba : null;
+
+  async function runOneSize(backend, algo, rel, pairInput, pairWire) {
+    if (!rel) return { value: null, timeMs: null };
+    if (backend === "js") {
+      run_converged.defs = rel.state;
+      const t0 = performance.now();
+      const res = run_converged(
+        codes.find,
+        rel.relDef.def,
+        pairInput,
+        rel.relDef.typePatternGraph
+      );
+      return { value: res, timeMs: performance.now() - t0 };
+    }
+    if (backend === "kvm") {
+      const kvmContext = {
+        rels: rel.state.rels,
+        findCode: codes.find,
+        options: { envelopeFree: true }
+      };
+      const t0 = performance.now();
+      const res = executeKVM(rel.kvmFunc, pairInput, kvmContext);
+      return { value: res, timeMs: performance.now() - t0 };
+    }
+    if (backend === "llvm" || backend === "wasm") {
+      const server = algoServers[backend]?.[algo];
+      if (!server) return { value: null, timeMs: null, unavailable: true };
+      const t0 = performance.now();
+      const outWire = await requestWithTimeout(server, pairWire, stepTimeoutMs);
+      const timeMs = performance.now() - t0;
+      return { value: decodeWire(outWire).value, timeMs };
+    }
+    return { value: null, timeMs: null, unavailable: true };
+  }
 
   for (const bits of sizesList) {
     const strA = randomBigIntBits(bits);
     const strB = randomBigIntBits(bits);
+    const expectedStr = (BigInt(strA) * BigInt(strB)).toString();
 
     const valA = parseIntValue(strA);
     const valB = parseIntValue(strB);
-    const pairInput = { tag: "product", value: { x: valA, y: valB } };
+    const pairInput = Value.product({ x: valA, y: valB });
+    const { inputWire: pairWire } = wireInput(pairInput, pairIntPattern);
 
     for (const backend of selectedBackends) {
-      if (backend === "js") {
-        let resTimes = null;
-        let tTime = null;
-        if (relDefTimes) {
-          run_converged.defs = algoRelations.times.state;
-          const t0_t = performance.now();
-          resTimes = run_converged(
-            codes.find,
-            relDefTimes.def,
-            pairInput,
-            relDefTimes.typePatternGraph
-          );
-          tTime = performance.now() - t0_t;
-        }
+      let tRun = { value: null, timeMs: null };
+      let kRun = { value: null, timeMs: null };
+      let errMsg = null;
 
-        let resKara = null;
-        let kTime = null;
-        if (relDefKara) {
-          run_converged.defs = algoRelations.karatsuba.state;
-          const t0_k = performance.now();
-          resKara = run_converged(
-            codes.find,
-            relDefKara.def,
-            pairInput,
-            relDefKara.typePatternGraph
-          );
-          kTime = performance.now() - t0_k;
+      try {
+        if (relTimes) {
+          tRun = await runOneSize(backend, "times", relTimes, pairInput, pairWire);
         }
+        if (relKara) {
+          kRun = await runOneSize(backend, "karatsuba", relKara, pairInput, pairWire);
+        }
+      } catch (e) {
+        errMsg = e.message;
+      }
 
-        const match = (!resTimes || !resKara)
-          ? true
-          : JSON.stringify(resTimes) === JSON.stringify(resKara);
-        const speedup = (tTime != null && kTime != null)
-          ? fmtSpeedup(tTime, kTime)
-          : "-";
-        const colBits = bits.toString().padStart(11);
-        const colBe = backend.padEnd(7);
-        const colT = fmtMs(tTime).padStart(11);
-        const colK = fmtMs(kTime).padStart(11);
-        const colSp = speedup.padStart(13);
-        const colMatch = match ? "MATCH OK" : "MISMATCH";
-        console.log(
-          `${colBits} | ${colBe} | ${colT} | ${colK} | ` +
-          `${colSp} | ${colMatch}`
-        );
+      if (tRun.unavailable && (!relKara || kRun.unavailable)) continue;
+
+      let statusText = "MATCH OK";
+      if (errMsg) {
+        statusText = `ERR: ${errMsg.split("\n")[0]}`;
+      } else {
+        const tOk = !relTimes || (tRun.value != null && printIntValue(tRun.value) === expectedStr);
+        const kOk = !relKara || (kRun.value != null && printIntValue(kRun.value) === expectedStr);
+        if (!tOk || !kOk) statusText = "MISMATCH";
+      }
+
+      const speedup = (tRun.timeMs != null && kRun.timeMs != null)
+        ? fmtSpeedup(tRun.timeMs, kRun.timeMs)
+        : "-";
+      const colBits = bits.toString().padStart(11);
+      const colBe = backend.padEnd(7);
+      const colT = fmtMs(tRun.timeMs).padStart(11);
+      const colK = fmtMs(kRun.timeMs).padStart(11);
+      const colSp = speedup.padStart(13);
+      console.log(
+        `${colBits} | ${colBe} | ${colT} | ${colK} | ` +
+        `${colSp} | ${statusText}`
+      );
+    }
+  }
+}
+} finally {
+  // Always tear down persistent servers across both modes
+  for (const backend of ["llvm", "wasm"]) {
+    for (const algo of selectedAlgos) {
+      const server = algoServers[backend]?.[algo];
+      if (server) {
+        if (typeof server.close === "function") server.close();
+        else server.child?.kill();
       }
     }
   }

@@ -20,7 +20,12 @@ import {
   stringValueToText
 } from "../codecs/runtime/unicode-string.mjs";
 import { BitDeque } from "./bit-deque.mjs";
-import { compareLabels } from "./schema.mjs";
+import {
+  compareLabels,
+  normalizeNodeList,
+  nodeListComplete,
+  stepNodeListTag
+} from "./schema.mjs";
 
 export const DPDA_RESULT = Object.freeze({
   DONE: "DONE",
@@ -371,77 +376,262 @@ function encodeKStringValue(str) {
   return textToStringValue(str);
 }
 
-// --- Strictly Iterative, Resumable 1-State Pushdown Steppers ---
+// --- Strictly Iterative, Resumable 1-State Pushdown Steppers & Schema Cursor ---
+
+/**
+ * Create a resumable 1-state schema DPDA cursor initialized with a single node
+ * ID or a front-to-back residual node list `[v_1, ..., v_k]`.
+ *
+ * Internally stores `stack` in LIFO order (head `v_1` at `stack[stack.length - 1]`).
+ */
+export function createSchemaCursor(plist, nodes = [0]) {
+  const list = typeof nodes === "number" ? [nodes] : [...nodes];
+  const stack = new Array(list.length);
+  for (let i = 0; i < list.length; i++) {
+    stack[i] = list[list.length - 1 - i];
+  }
+  return { plist, stack };
+}
+
+/**
+ * Return the cursor's current residual node list in front-to-back order `[v_1, ..., v_k]`.
+ */
+export function cursorNodeList(cursor) {
+  const { stack } = cursor;
+  const out = new Array(stack.length);
+  for (let i = 0; i < stack.length; i++) {
+    out[i] = stack[stack.length - 1 - i];
+  }
+  return out;
+}
+
+/**
+ * Unified strictly iterative 1-state schema DPDA stepper.
+ *
+ * Advances `cursor` across `srcDeque` according to the node-list prefix
+ * derivative rules; if `dstDeque` is provided, mirrors every shifted tag code
+ * into `dstDeque` (providing both `dpda_skip` and `dpda_copy` from one core loop).
+ */
+export function stepSchemaCursor(srcDeque, cursor, dstDeque = null) {
+  const { plist, stack } = cursor;
+  while (stack.length > 0) {
+    const nodeId = stack[stack.length - 1];
+    const node = plist[nodeId];
+    if (!node) return DPDA_RESULT.FAILED;
+    const [kind, edges] = node;
+    if (kind === "closed-product") {
+      stack.pop();
+      for (let i = edges.length - 1; i >= 0; i--) {
+        stack.push(edges[i][1]);
+      }
+    } else if (kind === "closed-union") {
+      if (edges.length === 0) return DPDA_RESULT.FAILED;
+      const w = choiceWidth(edges.length);
+      let ord = 0;
+      if (w > 0) {
+        if (!srcDeque.hasBits(w)) {
+          return srcDeque.isOpen ? DPDA_RESULT.NEED_BITS : DPDA_RESULT.FAILED;
+        }
+        ord = srcDeque.shiftBits(w);
+        srcDeque.aligned = false;
+      }
+      if (ord >= edges.length) return DPDA_RESULT.FAILED;
+      if (dstDeque && w > 0) dstDeque.pushBits(ord, w);
+      stack.pop();
+      stack.push(edges[ord][1]);
+    } else {
+      return DPDA_RESULT.FAILED;
+    }
+  }
+  return DPDA_RESULT.DONE;
+}
 
 export function createDpdaSkip(plist, rootId = 0) {
-  return { plist, stack: [rootId] };
+  return createSchemaCursor(plist, rootId);
 }
 
 export function stepDpdaSkip(srcDeque, state) {
-  const { plist, stack } = state;
-  while (stack.length > 0) {
-    const nodeId = stack[stack.length - 1];
-    const [kind, edges] = plist[nodeId];
-    if (kind === "closed-product") {
-      stack.pop();
-      for (let i = edges.length - 1; i >= 0; i--) {
-        stack.push(edges[i][1]);
-      }
-    } else if (kind === "closed-union") {
-      if (edges.length === 0) return DPDA_RESULT.FAILED;
-      const w = choiceWidth(edges.length);
-      let ord = 0;
-      if (w > 0) {
-        if (!srcDeque.hasBits(w)) {
-          return srcDeque.isOpen ? DPDA_RESULT.NEED_BITS : DPDA_RESULT.FAILED;
-        }
-        ord = srcDeque.shiftBits(w);
-        srcDeque.aligned = false;
-      }
-      if (ord >= edges.length) return DPDA_RESULT.FAILED;
-      stack.pop();
-      stack.push(edges[ord][1]);
-    } else {
-      return DPDA_RESULT.FAILED;
-    }
-  }
-  return DPDA_RESULT.DONE;
+  return stepSchemaCursor(srcDeque, state, null);
 }
 
 export function createDpdaCopy(plist, rootId = 0) {
-  return { plist, stack: [rootId] };
+  return createSchemaCursor(plist, rootId);
 }
 
 export function stepDpdaCopy(srcDeque, dstDeque, state) {
-  const { plist, stack } = state;
-  while (stack.length > 0) {
-    const nodeId = stack[stack.length - 1];
-    const [kind, edges] = plist[nodeId];
-    if (kind === "closed-product") {
-      stack.pop();
-      for (let i = edges.length - 1; i >= 0; i--) {
-        stack.push(edges[i][1]);
-      }
-    } else if (kind === "closed-union") {
-      if (edges.length === 0) return DPDA_RESULT.FAILED;
-      const w = choiceWidth(edges.length);
-      let ord = 0;
-      if (w > 0) {
-        if (!srcDeque.hasBits(w)) {
-          return srcDeque.isOpen ? DPDA_RESULT.NEED_BITS : DPDA_RESULT.FAILED;
-        }
-        ord = srcDeque.shiftBits(w);
-        srcDeque.aligned = false;
-      }
-      if (ord >= edges.length) return DPDA_RESULT.FAILED;
-      if (w > 0) dstDeque.pushBits(ord, w);
-      stack.pop();
-      stack.push(edges[ord][1]);
-    } else {
-      return DPDA_RESULT.FAILED;
-    }
+  return stepSchemaCursor(srcDeque, state, dstDeque);
+}
+
+function readBitsFromBuffer(bytes, bitOffset, width, limitBits) {
+  if (width <= 0) return 0;
+  if (bitOffset < 0 || bitOffset + width > limitBits) return -1;
+  let val = 0;
+  for (let i = 0; i < width; i++) {
+    const pos = bitOffset + i;
+    const bit = (bytes[pos >>> 3] >>> (7 - (pos & 7))) & 1;
+    val = ((val << 1) | bit) >>> 0;
   }
-  return DPDA_RESULT.DONE;
+  return val;
+}
+
+/**
+ * Scan an immutable packed `k-wire` byte buffer starting at any aligned bit
+ * offset `(startBitOffset, nodes)` represented as a residual node list
+ * `[v_1, ..., v_k]` of `plist` (Definition 2.3).
+ *
+ * Modes:
+ * - `mode: "tag"`   — normalizes leading products, reads the head union tag at
+ *                     `startBitOffset`, and returns the updated aligned offset
+ *                     and normalized residual node list.
+ * - `mode: "value"` — skips the complete sub-value conforming to `nodes[0]`
+ *                     via the 1-state schema DPDA without copying into a
+ *                     `BitDeque`, returning the new aligned offset and remaining
+ *                     continuation `nodes.slice(1)` (normalized if `normalize: true`).
+ */
+export function scanBufferAlignedOffset(
+  bytes,
+  startBitOffset,
+  plist,
+  nodes = [0],
+  { mode = "value", totalBits = null, normalize = false } = {}
+) {
+  const buf = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  const limitBits = totalBits === null ? buf.length * 8 : totalBits;
+  if (!Number.isInteger(startBitOffset) || startBitOffset < 0 || startBitOffset > limitBits) {
+    return {
+      ok: false,
+      reason: `startBitOffset ${startBitOffset} out of bounds [0..${limitBits}]`
+    };
+  }
+  const list = typeof nodes === "number" ? [nodes] : [...nodes];
+
+  if (mode === "tag") {
+    let norm;
+    try {
+      norm = normalizeNodeList(plist, list);
+    } catch (err) {
+      return { ok: false, reason: err.message };
+    }
+    if (norm.length === 0) {
+      return { ok: false, reason: "aligned offset is already at end of value" };
+    }
+    const headId = norm[0];
+    const headNode = plist[headId];
+    if (!headNode || headNode[0] !== "closed-union") {
+      return {
+        ok: false,
+        reason: `expected closed-union at node ${headId}, got '${headNode ? headNode[0] : "missing"}'`
+      };
+    }
+    const edges = headNode[1];
+    if (edges.length === 0) {
+      return { ok: false, reason: `empty closed-union at node ${headId}` };
+    }
+    const w = choiceWidth(edges.length);
+    const ord = w > 0 ? readBitsFromBuffer(buf, startBitOffset, w, limitBits) : 0;
+    if (ord < 0) {
+      return {
+        ok: false,
+        reason: `truncated k-wire buffer: needed ${w} bits at bit offset ${startBitOffset}`
+      };
+    }
+    const step = stepNodeListTag(plist, norm, ord);
+    if (!step.ok) return step;
+    return {
+      ok: true,
+      bitOffset: startBitOffset + w,
+      headNodeId: step.headNodeId,
+      label: step.label,
+      ordinal: step.ordinal,
+      width: step.width,
+      targetId: step.targetId,
+      nodes: step.nextNodes,
+      complete: step.nextNodes.length === 0
+    };
+  }
+
+  if (mode === "value") {
+    if (list.length === 0) {
+      return { ok: true, bitOffset: startBitOffset, headNodeId: null, nodes: [], complete: true };
+    }
+    const headNodeId = list[0];
+    const rest = list.slice(1);
+    const stack = [headNodeId];
+    let bitOffset = startBitOffset;
+    const zeroBitUnionSeen = new Set();
+
+    while (stack.length > 0) {
+      const nodeId = stack[stack.length - 1];
+      const node = plist[nodeId];
+      if (!node) {
+        return { ok: false, reason: `invalid schema node ${nodeId}` };
+      }
+      const [kind, edges] = node;
+      if (kind === "closed-product") {
+        // Normalize leading products with cycle protection
+        let normHead;
+        try {
+          normHead = normalizeNodeList(plist, [nodeId]);
+        } catch (err) {
+          return { ok: false, reason: err.message };
+        }
+        stack.pop();
+        for (let i = normHead.length - 1; i >= 0; i--) {
+          stack.push(normHead[i]);
+        }
+      } else if (kind === "closed-union") {
+        if (edges.length === 0) {
+          return { ok: false, reason: `empty closed-union at node ${nodeId}` };
+        }
+        const w = choiceWidth(edges.length);
+        let ord = 0;
+        if (w > 0) {
+          ord = readBitsFromBuffer(buf, bitOffset, w, limitBits);
+          if (ord < 0) {
+            return {
+              ok: false,
+              reason: `truncated k-wire buffer: needed ${w} bits at bit offset ${bitOffset}`
+            };
+          }
+          bitOffset += w;
+          zeroBitUnionSeen.clear();
+        } else {
+          if (zeroBitUnionSeen.has(nodeId)) {
+            return { ok: false, reason: `unguarded 0-bit union cycle at node ${nodeId}` };
+          }
+          zeroBitUnionSeen.add(nodeId);
+        }
+        if (ord >= edges.length) {
+          return {
+            ok: false,
+            reason: `invalid union ordinal ${ord} (expected < ${edges.length}) at node ${nodeId}`
+          };
+        }
+        stack.pop();
+        stack.push(edges[ord][1]);
+      } else {
+        return { ok: false, reason: `cannot scan non-closed schema kind '${kind}'` };
+      }
+    }
+
+    let outNodes;
+    let complete;
+    try {
+      outNodes = normalize ? normalizeNodeList(plist, rest) : rest;
+      complete = nodeListComplete(plist, outNodes);
+    } catch (err) {
+      return { ok: false, reason: err.message };
+    }
+    return {
+      ok: true,
+      bitOffset,
+      headNodeId,
+      nodes: outNodes,
+      complete
+    };
+  }
+
+  return { ok: false, reason: `unknown scan mode '${mode}'` };
 }
 
 export function createDpdaCoerce(srcPlist, srcRoot, dstPlist, dstRoot) {

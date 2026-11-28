@@ -298,14 +298,16 @@ if (runWasm) {
     console.log("==> Compiling WebAssembly executable (persistent runner)...");
     try {
       const wasmPath = path.join(cacheDir, "perf_ieee_wasm.wasm");
-      wasmExePath = path.join(cacheDir, "perf_ieee_wasm.exe");
+      const exePath = path.join(cacheDir, "perf_ieee_wasm.exe");
       const wasmBuf = await compileWasmArtifactFromObject(relation.object, {
-        entry: "__main__"
+        entry: relation.relHash
       });
       fs.writeFileSync(wasmPath, wasmBuf);
       const runBin = fileURLToPath(import.meta.resolve("../backends/wasm/bin/k-wasm-run.mjs"));
-      fs.writeFileSync(wasmExePath, `#!/bin/sh\nexec node "${runBin}" "${wasmPath}" "$@"\n`, { mode: 0o755 });
+      fs.writeFileSync(exePath, `#!/bin/sh\nexec node "${runBin}" "${wasmPath}" "$@"\n`, { mode: 0o755 });
+      wasmExePath = exePath;
     } catch (error) {
+      wasmExePath = null;
       wasmCompileError = error.stack || error.message || String(error);
       console.log("WebAssembly compilation failed:");
       console.log(wasmCompileError.split("\n").slice(0, 8).join("\n"));

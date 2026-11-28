@@ -1,7 +1,7 @@
 \documentclass[10pt,a4paper]{article}
 
 % --- Packages ---
-\usepackage[margin=0.88in]{geometry}
+\usepackage[margin=0.84in]{geometry}
 \usepackage[T1]{fontenc}
 \usepackage[utf8]{inputenc}
 \usepackage{lmodern}
@@ -104,9 +104,9 @@
 \maketitle
 
 \begin{abstract}
-\emph{K: the programming language} defines relations on trees and a wire format that pairs each tree with its schema~\cite{fraczak2026k}. This sequel documents the packed-wire compiler and the K Transducer Virtual Machine (\ktvm) in K v9.0.0. The front end derives the input and output constraints of each relation. Given a concrete input schema, the compiler lowers the relation to a network whose channels carry packed bits. We trace the first paper's half adder from its two source alternatives to a network of producers and consumers and then to a single decision kernel.
+\emph{K: the programming language}~\cite{fraczak2026k} defines computation as first-order partial functions (\emph{relations}) over finite, rooted, edge-labeled trees paired with a self-delimiting binary wire format (\kwire). This sequel presents a self-contained description of \textbf{\ktvm} (the K Transducer Virtual Machine), a packed-wire execution model and multi-target compiler that evaluates K relations directly over unmodified \kwire{} bitstreams rather than materializing pointer-linked heap trees.
 
-The account covers how the scheduler implements recursion and partial failure, how the optimizer fuses procedures and selects lookup tables, and how the JavaScript, WebAssembly, and native backends execute the resulting module. The generated code, conformance checks, and measurements of the current release provide a baseline for investigating later changes to the compiler.
+We formalize the closed schema algebra, wire equivalence, and prefix derivatives; specify the complete abstract state of single-producer single-consumer \BitDeque{} channels together with the Dual-Schema Suffix Invariant and its preservation under the unified \texttt{splice} rewrite; and define \ktvm{}'s iterative demand-driven pull semantics for all K combinators, including strict partiality via barriers and scoped replay for ordered choice. We then describe boundary schema specialization (\ktvmp{} $\to$ \ktvm), the two-tier network/kernel optimization pipeline with Minimum Weight-to-Time Ratio (MWTR) multi-bit lookup tables, target lowering to JavaScript, WebAssembly, and C/LLVM, and the principal qualitative trade-offs observed against K's heap-allocated register machine (\kvm).
 \end{abstract}
 
 \vspace{0.35em}
@@ -116,104 +116,115 @@ The account covers how the scheduler implements recursion and partial failure, h
 \section{Introduction}
 % ============================================================================
 
-K relations are first-order partial functions on finite, rooted, edge-labeled trees, called \emph{documents}. A schema describes which trees may occur. The first paper~\cite{fraczak2026k} defines three combinators, drawing on CCS~\cite{milner1989ccs} and CSP~\cite{hoare1985csp}. Chaining \lstinline[language=k]|(f g)| passes the result of $f$ to $g$. Concurrent choice \lstinline[language=k]|<f, g>| tries $f$ first and then $g$ if $f$ returns undefined. Parallel composition \lstinline[language=k]|{f a, g b}| applies both branches to the same input and collects their results in the labeled fields of a product. Choice order and the requirement that both product fields succeed determine how a demand-driven evaluator may schedule work.
+K relations are first-order partial functions on finite, rooted, edge-labeled trees called \emph{documents}, each interpreted under a deterministic regular tree schema (a \emph{pattern}). Following CCS~\cite{milner1989ccs} and CSP~\cite{hoare1985csp}, the first paper~\cite{fraczak2026k} builds all relations from three combinators: \textbf{chaining} \lstinline[language=k]|(f g)| feeds $f$'s output to $g$ (with \lstinline[language=k]|()| as identity); \textbf{concurrent (ordered) choice} \lstinline[language=k]|<f, g>| tries $f$ first and falls back to $g$ only if $f$ is undefined (\lstinline[language=k]|<>| is everywhere undefined); and \textbf{parallel composition} \lstinline[language=k]|{f a, g b}| applies both branches to the same input to form a labeled product, failing if either branch is undefined (the empty product \lstinline[language=k]|{}| yields the unit document whenever its input is defined). Elementary relations project product fields (\lstinline[language=k]|.l|), match variant tags (\lstinline[language=k]|/t|), wrap values under tags (\lstinline[language=k]!|t!), and embed static schema filters (\lstinline[language=k]|?P|).
 
-At a wire boundary, K pairs a document $d$ with its schema $S$ in a canonical, self-delimiting binary bitstream (\kwire):
+At every execution and transport boundary, K pairs a document $d$ with its closed schema $S$ in a canonical, prefix-free binary bitstream (\kwire):
 \begin{equation}
   \mathrm{Stream}(S, d) \;=\; \mathrm{encode}\bigl(S : \texttt{pattern}[]\bigr) \;\cdot\; \mathrm{encode}(d : S),
 \end{equation}
-where \texttt{pattern[]} is the fixed schema shared by encoder and decoder. Reading the header under that schema determines how to read the payload~\cite{fraczak2026k}.
+where \texttt{pattern[]} is the fixed self-hosted schema of pattern graphs shared by encoder and decoder~\cite{fraczak2026k}. The header and payload share one contiguous bit sequence, padded to a whole byte only at the end of the frame.
 
-The schema header and payload share a bitstream, with padding only at the end of the final byte. For example, the half adder in the first paper takes two fields, \texttt{a} and \texttt{b}, of schema \texttt{bit[]}. For $a=b=1$ the input payload is \texttt{11}. Its output has fields \texttt{carry} and \texttt{sum} in that order, so the result payload is \texttt{10}. A wire evaluator must produce those two bits and the output schema that gives them their meaning.
-
-K's reference evaluator operates on in-memory trees. The compiled register machine (\kvm) likewise represents fields and variant payloads by heap references. This gives direct access to a field and allows several consumers to share a subtree. At a wire boundary, however, building and serializing those trees can cost more than evaluating the relation. Recursive traversal can also exhaust the call stack, and bump-allocated intermediates occupy arena space until the run ends.
-
-\ktvm{} uses the schema to evaluate a K relation on the packed representation. For the half adder, a consumer can inspect a one-bit tag directly. For a recursive value, it can pull successive tags under the control of an explicit stack. We take K v9.0.0 as the implementation milestone~\cite{k2026github}. The examples identify where the compiler chooses a representation, which operations the choice generates, and how to check the effect of changing it.
-
-\begin{figure}[t]
-\centering
-\begin{tikzpicture}[
-  node distance=6mm and 6.5mm,
-  box/.style={draw=blue!45!black, fill=blue!4, rounded corners=2pt, align=center,
-              font=\footnotesize, minimum height=9.5mm, inner xsep=4.5pt, inner ysep=3pt},
-  dec/.style={draw=orange!65!black, fill=orange!6, rounded corners=2pt, align=center,
-              font=\footnotesize, minimum height=9.5mm, inner xsep=4.5pt, inner ysep=3pt},
-  io/.style={draw=teal!60!black, fill=teal!5, rounded corners=2pt, align=center,
-              font=\footnotesize, minimum height=8.5mm, inner xsep=4.5pt, inner ysep=2.5pt},
-  arr/.style={-{Stealth[length=2mm]}, semithick, draw=black!75}
-]
-  \node[io] (ksrc) {K source\\and libraries};
-  \node[box, right=of ksrc] (kir) {Object and\\portable \kirp};
-  \node[dec, right=of kir] (spec) {Specialize for\\input schema};
-  \node[box, right=of spec] (ktvm) {Concrete \ktvm\\network};
-  \node[box, below=of kir] (poly) {\ktvmp{} template};
-  \node[io, above=of spec] (env) {Input schema $S_{\mathrm{in}}$};
-  \node[box, below=of ktvm] (opt) {Optional\\optimization};
-  \node[io, below=of opt] (exec) {JS, Wasm, or native\\wire execution};
-  \draw[arr] (ksrc) -- (kir);
-  \draw[arr] (kir) -- (spec);
-  \draw[arr] (kir) -- (poly);
-  \draw[arr] (poly.east) -| (spec.south);
-  \draw[arr] (env) -- (spec);
-  \draw[arr] (spec) -- (ktvm);
-  \draw[arr] (ktvm) -- (opt);
-  \draw[arr] (opt) -- (exec);
-\end{tikzpicture}
-\caption{The two routes from K source to an executable network. The direct lowerer consumes \kirp{} and the input schema together. A \ktvmp{} template can instead be exported ahead of time and specialized when the schema becomes available. The JavaScript VM can run the concrete network before or after optimization. The Wasm and native object compilers enable optimization by default.}
-\label{fig:pipeline}
-\end{figure}
-
-\subsection{From K source to a transducer network}
-Listing~\ref{lst:half-source} repeats the half adder from the first paper, with a final expression that makes it the program's entry point. The first alternative tests \texttt{a} and computes the result for \texttt{a=0}. The projection \texttt{.then} discards the value of the field named \texttt{if}, but that field must succeed. When the test fails, the second alternative computes the result for \texttt{a=1}.
-
-\begin{lstlisting}[language=k, caption={K source for the running example. The names \texttt{if} and \texttt{then} label ordinary product fields.}, label={lst:half-source}]
+\paragraph{Running Example.}
+As a running example carried over from the first paper~\cite{fraczak2026k}, consider the complete K half adder below (where \texttt{if} and \texttt{then} are ordinary product labels):
+\begin{lstlisting}[language=k, aboveskip=0.45em, belowskip=0.45em]
 bit[] = < {} 0, {} 1 >;
-0 = {} |0 ?bit[];
-1 = {} |1 ?bit[];
-not = < /0 1, 0 >;
+0 = {} |0 ?bit[];  1 = {} |1 ?bit[];  not = < /0 1, 0 >;
 half_add = ?{ bit[] a, bit[] b } <
   { .a /0 if, { .b sum, 0 carry } then } .then,
   { .b not sum, .b carry }
 >;
-half_add
 \end{lstlisting}
+Its input schema has two \texttt{bit[]} fields, \texttt{a} and \texttt{b} (tag \texttt{0} encodes as bit \texttt{0}, tag \texttt{1} as bit \texttt{1}), so for $a=b=1$ the input payload is \texttt{11}. Its output has fields \texttt{carry} and \texttt{sum} in canonical alphabetical order, so the output payload is \texttt{10}. The first branch tests \texttt{.a /0} inside field \texttt{if}; projecting \texttt{.then} discards \texttt{if}'s unit value, yet \texttt{if} must still succeed for the branch to apply.
 
-Figure~\ref{fig:pipeline} begins with the shared K front end. The parser generated from \texttt{parser.jison} reads the declarations. The front end expands named patterns such as \texttt{bit[]}. In \texttt{compiler.mjs}, expressions acquire input and output constraints, and relations that call one another recursively are processed together. The object file records the relation bodies, their pattern graphs, and the status of type derivation. The \texttt{objectToKIRP} function in \texttt{kir.mjs} exports this information as \kirp{}. For the half adder, the body contains an ordered choice (\texttt{union}) with two alternatives. Its input graph gives \texttt{a} and \texttt{b} the same two-tag schema. The tags of their actual values will be read at execution time.
+K's reference evaluator and register virtual machine (\kvm) decode \kwire{} inputs into pointer-linked heap trees, evaluate relations via call-stack recursion, and re-encode results back to \kwire{}. Pointer trees give $O(1)$ field access and subtree sharing, but at wire boundaries marshaling can dominate runtime, deep recursion can exhaust the host call stack, and bump-allocated intermediates remain live until the invocation ends.
 
-The direct lowerer in \texttt{ktvm/lower-kir.mjs} takes this body, the entry name, and the concrete input schema. It emits a \texttt{spec} for the choice. In the first alternative, a \texttt{match} tests the tag of \texttt{a}, and a \texttt{gate} makes the result of \texttt{.then} depend on that test. In the second alternative, a \texttt{tee} supplies \texttt{b} to both the carry field and the call to \texttt{not}. A \texttt{mux} places the carry before the sum in wire order. This network can already be executed. Section~\ref{sec:opt} follows the same program through optimization.
+\ktvm{} takes the opposite representation choice: once the incoming header fixes the concrete schema $S_{\mathrm{in}}$, every internal channel carries unmodified packed payload bits directly between producers and consumers. Figure~\ref{fig:pipeline} summarizes the resulting compilation and execution pipeline. Sections~\ref{sec:schemas} and~\ref{sec:channels} formalize the schema algebra, \BitDeque{} channel state, and \texttt{splice}. Section~\ref{sec:semantics} defines the abstract machine and operational semantics of K combinators. Sections~\ref{sec:poly} and~\ref{sec:opt} cover boundary specialization, kernel fusion, MWTR lookup tables, and target backends. Section~\ref{sec:eval} summarizes the main qualitative performance trade-offs, and Section~\ref{sec:conclusion} discusses related work, open directions, and concludes.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  node distance=5.5mm and 6mm,
+  box/.style={draw=blue!45!black, fill=blue!4, rounded corners=2pt, align=center,
+              font=\footnotesize, minimum height=9mm, inner xsep=4.5pt, inner ysep=2.5pt},
+  dec/.style={draw=orange!65!black, fill=orange!6, rounded corners=2pt, align=center,
+              font=\footnotesize, minimum height=9mm, inner xsep=4.5pt, inner ysep=2.5pt},
+  io/.style={draw=teal!60!black, fill=teal!5, rounded corners=2pt, align=center,
+              font=\footnotesize, minimum height=8.5mm, inner xsep=4.5pt, inner ysep=2.5pt},
+  err/.style={draw=red!60!black, fill=red!5, rounded corners=2pt, align=center,
+              font=\footnotesize, inner xsep=4.5pt, inner ysep=2.5pt},
+  arr/.style={-{Stealth[length=2mm]}, semithick, draw=black!75}
+]
+  \node[io]  (ksrc) {K source\\and libraries};
+  \node[box, right=of ksrc] (kir)  {Object and\\portable \kirp};
+  \node[dec, right=of kir]  (spec) {Specialize for\\input schema};
+  \node[box, right=of spec] (ktvm) {Concrete \ktvm\\network};
+  \node[box, below=of kir]  (poly) {\ktvmp{} template};
+  \node[io,  above=of spec] (env)  {\kwire{} input $(S_{\mathrm{in}}, b_{\mathrm{in}})$};
+  \node[err, below=of spec] (serr) {\texttt{SchemaError}};
+  \node[box, below=of ktvm] (opt)  {Optional\\optimization};
+  \node[io,  below=of opt]  (exec) {JS / Wasm / native\\$\to (S_{\mathrm{out}}, b_{\mathrm{out}})$ or $\bot$};
+
+  \draw[arr] (ksrc) -- (kir);
+  \draw[arr] ([yshift=2mm]kir.east) -- ([yshift=2mm]spec.west);
+  \draw[arr] (kir)  -- (poly);
+  \draw[arr] (poly.east) -| ($(kir.east)!0.5!(spec.west)$) |- ([yshift=-2.5mm]spec.west);
+  \draw[arr] (env)  -- (spec);
+  \draw[arr] (spec.south) -- node[right, font=\scriptsize] {mismatch} (serr.north);
+  \draw[arr] (spec) -- (ktvm);
+  \draw[arr] (ktvm) -- (opt);
+  \draw[arr] (opt)  -- (exec);
+\end{tikzpicture}
+\caption{End-to-end compilation and execution routes in \ktvm{}. The direct lowerer specializes \kirp{} together with $S_{\mathrm{in}}$; alternatively, a polymorphic \ktvmp{} template can be emitted ahead of time and specialized at the boundary. Incompatible inputs fail statically with \texttt{SchemaError}, distinct from runtime partial failure ($\bot$).}
+\label{fig:pipeline}
+\end{figure}
 
 % ============================================================================
-\section{Schemas, Wire Equivalence, and Prefix Derivatives}
+\section{Schemas, Wire Encoding, and Prefix Derivatives}
 \label{sec:schemas}
 % ============================================================================
 
-The front end represents the trees admitted by a K pattern with a finite graph~\cite{fraczak2026k}. Regular tree languages also underlie tree automata and XML pattern matching~\cite{comon2008tree,hosoya2003regular}. In a concrete \ktvm{} module the graph has a second use. Its product and union nodes determine how to read the payload bits. Write $\lang(\sigma)$ for the set of complete payload bitstrings under a closed schema $\sigma$. The graph of $\sigma$ may contain cycles.
-\begin{itemize}
-  \item A \textbf{product} $\{\sigma_0\; f_0,\dots,\sigma_{m-1}\; f_{m-1}\}$ encodes its fields consecutively in canonical label order $f_0<\cdots<f_{m-1}$. It needs no separators. The empty product (unit, \lstinline[language=k]|{}|) consumes zero bits.
-  \item A \textbf{union} $\langle\sigma_0\;t_0,\dots,\sigma_{n-1}\;t_{n-1}\rangle$ with $n\geq1$ tags encodes the index $i$ of the selected tag in canonical order, followed by its payload under $\sigma_i$. The index occupies $\lceil\log_2 n\rceil$ bits, most significant bit first. A singleton tag costs zero bits. An empty union admits no value.
-\end{itemize}
-Polymorphic \ktvmp{} modules additionally permit open products (\lstinline[language=k]|{ P f, ... }|), open unions (\lstinline[language=k]|< P t, ... >|), unconstrained wildcards \lstinline[language=k]|(...)|, and schema parameters $X$ (written \texttt{\$X} in \ktvm{}'s textual IR), all of which are resolved at the input boundary (Section~\ref{sec:poly}).
+K patterns denote regular tree languages represented by finite, possibly recursive deterministic graphs~\cite{fraczak2026k,comon2008tree,hosoya2003regular}. In a concrete \ktvm{} module, every closed schema $\sigma$ is a finite graph whose vertices are \emph{product} or \emph{union} nodes with unique outgoing labels sorted strictly in canonical Unicode code-point order. Closed schemas contain no unguarded cycles (every cycle traverses at least one constructor), so every admissible document is a finite tree with a finite bit encoding.
 
-\begin{definition}[Wire Equivalence via Moore Quotient]
-Every closed schema $\sigma$ induces a finite deterministic labeled graph $G(\sigma) = (V, E, v_0)$ where each vertex $v \in V$ has a kind (product or union) and an ordered list of labeled outgoing edges. Two closed schemas $\sigma_1, \sigma_2$ are \emph{wire-equivalent}, written $\sigma_1 \equiv \sigma_2$, if and only if their Moore minimal bisimulation quotients are isomorphic as rooted labeled graphs. Starting at the roots, corresponding states must have the same kind and ordered labels, with corresponding targets under each label.
+\begin{definition}[Canonical \kwire{} Payload Encoding]
+\label{def:encode}
+Write $\mathrm{bits}_w(i) \in \{0,1\}^w$ for the $w$-bit MSB-first unsigned binary encoding of $i \in \{0,\dots,2^w{-}1\}$ (with $\mathrm{bits}_0(0) = \varepsilon$). For a document $d$ conforming to a closed schema $\sigma$, $\mathrm{encode}(d:\sigma) \in \{0,1\}^*$ is defined inductively:
+\begin{itemize}
+  \item \textbf{Unit (empty product)} \lstinline[language=k]|{}|: $\mathrm{encode}(\{\} : \{\}) = \varepsilon$ ($0$ bits).
+  \item \textbf{Product} $\{\sigma_0\; f_0, \dots, \sigma_{m-1}\; f_{m-1}\}$ with $f_0 < \dots < f_{m-1}$: contiguous concatenation of field encodings with zero separators,
+  $\mathrm{encode}(\{d_0\; f_0, \dots, d_{m-1}\; f_{m-1}\} : \sigma) = \mathrm{encode}(d_0:\sigma_0)\cdots\mathrm{encode}(d_{m-1}:\sigma_{m-1})$.
+  \item \textbf{Union (variant)} $\langle \sigma_0\; t_0, \dots, \sigma_{n-1}\; t_{n-1} \rangle$ with $n \ge 1$ and $t_0 < \dots < t_{n-1}$: the tag ordinal $i \in \{0,\dots,n{-}1\}$ encoded in $w = \lceil \log_2 n \rceil$ bits ($0$ bits when $n = 1$), followed immediately by the payload encoding,
+  $\mathrm{encode}((d'\; |t_i) : \sigma) = \mathrm{bits}_w(i)\cdot \mathrm{encode}(d' : \sigma_i)$.
+  An empty union $\langle \rangle$ admits no documents.
+\end{itemize}
+The payload language of $\sigma$ is $\lang(\sigma) = \{ \mathrm{encode}(d:\sigma) \mid d \text{ conforms to } \sigma \} \subseteq \{0,1\}^*$, which is always prefix-free (no valid encoding is a proper prefix of another).
 \end{definition}
 
-Because \kwire{} encoding depends exclusively on vertex kinds and canonical ordered edge lists, wire equivalence guarantees bit-for-bit language identity:
+Polymorphic \ktvmp{} modules additionally admit open products (\lstinline[language=k]|{ P f, ... }|), open unions (\lstinline[language=k]|< P t, ... >|), unconstrained wildcards \lstinline[language=k]|(...)|, and schema parameters $X$ (written \texttt{\$X} in \ktvm{}'s textual IR). All open forms are resolved to closed schemas at the input boundary (Section~\ref{sec:poly}).
+
+\begin{definition}[Wire Equivalence]
+\label{def:wire-equiv}
+Every closed schema $\sigma$ induces a finite rooted deterministic labeled graph $G(\sigma) = (V, E, v_0)$, where each vertex $v \in V$ has a kind $\mathrm{kind}(v) \in \{\mathsf{prod}, \mathsf{union}\}$ and a canonically ordered list of outgoing labeled edges $(l_0, u_0), \dots, (l_{r-1}, u_{r-1})$. Two closed schemas $\sigma_1, \sigma_2$ are \emph{wire-equivalent}, written $\sigma_1 \equiv \sigma_2$, if and only if their rooted labeled graphs are bisimilar (equivalently, their minimal quotients under bisimulation are isomorphic): starting at the roots, related vertices share identical kinds, identical ordered label lists, and related targets under every label.
+\end{definition}
+
+Because Definition~\ref{def:encode} depends solely on vertex kinds and canonically ordered edge lists, wire equivalence implies exact bit-for-bit language identity:
 \begin{equation}
   \sigma_1 \equiv \sigma_2 \;\implies\; \lang(\sigma_1) = \lang(\sigma_2) \subseteq \{0,1\}^*.
 \end{equation}
-At an aligned boundary this permits the runtime to forward an encoded value without decoding it. The cost of joining buffered bits is discussed in Section~\ref{sec:channels}.
+At an aligned value boundary, this allows \ktvm{} to forward values between wire-equivalent schemas without decoding their payload bits.
 
-To track what remains after emitting a union tag or some product fields, we use \emph{prefix derivatives}.
+\paragraph{Prefix Derivatives as Node Lists.}
+Every closed \kwire{} payload language $\lang(\sigma) \subseteq \{0,1\}^*$ is a simple language ($s$-language); by the characterization of $s$-languages via finite prime generators~\cite{fraczak2004slang,bastien2006pnf}, every left quotient $w^{-1}\lang(\sigma)$ factors as a finite concatenation of sub-languages. Directly on $G(\sigma) = (V, E, v_0)$, writing $\lang([v_1, \dots, v_k]) = \lang(v_1)\cdots\lang(v_k)$ (with $\lang([]) = \{\varepsilon\}$), the residual pattern at any \emph{aligned} offset---after complete union tags or sub-values, without stopping mid-tag---is represented by a finite list of graph nodes $[v_1, \dots, v_k] \in V^*$: $v_1$ is the schema of the sub-value starting at that offset, and $[v_2, \dots, v_k]$ is the continuation of remaining sibling and ancestor sub-patterns.
 
-\begin{definition}[Schema Prefix Derivative]
-For a closed schema $\sigma$, emitting a structural prefix advances the remaining suffix schema as follows:
+\begin{definition}[Schema Prefix Derivative on Node Lists]
+\label{def:deriv}
+Over node lists $\vec{v} \in V^*$ of $G(\sigma)$, consuming aligned prefixes advances the residual list by head rewriting:
 \begin{align*}
-  \langle \sigma_0\; t_0, \dots, \sigma_{n-1}\; t_{n-1} \rangle &\;\xrightarrow{\;|t_i\;}\; \sigma_i, \\
-  \{ \sigma_0\; f_0, \dots, \sigma_{m-1}\; f_{m-1} \} &\;\xrightarrow{f_0 \cdots f_{k-1}}\; \{ \sigma_k\; f_k, \dots, \sigma_{m-1}\; f_{m-1} \} \quad (0\leq k<m-1), \\
-  \{ \sigma_0\; f_0, \dots, \sigma_{m-1}\; f_{m-1} \} &\;\xrightarrow{f_0 \cdots f_{m-2}}\; \sigma_{m-1} \quad (m\geq 1),
+  [v_{\{\}},\, \vec{u}] &\;\equiv\; \vec{u} && \text{(unit, } \varepsilon\text{)}, \\
+  [v_{\{u_0\,f_0, \dots, u_{m-1}\,f_{m-1}\}},\, \vec{u}] &\;\equiv\; [u_0, \dots, u_{m-1},\, \vec{u}] && \text{(product expansion)}, \\
+  [v_{\langle u_0\,t_0, \dots, u_{n-1}\,t_{n-1}\rangle},\, \vec{u}] &\;\xrightarrow{\;|t_i\;}\; [u_i,\, \vec{u}] && (0 \le i < n,\text{ tag step}), \\
+  [v_1,\, \vec{u}] &\;\xrightarrow{\;d \in \lang(v_1)\;}\; \vec{u} && \text{(complete sub-value step)}.
 \end{align*}
-where an arrow labeled by fields consumes their complete encodings. Once all fields have been emitted, the residual word is empty ($\varepsilon$).
+Reaching $[]$ completes the encoding with residual language $\{\varepsilon\}$. In particular, emitting a union tag $|t_i$ reduces $[v_{\langle\dots\rangle}]$ to $[u_i]$, and emitting fields $f_0 \cdots f_{m-2}$ of an $m$-field product reduces $[v_{\{u_0\dots u_{m-1}\}}]$ to $[u_{m-1}]$.
 \end{definition}
 
 % ============================================================================
@@ -221,14 +232,24 @@ where an arrow labeled by fields consumes their complete encodings. Once all fie
 \label{sec:channels}
 % ============================================================================
 
-As in Kahn process networks~\cite{kahn1974semantics}, a channel connects a single producer to a single consumer. In \ktvm{} the channel holds a bit-addressable double-ended queue (\BitDeque). Each live channel $c$ has abstract state
+As in Kahn process networks~\cite{kahn1974semantics}, every data link in \ktvm{} connects a single producer to a single consumer (SPSC). Each channel carries a bit-addressable double-ended queue (\BitDeque) whose abstract state is an 8-tuple:
 \begin{equation}
-  c = \bigl\langle \mathrm{buf} \in \{0,1\}^*,\; \mathrm{st} \in \{\stOpen, \stClosed, \stFailed\},\; \sprod,\; \scons,\; \mathrm{aligned} \in \mathbb{B},\; \mathrm{prod},\; \mathrm{cons},\; \mathrm{scope} \bigr\rangle.
+\label{eq:chan}
+  c = \bigl\langle \mathrm{buf},\; \mathrm{st},\; \sprod,\; \scons,\; \mathrm{aligned},\; \mathrm{prod},\; \mathrm{cons},\; \mathrm{scope} \bigr\rangle,
 \end{equation}
-Producers append at the back (\texttt{push\_bits}), consumers read from the front (\texttt{peek\_bits}, \texttt{shift\_bits}), and constructors, tail-splicers, and rollbacks prepend at the front (\texttt{unshift\_bits}, \texttt{unshift\_deque}). Channel lifecycle is strictly monotone: $\stOpen \to \stClosed$ or $\stOpen \to \stFailed$, after which $\mathrm{st}$ is immutable and $\mathrm{prod} = \mathsf{NONE}$.
+whose components have the following domains and runtime roles:
+\begin{itemize}
+  \item $\mathrm{buf} \in \{0,1\}^*$: the unread bit sequence. Producers append at the back (\texttt{push\_bits}), consumers inspect or remove from the front (\texttt{peek\_bits}, \texttt{shift\_bits}), and prefix constructors, tail-splicers, and speculative rollbacks prepend at the front (\texttt{unshift\_bits}, \texttt{unshift\_deque}). Merging two buffers appends or prepends via \texttt{push\_deque} or \texttt{unshift\_deque}.
+  \item $\mathrm{st} \in \{\stOpen, \stClosed, \stFailed\}$: strictly monotone lifecycle status ($\stOpen \to \stClosed$ on successful completion, or $\stOpen \to \stFailed$ on K partial failure $\bot$). Once settled, $\mathrm{st}$ is immutable and $\mathrm{prod} = \mathsf{NONE}$; a $\stClosed$ channel may still hold unread bits in $\mathrm{buf}$.
+  \item $\sprod, \scons \in \mathcal{S}_{\mathrm{closed}}$: closed schema states (each a state in the module's closed pattern graphs). $\scons$ is the full schema expected by the consumer starting at its last value boundary; $\sprod$ is the suffix schema still owed by the producer at the back of $\mathrm{buf}$ at producer value boundaries. Initially $\sprod = \scons$.
+  \item $\mathrm{aligned} \in \mathbb{B} = \{\mathrm{true}, \mathrm{false}\}$: consumer boundary-alignment flag. Holds $\mathrm{true}$ if and only if the consumer has shifted no partial bits out of the current $\scons$ value, so bit~$0$ of $\mathrm{buf}$ sits cleanly at the start of a complete $\scons$ encoding. Shifting raw bits mid-value (e.g., during a schema scan or kernel loop) sets $\mathrm{aligned} := \mathrm{false}$; advancing $\scons$ along a prefix derivative to a clean sub-value boundary (e.g., \texttt{match /tag} or final-field \texttt{demux}) restores $\mathrm{aligned} := \mathrm{true}$.
+  \item $\mathrm{prod} \in \mathrm{NodeId} \cup \{\mathsf{EXT\_IN}, \mathsf{NONE}\}$: unique owning producer handle---either an active transducer node ID in the machine's node map $N$, the external wire input $\mathsf{EXT\_IN}$, or $\mathsf{NONE}$ once closed, failed, or retired. The pull scheduler follows $\mathrm{prod}$ to drive upstream work, and \texttt{splice} updates $\mathrm{prod}$ to rewire producers directly to downstream buffers.
+  \item $\mathrm{cons} \in \mathrm{NodeId} \cup \{\mathsf{EXT\_OUT}, \mathsf{NONE}\}$: unique owning consumer handle---either an active transducer node ID in $N$, the external wire output $\mathsf{EXT\_OUT}$, or $\mathsf{NONE}$ when detached or retired. Enforces SPSC linearity, enables symmetric \texttt{mux}/\texttt{demux} fusion, and tracks temporary \texttt{tap} interposition during speculation.
+  \item $\mathrm{scope} \in \mathrm{ScopeId} = \mathbb{N}$: identifier of the enclosing speculation scope in the machine's rooted scope tree $S$ (Section~\ref{sec:semantics}), where $0$ is the root scope. Every non-final speculative choice branch allocates a child scope; destroying a scope reclaims all channels, nodes, and barriers in its subtree, and cross-scope rewrites (such as \texttt{mux}/\texttt{demux} fusion across scope boundaries) are forbidden so rollback cannot corrupt an enclosing scope.
+\end{itemize}
 
-\paragraph{Why two schemas?}
-Consider wrapping a \lstinline[language=k]|bits[]| value in the positive variant of \lstinline[language=k]|int[] = < bits[] +, bits[] - >|. After the constructor emits the sign bit \texttt{0}, the consumer still expects an integer, but the producer owes only the magnitude. The two ends of the same buffer therefore refer to different positions in the schema (Figure~\ref{fig:splice}).
+\paragraph{Why Two Schemas?}
+Consider wrapping a \lstinline[language=k]|bits[]| value with tag \lstinline[language=k]!|+! into \mbox{\lstinline[language=k]|int[] = < bits[] +, bits[] - >|}. Once the constructor emits the sign bit \texttt{0}, the consumer still expects a complete \texttt{int[]} starting at the front of the buffer, whereas the producer now owes only the \texttt{bits[]} suffix. Separating $\sprod(c)$ from $\scons(c)$ makes this asymmetric state explicit (Figure~\ref{fig:splice}).
 
 \begin{figure}[t]
 \centering
@@ -239,7 +260,6 @@ Consider wrapping a \lstinline[language=k]|bits[]| value in the positive variant
   op/.style={draw=orange!65!black, fill=orange!6, rounded corners=2pt, inner sep=4pt, align=center},
   arr/.style={-{Stealth[length=2mm]}, semithick, draw=black!75}
 ]
-  % Before splice
   \node[ch] (src) {\textbf{Channel $\mathit{src}$} (\texttt{aligned=true})\\
     $\sprod=\texttt{bits[]}$, $\scons=\texttt{bits[]}$\\
     \texttt{buf}: \texttt{00\,01\,00\dots} (buffered prefix)};
@@ -251,7 +271,6 @@ Consider wrapping a \lstinline[language=k]|bits[]| value in the positive variant
   \draw[arr] (src) -- (sp);
   \draw[arr] (sp)  -- (dst);
 
-  % After splice
   \node[ch, draw=teal!60!black, fill=teal!5, below=6mm of sp, minimum width=11.4cm] (res)
     {\textbf{Resulting $\mathit{dst}$} (prefix prepended, source buffer adopted)\\
      $\sprod=\sprod(\mathit{src})$, $\scons=\texttt{int[]}$,\quad
@@ -259,36 +278,40 @@ Consider wrapping a \lstinline[language=k]|bits[]| value in the positive variant
 
   \draw[arr, dashed] (sp.south) -- (res.north);
 \end{tikzpicture}
-\caption{Wrapping a bit sequence as a positive integer. The destination already holds the one-bit sign. The splice prepends it to the source buffer and transfers that buffer to the destination. The vertical bar marks the join and occupies no wire bit.}
+\caption{Wrapping a bit sequence as a positive integer. The destination already holds the one-bit sign; \texttt{splice} prepends it to the source buffer and transfers ownership to the destination. The vertical bar marks the join and occupies no wire bit.}
 \label{fig:splice}
 \end{figure}
 
 \begin{invariant}[Dual-Schema Suffix Invariant $\mathcal{I}(c)$]
-Write $h_c$ for the bits the consumer has read since its current value boundary and $b_c$ for the unread buffer. At an aligned consumer boundary $h_c=\varepsilon$. Let $R_c$ be the language of suffixes owed by the producer. When the producer owes one complete value of schema $\sprod(c)$, $R_c=\lang(\sprod(c))$. Partway through that value, the scanner's traversal position determines the residual language after the bits already emitted. This is an abstract obligation that may be represented by suspended control state. For each open or successfully closed channel the contract is
+\label{inv:dual}
+Write $h_c \in \{0,1\}^*$ for the ghost history of bits the consumer has shifted since its last aligned value boundary (so $c.\mathrm{aligned} = \mathrm{true} \implies h_c = \varepsilon$), and $b_c = c.\mathrm{buf}$ for the unread buffer. Let $R_c \subseteq \{0,1\}^*$ be the residual language of suffixes still owed by the producer. By Section~\ref{sec:schemas}, at any aligned producer position $R_c = \lang(\vec{p}_c) = \lang(p_1)\cdots\lang(p_k)$ for a finite list of schema nodes $\vec{p}_c = [p_1, \dots, p_k] \in V^*$ (the remaining sub-patterns to be emitted, maintained by the producer's control or scanner stack); at a producer value boundary, $\vec{p}_c$ is simply the singleton list $[\sprod(c)]$, so $R_c = \lang(\sprod(c))$. Every well-formed open or closed channel $c$ satisfies
 \begin{equation}
+\label{eq:inv}
 \mathcal{I}(c) \;:\;\;
 \begin{cases}
-  \forall w\in R_c,\quad h_c\,b_c\,w\in\lang(\scons(c)) & \text{if } c.\mathrm{st} = \stOpen, \\
-  h_c\,b_c\in\lang(\scons(c)) & \text{if } c.\mathrm{st} = \stClosed.
+  \forall w \in R_c,\quad h_c\,b_c\,w \in \lang(\scons(c)) & \text{if } c.\mathrm{st} = \stOpen, \\
+  h_c\,b_c \in \lang(\scons(c)) & \text{if } c.\mathrm{st} = \stClosed.
 \end{cases}
 \end{equation}
 \end{invariant}
 
 \paragraph{The Unified \texttt{splice} Primitive.}
-Several network rewrites in \ktvm{}---identity forwarding, matched variant stripping, prefix wrapping, and final-field multiplexing---reduce to a single algebraic primitive $\texttt{splice}(\mathit{src} \to \mathit{dst})$.
+Identity forwarding, matched variant stripping, prefix wrapping, and final-field multiplexing all reduce to a single primitive $\texttt{splice}(s \to d)$ from source channel $s$ to an open destination channel $d$.
 
-Let $s$ be the source and $d$ an open destination. The splice requires an aligned source, compatible scopes, and a destination ready for a complete value of the source's consumer schema. At this boundary $\scons(s)\equiv\sprod(d)$ and $R_d=\lang(\sprod(d))$.
+\emph{Preconditions:} (i) $s.\mathrm{aligned} = \mathrm{true}$ (so $h_s = \varepsilon$, preventing a truncated tail from being spliced into $d$); (ii) $\scons(s) \equiv \sprod(d)$ and $R_d = \lang(\sprod(d))$ (destination is at a producer value boundary); and (iii) compatible scopes---either $s.\mathrm{scope} = d.\mathrm{scope}$, or $s$ is a staging output being committed from a speculative child scope into its parent scope's $d$ immediately before the child scope is destroyed.
 
-For an open or closed source the splice joins the buffers in the order $b_d b_s$. An empty destination can take ownership of the source buffer in $O(1)$. If both buffers contain data, the runtime appends the source to the destination or prepends the destination to the source, whichever moves fewer bits. The abstract merge transfers $\min(|b_d|,|b_s|)$ bits between buffers. Growing a backing store can incur additional copies. In list construction, prepending a short head to a long accumulated tail avoids repeatedly traversing the tail.
-
-The destination retains its consumer and read history, takes the source's status, and inherits its producer and suffix obligation if it is open. The runtime rebinds the upstream output handle and retires the source channel. A failed source propagates failure instead.
+\emph{Operational effect:} If $s.\mathrm{st} = \stFailed$, $d$ fails immediately ($d.\mathrm{st} \leftarrow \stFailed$, $d.\mathrm{prod} \leftarrow \mathsf{NONE}$) and $s$ is retired. Otherwise ($s.\mathrm{st} \in \{\stOpen, \stClosed\}$):
+\begin{enumerate}
+  \item \textbf{Minimal-copy buffer join} forming $b_d\,b_s$: if $|b_d| = 0$, $d$ adopts $s$'s buffer in $O(1)$; if $|b_s| = 0$, $b_d$ is kept; otherwise, if $|b_d| \le |b_s|$ we prepend $b_d$ onto $s$'s buffer (\texttt{unshift\_deque}) and adopt it, else we append $b_s$ onto $d$ (\texttt{push\_deque}). The abstract join moves $\min(|b_d|,|b_s|)$ bits (excluding amortized backing-store growth). In tail-recursive list construction, prepending a small tag and head onto a long accumulated tail avoids repeatedly copying the tail.
+  \item \textbf{Ownership and suffix transfer}: $d.\scons$, $d.\mathrm{aligned}$, and $d.\mathrm{cons}$ remain unchanged (so $h_d$ is preserved); $d.\mathrm{st} \leftarrow s.\mathrm{st}$; if $s.\mathrm{st} = \stOpen$, then $d.\sprod \leftarrow s.\sprod$, $R_d \leftarrow R_s$, and $d.\mathrm{prod} \leftarrow s.\mathrm{prod}$ (rebinding the upstream producer's output slot from $s$ to $d$); otherwise $d.\mathrm{prod} \leftarrow \mathsf{NONE}$. Channel $s$ is retired.
+\end{enumerate}
 
 \begin{theorem}[Preservation of $\mathcal{I}$ under \texttt{splice}]
 \label{thm:splice}
-Suppose $s$ and $d$ satisfy the splice preconditions above and both satisfy $\mathcal{I}$. If $s$ is open or closed, the resulting destination satisfies $\mathcal{I}$.
+Suppose $s$ and $d$ satisfy the \texttt{splice} preconditions above together with $\mathcal{I}(s)$ and $\mathcal{I}(d)$. If $s.\mathrm{st} \in \{\stOpen, \stClosed\}$, then $\mathcal{I}(d)$ holds after $\texttt{splice}(s \to d)$.
 \end{theorem}
 \begin{proof}
-Alignment gives $h_s=\varepsilon$. If $s$ is open, take any $w\in R_s$. The source invariant gives $b_s w\in\lang(\scons(s))=R_d$. Substituting $b_s w$ into the destination invariant gives $h_d b_d b_s w\in\lang(\scons(d))$. This is exactly the open-channel condition for the joined buffer and inherited obligation $R_s$. If $s$ is closed, its invariant gives $b_s\in R_d$. Substituting $b_s$ gives $h_d b_d b_s\in\lang(\scons(d))$, the closed-channel condition.
+Since $s.\mathrm{aligned} = \mathrm{true}$, we have $h_s = \varepsilon$. If $s.\mathrm{st} = \stOpen$, let $w \in R_s$; then $\mathcal{I}(s)$ yields $b_s w \in \lang(\scons(s)) = \lang(\sprod(d)) = R_d$. Substituting $b_s w$ into $\mathcal{I}(d)$ yields $h_d (b_d b_s) w \in \lang(\scons(d))$, establishing the open-channel condition for the joined buffer and inherited obligation $R_s$. If $s.\mathrm{st} = \stClosed$, then $\mathcal{I}(s)$ gives $b_s \in R_d$, and substituting $b_s$ into $\mathcal{I}(d)$ gives $h_d (b_d b_s) \in \lang(\scons(d))$, independent of whether $d.\mathrm{aligned}$ is true or false.
 \end{proof}
 
 % ============================================================================
@@ -296,91 +319,116 @@ Alignment gives $h_s=\varepsilon$. If $s$ is open, take any $w\in R_s$. The sour
 \label{sec:semantics}
 % ============================================================================
 
-\subsection{Abstract Machine State and Demand-Driven Pull Scheduling}
+\subsection{Abstract Machine State, Schema DPDA, and Pull Scheduling}
 
-At runtime, a \ktvm{} instance maintains the finite configuration
+A running \ktvm{} instance maintains the finite configuration
 \begin{equation}
-  \Sigma = \langle N,\; C,\; B,\; S,\; \mathcal{M},\; \mathrm{root\_in},\; \mathrm{root\_out} \rangle.
+\label{eq:machine}
+  \Sigma \;=\; \bigl\langle N,\; C,\; B,\; S,\; \mathrm{dstack},\; \mathcal{M},\; \mathrm{root\_in},\; \mathrm{root\_out} \bigr\rangle,
 \end{equation}
-Here $\mathcal{M}$ holds the schemas, procedures, kernels, and lookup tables. The maps $N$, $C$, and $B$ hold the active nodes, channels, and partiality barriers. The tree $S$ records speculation scopes, with the root computation in scope~0. The root input and output channels carry the payloads at the wire boundary. A deterministic pushdown automaton (DPDA) uses the schema and an explicit stack to find the end of a value, even when its bit length depends on the data.
+whose components are defined as follows:
+\begin{itemize}
+  \item $\mathcal{M}$: the immutable concrete module containing closed schema graphs, network procedures (\texttt{proc}), compiled state machines (\texttt{kernel}), and static lookup tables.
+  \item $N : \mathrm{NodeId} \rightharpoonup \mathrm{NodeState}$: finite map of active transducer nodes. Each node state records its kind (\texttt{wrap}, \texttt{match}, \texttt{mux}, \texttt{demux}, \texttt{tee}, \texttt{drain}, \texttt{gate}, \texttt{switch}, \texttt{spec}, \texttt{tap}, \texttt{spawn}, \texttt{kernel}), its bound input/output channel IDs, its local control or scanner state, its enclosing $\mathrm{scope} \in \mathrm{ScopeId}$, and its lifecycle status $\in \{\mathsf{ACTIVE}, \mathsf{RETIRED}\}$.
+  \item $C : \mathrm{ChanId} \rightharpoonup \mathrm{ChanState}$: finite map of live channels (the 8-tuples of equation~\eqref{eq:chan}).
+  \item $B : \mathrm{BarrierId} \rightharpoonup \langle \mathrm{rem} \in \mathbb{N},\; \mathrm{st} \in \{\mathsf{PENDING}, \mathsf{PASSED}, \mathsf{FAILED}\},\; \mathrm{scope} \in \mathrm{ScopeId} \rangle$: partiality barriers tracking how many attached \texttt{drain} nodes have not yet observed clean closure. When $\mathrm{rem}$ reaches $0$, $\mathrm{st}$ becomes $\mathsf{PASSED}$; if any guarded drain observes $\stFailed$, $\mathrm{st}$ immediately becomes $\mathsf{FAILED}$.
+  \item $S$: rooted finite tree of active speculation scopes (root $0$), mapping each $\mathrm{ScopeId}$ to its parent scope and the sets of node, channel, and barrier IDs owned by that scope.
+  \item $\mathrm{dstack} \in \mathrm{ChanId}^*$: explicit heap-allocated demand stack of open channels currently being pulled (eliminating host call-stack recursion).
+  \item $\mathrm{root\_in}, \mathrm{root\_out} \in \mathrm{ChanId}$: root wire-boundary channels in scope~$0$ carrying the input and output payloads.
+\end{itemize}
 
-Demand begins at the root output. An explicit stack records which consumer should resume when its producer makes progress.
+\paragraph{Schema DPDA.}
+Because \kwire{} omits internal length prefixes, locating the end of a variable-width value requires traversing $G(\sigma)$ with a \emph{one-state deterministic pushdown automaton} (DPDA)~\cite{fraczak2004slang} whose explicit stack $[v_1, \dots, v_k] \in V^*$ directly executes Definition~\ref{def:deriv}: encountering unit $\{\}$ pops it; expanding a product pops it and pushes its field targets in reverse canonical order so $u_0$ sits on top; reading an $n$-tag union shifts $\lceil \log_2 n \rceil$ bits (failing if the ordinal is $\ge n$) and replaces the top with $u_i$; and the empty stack $[]$ marks the exact end of the value. The same mechanism implements \texttt{dpda\_skip} (discarding a value), \texttt{dpda\_copy} (forwarding bits verbatim), and \texttt{dpda\_coerce} (rewriting bits between compatible schemas, e.g., widening a union).
+
+\paragraph{Sequencing Tokens (\texttt{after}).}
+To bound live network size across independent sibling subcomputations (such as divide-and-conquer recursive calls or accumulator loops), a procedure may bind an \texttt{after} token $t$ to the output channel set of an earlier \texttt{spawn}. A later \texttt{spawn} annotated with \texttt{after}~$t$ may not expand until every channel in $t$ has settled ($\stClosed$ or $\stFailed$).
+
+\paragraph{Demand-Driven Pull Loop.}
+Execution starts by pushing $\mathrm{root\_out}$ onto $\mathrm{dstack}$ and repeating until $\mathrm{dstack}$ is empty:
 \begin{enumerate}
-  \item To pull an open channel, step its current producer. An open channel under demand must have a producer. A closed or failed channel already has a settled status.
-  \item Before expanding a \texttt{spawn} with an \texttt{after} token, drive the outputs recorded by the token until each has closed or failed. This orders the two computations even when there is no data edge between them.
-  \item When a producer needs more input, push a demand for its upstream channel. Resume the waiting consumer when bits become available, the channel settles, or a kernel yields. A kernel can yield when its output buffer reaches a configured bit threshold.
-  \item When the root output closes, frame its payload with the derived output schema. A failed root output represents ordinary K partial failure ($\bot$).
+  \item Peek the top channel $c$ of $\mathrm{dstack}$. If $c.\mathrm{st} \neq \stOpen$, pop $c$ and continue (its status is settled). Otherwise let $u = N[c.\mathrm{prod}]$.
+  \item If $u$ is an unexpanded \texttt{spawn} carrying an unsettled token $\texttt{after}(t)$, push the first still-$\stOpen$ channel of $t$ onto $\mathrm{dstack}$ and continue, forcing $t$ to settle before $u$ expands.
+  \item Execute one small-step transition of $u$. If $u$ requires more bits from an $\stOpen$ input channel $c_{\mathrm{in}}$, push $c_{\mathrm{in}}$ onto $\mathrm{dstack}$. If $u$ produces bits into $c$ and yields (e.g., a \texttt{kernel} hitting its buffer threshold $\theta$), or closes/fails $c$, pop $c$ so its waiting consumer resumes.
+  \item Once $\mathrm{root\_out}.\mathrm{st} = \stClosed$, frame $\mathrm{root\_out}.\mathrm{buf}$ with the derived schema $S_{\mathrm{out}}$; if $\mathrm{root\_out}.\mathrm{st} = \stFailed$, terminate with K's ordinary partial failure ($\bot$).
 \end{enumerate}
 
 \subsection{Compositional Translation of K Combinators}
 
-For a K relation $e$ that the compiler has specialized, the boundary schemas $S_{\mathrm{in}} \to S_{\mathrm{out}}$ determine the ports of its \ktvm{} network subgraph $\sem{e}(c_{\mathrm{in}} \to c_{\mathrm{out}})$ connecting input channel $c_{\mathrm{in}} : S_{\mathrm{in}}$ to output channel $c_{\mathrm{out}} : S_{\mathrm{out}}$. Table~\ref{tab:translation} gives representative lowering rules.
+For a specialized K relation $e$ with closed boundary schemas $S_{\mathrm{in}} \to S_{\mathrm{out}}$, lowering produces an acyclic network subgraph $\sem{e}(c_{\mathrm{in}} \to c_{\mathrm{out}})$ wiring $c_{\mathrm{in}} : S_{\mathrm{in}}$ to $c_{\mathrm{out}} : S_{\mathrm{out}}$. Table~\ref{tab:translation} summarizes the operational semantics of every K construct.
 
-\begin{table}[htbp]
+\begin{table}[t]
 \centering
-\caption{How a specialized network evaluates the core K forms. Each row describes the effect on payloads and on partial failure.}
+\caption{Operational semantics of core K forms in a concrete \ktvm{} network.}
 \label{tab:translation}
 \footnotesize
 \begin{tabularx}{\textwidth}{@{} >{\ttfamily}l l X @{}}
 \toprule
 \normalfont\textbf{K Form} & \textbf{\ktvm{} Construct} & \textbf{Small-Step Operational Semantics} \\
 \midrule
-() & \texttt{splice} & Transfer the input buffer and its producer to the fresh output channel. \\
-\{\} & \texttt{drain}, \texttt{gate} & Drain the input and wait for it to close. On success release a zero-bit unit, otherwise propagate failure. \\
-<> & empty \texttt{spec} & Mark the output as failed. \\
-|tag & \texttt{wrap} & Emit the ordinal of \texttt{tag}, then splice the input as the payload or coerce it to the required layout. \\
-/tag & \texttt{match} & Read the ordinal. A different tag fails. A match advances the consumer to the payload boundary, where the payload can be spliced or coerced. \\
-.field & \texttt{demux}, \texttt{gate} & Separate the fields by scanning the product, then splice its final field. A matching upstream \texttt{mux} can forward the fields directly. Gate the result on successful drains of unused siblings. \\
-(f g) & \texttt{chan} & Connect the output of $f$ to the input of $g$ with a fresh channel of the intermediate schema. \\
-\{f$_1$ l$_1$, \dots\} & \texttt{tee}, \texttt{mux} & Give each branch access to its input. Collect field results in label order, propagating failure if a branch fails. \\
-<f$_1$, \dots, f$_k$> & \texttt{switch} or \texttt{spec} & Dispatch on leading tags when they distinguish branches. Otherwise try alternatives with scoped replay (Section~\ref{sec:spec}). \\
-name & \texttt{spawn} & Expand a call on demand. An optional \texttt{after} token orders the call after another result settles. \\
-?P & \texttt{guard} & Check the static constraint during specialization. Forward the value, coercing its encoding if the destination layout differs. \\
+() & \texttt{splice} & Transfer input buffer and producer handle directly to the output channel. \\
+\{\} & \texttt{drain}, \texttt{barrier}, \texttt{gate} & Drain the input via DPDA until $\stClosed$; on barrier pass release a $0$-bit unit (\texttt{const\_unit}), otherwise propagate $\stFailed$. \\
+<> & empty \texttt{spec} & Immediately mark output $\stFailed$ and retire. \\
+|tag & \texttt{wrap} & Emit tag ordinal of \texttt{tag}, narrow $\sprod(c_{\mathrm{out}}) := \sigma_{\mathrm{tag}}$, then \texttt{splice} (or \texttt{coerce} if schemas differ). \\
+/tag & \texttt{match} & Pull tag ordinal; mismatch or invalid ordinal fails $c_{\mathrm{out}}$. On match, shift ordinal, set $\scons(c_{\mathrm{in}}) := \sigma_{\mathrm{tag}}$ and $\mathrm{aligned}:=\mathrm{true}$, then \texttt{splice} (or \texttt{coerce}). \\
+.field & \texttt{demux}, \texttt{gate} & Scan preceding fields via DPDA and tail-splice the last field; a matching same-scope upstream \texttt{mux} fuses directly without scanning. Gate the selected field on draining all unused siblings. \\
+(f g) & \texttt{chan} & Allocate fresh intermediate channel $\%t : S_{\mathrm{mid}}$ wiring $\sem{f}(c_{\mathrm{in}} \to \%t)$ and $\sem{g}(\%t \to c_{\mathrm{out}})$. \\
+\{f$_1$ l$_1$, \dots\} & \texttt{tee}, \texttt{mux} & Broadcast $c_{\mathrm{in}}$ via \texttt{tee} to each live branch (or drain if constant); \texttt{mux} streams fields $0\dots m{-}2$ in canonical label order and tail-splices field $m{-}1$, failing if any branch fails. \\
+<f$_1$, \dots, f$_k$> & \texttt{switch} or \texttt{spec} & Use non-destructive tag peek \texttt{switch} when leading tags distinguish branches; otherwise use scoped speculative replay \texttt{spec} (Section~\ref{sec:spec}). \\
+name & \texttt{spawn} [\texttt{after}] & Allocate a lazy stub expanded in-place on first pull, respecting any \texttt{after} token. \\
+?P & \texttt{guard} & Verified statically during specialization; lowered to \texttt{splice} (or \texttt{coerce} when layout widens). \\
 \bottomrule
 \end{tabularx}
 \end{table}
 
 \paragraph{Strict Partiality via \texttt{drain}/\texttt{barrier}/\texttt{gate}.}
-In K, \lstinline[language=k]|(f {})| returns unit only if $f$ succeeds. Similarly, \lstinline[language=k]|{ f a, g b } .a| requires both $f$ and $g$ to succeed, even though the result contains only the value of field \texttt{a}. A pull scheduler must therefore drive even an unused field to a result. A \texttt{drain} skips a complete encoded value, checks that the input closes cleanly, and reports to a barrier. A \texttt{gate} releases the selected field only after all drains on the barrier succeed. Even a zero-bit unit producer can still fail, so merely finding the end of its payload is insufficient.
+In K, \lstinline[language=k]|(f {})| returns unit only if $f$ succeeds, and projecting \texttt{.a} from \lstinline[language=k]|{ f a, g b }| requires both $f$ and $g$ to succeed even though \texttt{b} is discarded. Because \ktvm{} is pull-driven, simply dropping an unread channel would turn undefined relations into defined ones. Instead, every discarded channel attaches to a \texttt{drain} node that runs \texttt{dpda\_skip} until end-of-value \emph{and} verifies that the channel actually reaches $\stClosed$ (crucial even for $0$-bit units, whose producer may still fail). Only when all drains registered on barrier $b$ succeed does $\texttt{gate}\;b, c_{\mathrm{val}} \to c_{\mathrm{out}}$ execute $\texttt{splice}(c_{\mathrm{val}} \to c_{\mathrm{out}})$; any failed drain immediately fails $c_{\mathrm{out}}$.
 
-\subsection{Speculative choice (\texttt{spec})}
+\subsection{Speculative Choice (\texttt{spec})}
 \label{sec:spec}
 
-A \texttt{spec} node tries branches in source order. An empty choice fails immediately. If only the last branch remains, the runtime instantiates it directly on the parent channels and retires the choice node. Earlier branches require a child scope. A tap on each parent input records the bits forwarded to the child, and the child writes to private staging outputs. A branch can commit, propagate an upstream failure, or roll back.
+When concurrent choice \lstinline[language=k]|<f1, ..., fk>| cannot be dispatched deterministically by peeking leading tags, \ktvm{} lowers it to a \texttt{spec} node wired to parent inputs $(i_0, \dots, i_{m-1})$ and parent outputs $(o_0, \dots, o_{r-1})$ in enclosing scope $s_{\mathrm{par}}$. Branches $B_0, \dots, B_{k-1}$ are tried strictly in source order:
 \begin{itemize}
-  \item \emph{Commit.} Once every staged output has closed successfully, return any unread tapped bits, discard the replay buffers, and splice the staged outputs into the parent outputs. The child scope can then be reclaimed.
-  \item \emph{Upstream failure.} An observed failure on a parent input aborts the choice and fails its outputs. In \lstinline[language=k]|(f <g, h>)|, the undefined result of $f$ must propagate through the choice.
-  \item \emph{Local branch failure.} If a staged output fails and the input has not failed, reclaim the child scope and prepend the saved bits to each parent input. The next branch sees the input at its original read position.
+  \item \textbf{Empty choice ($k = 0$):} fail all $o_l$ immediately and retire.
+  \item \textbf{Last branch ($j = k - 1$):} instantiate $B_{k-1}$ directly in $s_{\mathrm{par}}$ wired to the parent channels and retire \texttt{spec}---allocating no child scope, taps, or replay buffers.
+  \item \textbf{Speculative branch ($j < k - 1$):} allocate a fresh child scope $s_j$ under $s_{\mathrm{par}}$ in $S$. For each parent input $i_p$, attach a \texttt{tap} node with state $\langle \mathrm{parentCh}=i_p,\; \mathrm{childCh}=i'_p,\; \mathrm{replay}_p \in \{0,1\}^*,\; \mathrm{sawUpstreamFailure} \in \mathbb{B} \rangle$ (temporarily setting $i_p.\mathrm{cons} := \mathrm{tap}_p$); each tap shifts bits from $i_p$, appends them to both $\mathrm{replay}_p$ and $i'_p$, and sets $\mathrm{sawUpstreamFailure}$ if $i_p$ fails. Allocate staging outputs $o'_0, \dots, o'_{r-1}$ in $s_j$ and drive them until one of three mutually exclusive outcomes occurs:
+  \begin{enumerate}
+    \item \emph{Commit:} all $o'_l$ reach $\stClosed$. Return any unread bits remaining in each $i'_p$ back to the front of $i_p$, discard all $\mathrm{replay}_p$, detach taps, move each $o'_l$ out of $s_j$'s channel set and execute $\texttt{splice}(o'_l \to o_l)$, destroy $s_j$, and retire \texttt{spec}.
+    \item \emph{Upstream failure:} some $o'_l$ reaches $\stFailed$ \emph{and} some parent input $i_p$ failed (or $\mathrm{sawUpstreamFailure}$ is set). Destroy $s_j$, fail all $o_l$, and retire \texttt{spec} \emph{without} trying $B_{j+1}$ (preserving K's composition law: in \lstinline[language=k]|(f <g, h>)|, failure of $f$ must never fall through to $h$).
+    \item \emph{Local branch failure:} some $o'_l$ reaches $\stFailed$ while no parent input failed. Destroy $s_j$ (reclaiming all child nodes, channels, and barriers in its subtree), restore every parent input bit-for-bit via $\texttt{unshift\_deque}(i_p, \mathrm{replay}_p)$ with $i_p.\mathrm{cons}$ restored to \texttt{spec}, and advance to $B_{j+1}$.
+  \end{enumerate}
 \end{itemize}
-If the current branch diverges, the choice waits indefinitely. This preserves source priority even when a later branch would succeed.
+If $B_j$ diverges without settling its staging outputs, \texttt{spec} waits indefinitely, preserving left-to-right choice priority even if $B_{j+1}$ would succeed.
 
-\subsection{What static validation establishes}
+\subsection{Static Validation and Soundness Boundaries}
 
-The validator checks schema declarations, channel ownership, and the local dependency graph of a procedure. In particular, a local channel has a single writer and reader on a branch, and the dependency check includes barriers and explicit \texttt{after} edges. For kernels it checks port and register references, block terminators, and their targets. Table validation is described in Section~\ref{sec:opt}.
+Before execution or backend code generation, a static validator verifies five structural invariants on concrete modules: (1) closed, well-formed schemas with unique canonical labels and no unguarded cycles; (2) per-branch SPSC channel ownership (each local channel has a single writer and single reader); (3) local DAG acyclicity within each procedure over channel edges, barriers, and \texttt{after} dependencies; (4) schema and alignment typing up to wire equivalence $\equiv$; and (5) kernel control-flow integrity (valid port, register, stack, and block-target references) plus bounded lookup-table checking (Section~\ref{sec:opt}).
 
-Local acyclicity rules out a cycle of waits within the checked graph. A recursive \texttt{spawn} can still generate an unbounded sequence of demands. Theorem~\ref{thm:splice} establishes the payload property for one rewrite. For the compiler as a whole, the conformance suite compares results with K's reference evaluator, including undefined results, and decodes successful wire outputs with K's codec~\cite{k2026github}. This tests the translation on concrete inputs. A general proof would also have to relate each source evaluation to its generated network and account for divergence and all optimization passes.
+Local acyclicity rules out deadlocks within any statically checked procedure graph, though recursive \texttt{spawn} can still generate unbounded demand chains (corresponding to divergence in K). Theorem~\ref{thm:splice} proves payload-invariant preservation for \texttt{splice}; end-to-end equivalence of the full compiler and optimization pipeline against K's reference semantics is checked empirically by the K conformance suite rather than mechanized as a whole-compiler proof.
 
 % ============================================================================
-\section{Lowering and Specializing a Relation}
+\section{Boundary Specialization (\ktvmp{} \texorpdfstring{$\to$}{->} \ktvm)}
 \label{sec:poly}
 % ============================================================================
 
-The first paper distinguishes a named pattern such as \texttt{list[X]} from an application such as \texttt{list[int[]]}. The same distinction matters at execution time. A relation that rearranges lists can be compiled without knowing the element schema, but the scanner needs that schema to find where a serialized element ends.
+K supports parametric patterns such as \lstinline[language=k]|list[X] = < {} nil, { X car, L cdr } cons > = L| and open structural contracts such as \lstinline[language=k]|{ X a, ... }|~\cite{fraczak2026k}. A list-reversing relation can be typed independently of the element schema \texttt{X}, yet a packed-wire scanner must know the concrete element schema to locate where each serialized element ends.
 
-With the entry relation and its input schema in hand, \texttt{compileKIRToKTVM} specializes reachable calls as it constructs their network procedures. This is the path used by the object-to-Wasm and object-to-native compilers. When the schema will be supplied later, \texttt{lowerKIRToKTVMP} can export a polymorphic network template. The standalone pass in \texttt{ktvm/specialize.mjs} then instantiates the template's procedures. In either case the backend receives a concrete module whose channel schemas determine the wire layout.
-
+\ktvm{} therefore separates polymorphic representation from closed wire execution via two equivalent compilation routes (Figure~\ref{fig:pipeline}): a \emph{direct lowerer} that specializes portable \kirp{} together with a concrete input schema $S_{\mathrm{in}}$ on the fly, and a \emph{template path} that emits a polymorphic \ktvmp{} module (retaining open schemas, schema parameters \texttt{\$X}, and symbolic \texttt{project}/\texttt{guard} instructions) and later specializes it via
+\begin{equation}
+  \mathrm{specialize}\bigl(M_P,\; @\mathrm{entry},\; S_{\mathrm{in}}\bigr) \;\longrightarrow\; \mathsf{Ok}\bigl(M,\; @\mathrm{entry}',\; S_{\mathrm{out}}\bigr) \;\mid\; \mathsf{SchemaError}(\mathrm{reason})
+\end{equation}
+in four steps:
 \begin{enumerate}
-  \item \textbf{Check the input contract.} Match the entry's pattern graph against the input schema. An open product can admit additional fields, and repeated occurrences of a schema parameter constrain the same shape. A contradiction raises a schema error before evaluation. A well-typed variant projection can fail during evaluation when the actual tag differs.
-  \item \textbf{Derive the output schema.} Propagate the concrete schemas to reachable calls. The direct lowerer memoizes a relation together with its minimized input schema and any expected output schema from the caller. It can reuse a pending recursive instantiation once its output schema is known. A recursive call whose result schema cannot be closed can be rejected at this stage.
-  \item \textbf{Choose how to carry fields.} The direct lowerer analyzes field uses and can demultiplex a concrete product into channels for its fields. A value that is used whole can travel on one channel. In the standalone specializer, a symbolic \texttt{project} becomes a concrete \texttt{demux}, with drains for discarded siblings where needed.
-  \item \textbf{Resolve wire operations.} A closed union fixes tag ordinals and widths. The compiler can remove impossible switch arms and replace a satisfied guard with a splice. When two compatible schemas encode a value differently, a \texttt{coerce} transducer can rewrite the encoding, for example by emitting the ordinal of a tag in a wider union.
+  \item \textbf{Input contract checking and parameter binding:} intersect $S_{\mathrm{in}}$ with the entry's input pattern graph. Open products admit unlisted fields, and repeated occurrences of a parameter $X$ enforce wire equivalence ($\equiv$). A structural contradiction raises \texttt{SchemaError} before evaluation, distinct from runtime partial failure ($\stFailed$).
+  \item \textbf{Memoized output schema derivation:} propagate closed schemas across reachable calls, memoizing instantiations by relation identity and minimized input schema (plus expected output schema when constrained by the caller). Because K pattern graphs are finite, recursive instantiations reuse pending entries once closed, yielding $S_{\mathrm{out}}$ (or rejecting if a non-converged output cannot close statically).
+  \item \textbf{Access-profile port splitting:} when a port refines to a concrete product $\{S_0\,f_0, \dots, S_{m-1}\,f_{m-1}\}$ and at least one field is accessed by the procedure or its callees, split it into parallel field channels. Conversely, when a polymorphic parameter refines to a composite schema (such as \texttt{int[]}) that the procedure never inspects, keep it as a \emph{single opaque \BitDeque{}}, avoiding unnecessary \texttt{demux}/\texttt{mux} nodes while still compiling its DPDA copier to a closed automaton.
+  \item \textbf{Wire-operation resolution:} resolve every union tag to its concrete ordinal and width $\lceil \log_2 n \rceil$, prune unreachable switch arms, erase satisfied \texttt{guard}s to \texttt{splice}, and insert \texttt{coerce} transducers wherever compatible schemas have different wire layouts.
 \end{enumerate}
-Both paths cache successful specializations. The object path keys the cache by object identity, entry, and minimized input schema. The standalone specializer uses the printed module, entry, and input schema keys.
+Both routes cache concrete specializations keyed by module identity, entry name, and minimized input schema.
 
-\paragraph{Specializing list reversal.}
-The \texttt{reverse} relation in \texttt{lib/generic.k} calls a helper with two lists, the unprocessed input and an initially empty accumulator. Listing~\ref{lst:reverse} gives a concrete rendering of that helper for \texttt{list[int[]]}, using descriptive names. Its two input ports correspond to the two fields of the helper's K argument. On \texttt{cons}, the machine scans the integer head to locate the tail. It forwards the head as one encoded value without interpreting its sign or magnitude. On \texttt{nil}, the accumulator becomes the result. In both cases the branch tests one bit because the list schema has two tags.
+\paragraph{Worked Example: Polymorphic List Reversal.}
+In K's standard library, \texttt{reverse} delegates to a two-argument tail-recursive helper \texttt{\_reverse} over the unprocessed list \texttt{xs} and an initially empty accumulator \texttt{acc}. Listing~\ref{lst:reverse} shows the specialized concrete \ktvm{} textual IR when instantiated at \texttt{list[int[]]} (in textual IR, schemas are serialized with explicit \texttt{unit}, \texttt{product \{ f: S \}}, and \texttt{union \{ t: S \}} keywords corresponding directly to Section~\ref{sec:schemas}'s K forms). On \texttt{cons}, the machine demultiplexes the cell, scans the opaque \texttt{\$int} element verbatim without inspecting its sign or digits, prepends the new cell onto \texttt{\%acc}, and tail-spawns on \texttt{\%cdr}; on \texttt{nil}, it drains the empty payload and releases \texttt{\%acc}.
 
-\begin{lstlisting}[language=ktvm, caption={List reversal with an explicit accumulator. Passing an empty list on the second port computes ordinary reversal.}, label={lst:reverse}]
+\begin{lstlisting}[language=ktvm, float=htbp, caption={Self-contained concrete \ktvm{} textual IR for specialized list reversal (\texttt{list[int[]]}). Opaque \texttt{\$int} heads travel on a single channel while \texttt{cons}/\texttt{nil} resolve to a 1-bit tag peek.}, label={lst:reverse}]
 ktvm 0.1 mono entry @_reverse__int;
 schema $bits = union { 0: $bits, 1: $bits, _: unit };
 schema $int = union { "+": $bits, "-": $bits };
@@ -401,7 +449,7 @@ proc @_reverse__int(%xs: $list_int, %acc: $list_int) -> (%out: $list_int) total 
       match /cons %xs -> %cell;
       demux %cell : $cell -> (car: %car, cdr: %cdr);
       mux (car: %car, cdr: %acc) -> %newcell : $cell;
-      wrap |cons %newcell -> %newacc;  // Prefix the cell with the cons tag.
+      wrap |cons %newcell -> %newacc;  // prepend 1-bit cons tag + car onto %acc
       spawn @_reverse__int(%cdr, %newacc) -> (%out);
     }
   }
@@ -413,219 +461,112 @@ proc @_reverse__int(%xs: $list_int, %acc: $list_int) -> (%out: $list_int) total 
 \label{sec:opt}
 % ============================================================================
 
-A network procedure (\texttt{proc}) describes channels and their producers. A \texttt{kernel} runs as one scheduled node with a program counter, registers, and optional local stacks. This second instruction set lets the compiler keep a carry bit across loop iterations and consume several input symbols before returning to the scheduler.
+\subsection{Two-Tier ISA, Graph Simplification, and Kernel Fusion}
 
-The optimizer in \texttt{ktvm/optimize/index.mjs} calls \texttt{simplifyProcs} to rewrite the network, \texttt{fuseKernels} to form kernels, and \texttt{synthesizeTables} to select tables. Each pass returns a concrete module and its statistics. A compiler developer can inspect whether a recursive procedure became a kernel before examining the table chosen for it.
+Executing tight bit-level loops purely as network procedures (\texttt{proc}) would invoke the scheduler on every symbol. \ktvm{} therefore provides a second instruction tier: a compiled \textbf{\texttt{kernel}} runs as a single scheduled node whose state consists of a control-flow graph (CFG) of basic blocks, a program counter, bounded finite-enum registers (\texttt{reg r : enum(K)}), optional local LIFO bit-stacks (\texttt{stack z : bits}), and bound input/output channels. Basic blocks execute bit operations (\texttt{peek\_bits}, \texttt{shift\_bits}, \texttt{push\_bits}, \texttt{dpda\_copy}, table dispatches), cooperative backpressure (\texttt{yield}~$c, \theta$ when $|c.\mathrm{buf}| \ge \theta$), and terminators (\texttt{goto} for in-place loop iteration with zero node allocation, \texttt{handoff} to transfer channels to a successor procedure/kernel, \texttt{retire}, or \texttt{fail}).
 
-\subsection{Graph simplification and kernel fusion}
+Given a concrete module, the \ktvm{} $\to$ \ktvm{} optimizer runs five staged transformations:
+\begin{enumerate}
+  \item \textbf{Network simplification and entry-guard compilation:} inlines eligible wrapper procedures, eliminates dead channels and redundant fan-outs, cancels known \texttt{wrap}/\texttt{match} pairs, and analyzes leading tag guards across ordered choices to lift prefix-disjoint alternatives from \texttt{spec} into deterministic multi-port \texttt{switch} nodes (retaining \texttt{spec} only where alternatives genuinely overlap).
+  \item \textbf{Bounded-topology sequencing (\texttt{after}):} inserts \texttt{after} tokens on branching recursive calls and eligible accumulator loops so intermediate subtrees settle into flat \BitDeque{}s before subsequent subcomputations expand.
+  \item \textbf{CPS kernel fusion, TMC streaming, and virtual stacks:} fuses eligible acyclic helpers and self-recursive streaming loops into single-node \texttt{kernel} state machines. Tail-modulo-constructor (TMC) loops such as LSB-first binary addition promote carry bits into finite registers and stream output bits forward via \texttt{push\_bits}; deferred-run loops such as single-pass trailing-zero trimming record pending zeros on a local LIFO bit-stack, either emitting them upon seeing a later \texttt{1} or discarding them at end-of-input.
+  \item \textbf{Multi-bit lookup table synthesis:} tabulates multiple iterations of fused kernels under a global static size budget (Section~\ref{sec:mwtr}).
+  \item \textbf{Post-fusion inlining and bounded short-bit unfolding:} inlines residual wrappers exposed by fusion and performs bounded unfolding on remaining short-consuming recursive procedures to amortize \texttt{spawn} overhead.
+\end{enumerate}
 
-The optimizer first simplifies the concrete network. It inlines eligible wrappers, removes redundant fan-out, and folds matching construction and projection. It also inspects entry guards in ordered choices. When a tag or combination of tags determines a branch, a \texttt{switch} can select that branch without allocating replay buffers. Branches that still overlap retain their ordering.
-
-The lowerer can sequence sibling recursive calls with \texttt{after} tokens. The simplifier uses the same mechanism for eligible accumulator loops. In each case, settling an intermediate result before expanding the next call limits how much pending work can accumulate. The direct three-call Karatsuba relation in \texttt{ktvm/fixtures/integer-streaming.k} illustrates sibling settlement.
-
-Fusion turns eligible acyclic helpers and recursive streaming loops into kernels. In the tail-modulo-constructor version of binary addition, the kernel emits the low-order sum bit immediately and carries one bit of state into the next iteration. Trailing-zero trimming must defer a run of zeros. The run may be discarded at the end of the input or emitted when a later one arrives. A kernel-local bit stack records that run. Both kernels can yield to the consumer after producing a chunk of output. After fusion and table synthesis, the optimizer inlines remaining eligible wrappers and performs bounded unfolding on short-consuming recursive procedures.
-
-\paragraph{Following the half adder through optimization.}
-For Listing~\ref{lst:half-source}, the simplifier inlines calls and uses the tag tests to resolve the ordered choices. Fusion produces one kernel. The entry procedure now splits the input into \texttt{a} and \texttt{b}, calls the kernel with \texttt{exec}, and joins its two outputs with \texttt{mux}. Inside the kernel, a one-bit peek selects the path for \texttt{a}. On \texttt{0}, the kernel emits a zero carry and splices \texttt{b} into the sum output. On \texttt{1}, it inspects \texttt{b} as well. For input \texttt{11}, that path emits carry \texttt{1} and sum \texttt{0}. The v9.0.0 optimizer emits no lookup table for this example.
-
-Listing~\ref{lst:inspect} prints the network on each side of the optimizer. Save Listing~\ref{lst:half-source} as \texttt{half-add.k} and Listing~\ref{lst:inspect} as \texttt{inspect.mjs} in the repository root, then run \texttt{node inspect.mjs}. Here the source prototype supplies a closed input schema. For a polymorphic entry, supply the schema of the incoming value as described in Section~\ref{sec:poly}. For all four half-adder inputs, the unoptimized and optimized networks on the JavaScript VM, the generated Wasm, and the native executable produced identical output envelopes.
-
-\begin{lstlisting}[basicstyle=\ttfamily\footnotesize,columns=fullflexible,keepspaces=true,caption={Inspecting the generated code for Listing~\ref{lst:half-source} with the repository API.},label={lst:inspect}]
-import { readFileSync } from "node:fs";
-import { compileObjectBuffer, decodeObject } from "./object.mjs";
-import { relationPatternPropertyList } from "./kir.mjs";
-import { compileKIRToKTVM, optimizeKTVM, printModule } from "./ktvm/index.mjs";
-
-const source = readFileSync("half-add.k", "utf8");
-const obj = decodeObject(compileObjectBuffer(source));
-const schema = relationPatternPropertyList(obj.rels[obj.main], 0);
-const network = compileKIRToKTVM(obj, obj.main, schema).module;
-console.log(printModule(network));
-console.log(printModule(optimizeKTVM(network).module));
-\end{lstlisting}
+\paragraph{Tracing the Half Adder.}
+On the half-adder running example from Section~1, direct lowering emits a \texttt{spec} with a \texttt{match /0} on \texttt{a}, a \texttt{gate} for \texttt{.then}, a \texttt{tee} on \texttt{b} in the second branch, and a \texttt{mux} ordering \texttt{carry} before \texttt{sum}. Simplification inlines \texttt{0}, \texttt{1}, and \texttt{not} and lifts both choices into tag peeks; fusion collapses the body into a single decision \texttt{kernel}. Its entry procedure splits the input into \texttt{a} and \texttt{b}, invokes the kernel, and joins the two output bits: a one-bit peek on \texttt{a} either emits carry \texttt{0} and splices \texttt{b} directly to \texttt{sum}, or inspects \texttt{b} to emit carry \texttt{1} and the inverted sum bit (for input \texttt{11}, producing \texttt{10}).
 
 \subsection{Multi-Bit Lookup Tables and the MWTR Throughput Criterion}
+\label{sec:mwtr}
 
-For a loop that processes one tag per iteration, the compiler can tabulate the effect of several iterations. It uses three kinds of transition table.
+Even a fused kernel normally advances by one schema tag per CFG iteration. \ktvm{} makes immutable multi-bit transition tables first-class module declarations in three forms:
 \begin{itemize}
-  \item A \texttt{chunk\_table} indexes a finite control state and windows of bits from one or more input ports. An entry records how many bits to consume on each port, which bits to emit, and the next state or exit. When several windows have the same effect, the index can omit bits that do not affect the result.
-  \item A \texttt{stack\_table} also includes a bounded view of the local stack. An entry can pop or push stack bits as well as advance the input.
-  \item An \texttt{fsm\_table} tabulates a bounded decision in an acyclic helper. Each table dispatch retains a path through the original control-flow graph (CFG) for a short input window or an entry that requests more information.
+  \item \texttt{chunk\_table}: indexes a finite control state $q \in \{0,\dots,Q{-}1\}$ together with bit windows of effective widths $W_i$ across one or more input ports, returning per-port shift counts, emitted output bits, and the next state or exit. Don't-care bits that cannot affect the transition may be compressed out of the index.
+  \item \texttt{stack\_table}: augments the index with a bounded view of a kernel-local bit-stack, pushing or popping stack bits alongside input shifts.
+  \item \texttt{fsm\_table}: tabulates bounded multi-bit decisions in acyclic helpers.
+\end{itemize}
+Every table dispatch retains an exact fallback path to the kernel's original CFG when a closed input has fewer than $W_i$ bits remaining or an entry requests fallback.
+
+\paragraph{Budgeted Selection via Exact Cycle-Ratio Computation.}
+Because table size grows exponentially as $O(Q \cdot 2^{\sum_i W_i})$, choosing window widths naively risks cache thrashing, while asymmetric branches can trap throughput in a slow bottleneck cycle. Following the worst-case content-inspection speed criterion of Yazdani, Fraczak, Welfeld, and Lambadaris~\cite{yazdani2006speed}, the compiler models each candidate loop table as a finite directed graph $G = (V, E)$ of continuing transitions, annotating each edge $e \in E$ with weight $w(e)$ (input bits consumed, with amortized credit for stack pops in stack tables) and time $t(e) = 1$ lookup. The guaranteed worst-case asymptotic throughput is the Minimum Weight-to-Time Ratio (MWTR) over all directed cycles $C$ in $G$:
+\begin{equation}
+\label{eq:mwtr}
+  \rho^*(G) \;=\; \min_{C \text{ a cycle in } G} \frac{\sum_{e \in C} w(e)}{\sum_{e \in C} t(e)}.
+\end{equation}
+\ktvm{} computes $\rho^*(G)$ exactly using the max-plus policy-improvement algorithm of Cochet-Terrasson et al.~\cite{cochet1998howard} (scoring acyclic tables by input width), then greedily allocates table upgrades across kernels by marginal gain per additional byte within a shared static budget (default 64~KiB, sized for L1 cache).
+
+\paragraph{Bounded Verification Against Reference CFGs.}
+Each synthesized table names its source kernel via \texttt{verified\_against}. By default, the validator symbolically simulates explicit entries against the kernel's fallback CFG, checking consumed bits, emitted output, next state, and exit labels up to configurable safety caps (65{,}536 explicit rows; 16{,}384 raw state/window combinations for compressed indexes; opt-out available for callers).
+
+\subsection{Target Backends and Streaming Boundaries}
+
+Concrete validated modules lower to three backends implementing the same semantics:
+\begin{itemize}
+  \item \textbf{JavaScript Reference VM:} interprets concrete modules using power-of-two word ring buffers and an explicit demand stack, with configurable quotas on steps, live nodes, and buffer bytes (exceeding a quota raises a resource error, distinct from $\bot$).
+  \item \textbf{WebAssembly Backend:} lowers concrete modules to validated Wasm binaries. At the boundary, a header prefix cache verifies repeated canonical input headers without constructing JavaScript trees, streaming payload bytes directly into linear memory. Short \BitDeque{}s live inline in 128 bits, spilling to growable power-of-two buffers recycled via a freelist. This backend also powers K's terminal and interactive browser REPLs.
+  \item \textbf{Native C99/LLVM Backend:} emits standalone C99 compiled with \texttt{clang -O3} reading and writing \kwire{} on stdio. Its runtime specializes common fixed-width and self-looping bit schemas into fast DPDA loops, emits simple constructors without transient nodes, and recycles retired nodes, channels, and buffers.
 \end{itemize}
 
-\paragraph{Choosing table widths.}
-For a loop with $Q$ states and effective window widths $W_i$, the number of entries grows as $Q\,2^{\sum_i W_i}$. A wider window is worth its space only if its entries make more progress. Following the criterion of Yazdani et al.~\cite{yazdani2006speed}, the compiler builds a directed graph $G$ of continuing transitions. An edge $e$ has weight $w(e)$ equal to the number of input bits consumed, with an additional allowance for stack pops in stack tables. Its time $t(e)$ is one lookup. The minimum weight-to-time ratio (MWTR) over directed cycles is
-\begin{equation}
-  \rho^*(G) = \min_{C\text{ a cycle in }G}
-     \frac{\sum_{e\in C}w(e)}{\sum_{e\in C}t(e)} .
-\end{equation}
-Thus a cycle with the least progress per lookup determines the score even when other paths consume more bits. The implementation uses Howard-style policy improvement~\cite{cochet1998howard} to score loop candidates. It scores an acyclic table by its input width. Across kernels it greedily selects upgrades by estimated gain per additional byte under a shared budget (64~KiB by default). The score models table transitions. Actual elapsed time also includes fallback paths, memory accesses, and scheduler work.
-
-\paragraph{Checking table entries.}
-Generated tables name their reference kernel in \texttt{verified\_against}. By default the validator compares eligible explicit entries with execution of the kernel's fallback CFG, checking such effects as consumed bits, output, next state, and exits. Tables above the configured row limit (65{,}536 by default) are skipped. For a compressed index, exhaustive enumeration of raw windows has a separate limit of 16{,}384 state/window combinations. Callers can disable table verification.
-
-\subsection{WebAssembly and Native C/LLVM Target Backends}
-
-The JavaScript reference VM (\texttt{ktvm/vm.mjs}) interprets a concrete module using word-based ring buffers and an explicit demand stack. It supports limits on steps, live nodes, and buffer bytes. Exceeding a quota is a resource error, distinct from a K relation returning an undefined result.
-
-The WebAssembly backend (\texttt{ktvm/wasm/}) generates Wasm text and assembles and validates it with WABT. Its runner compares an incoming header with cached header bits and can copy a matching wire input into linear memory without constructing a JavaScript payload tree. Short deques fit in 128 inline bits. Larger deques use growable power-of-two buffers. The same backend runs in K's terminal and browser REPLs.
-
-The native backend (\texttt{ktvm/llvm/}) emits C99, which Clang compiles with \texttt{-O3} by default. The resulting executable reads and writes \kwire{} on standard input and output. The runtime has fast paths for fixed-width values and recursive bit sequences, can emit simple constructors without allocating transient nodes, and recycles storage for retired nodes, channels, and buffers.
-
-Streaming in these implementations takes place between internal producers and consumers. The Wasm runner accepts a complete wire buffer, and the native command reads its input before starting the network. Both return the framed result after the root output closes. Even with an incremental input interface, the layout would constrain latency. For example, the streaming \texttt{lsb\_add} fixture accepts a product with fields \texttt{x} and \texttt{y}. The first sum digit of two nonempty operands depends on both low-order digits, yet the wire carries the entire encoding of \texttt{x} before the first digit of \texttt{y}. A one-pass reader must retain information about \texttt{x} across that boundary even though the addition kernel itself needs only one carry bit between digit pairs.
+\paragraph{Internal Streaming vs.\ Whole-Frame I/O.}
+In the current Wasm and native runners, streaming occurs \emph{between internal producers and consumers}: the runner accepts a complete input wire buffer and emits the framed output once $\mathrm{root\_out}$ closes. Even under a future incremental I/O interface, wire layout itself constrains minimum latency. For example, binary addition \texttt{lsb\_add} accepts a product of fields \texttt{x} and \texttt{y}: the first sum bit depends on both low-order digits, yet \kwire{} serializes all of \texttt{x} before the first bit of \texttt{y}, so any one-pass reader must buffer information about \texttt{x} across that field boundary even though the fused addition kernel itself needs only a single carry bit.
 
 % ============================================================================
-\section{Performance Baseline for K v9.0.0}
+\section{Practical Trade-Offs and Qualitative Observations}
 \label{sec:eval}
 % ============================================================================
 
-The repository study~\cite{kstudy} reports one uncontended run comparing \ktvm{} and \kvm{} on WebAssembly and native LLVM targets. Its 19 standalone cases cover four families.
-\begin{enumerate}
-  \item \emph{Deep bitstreams.} The streaming fixture supplies \texttt{lsb\_add} (512--65{,}536 operand bits) and \texttt{lsb\_trim} (500--16{,}000 bits). Each operand digit is itself encoded as a union tag.
-  \item \emph{Polymorphic lists.} The standalone cases use \texttt{length}, \texttt{reverse}, and \texttt{split\_by} from \texttt{Examples/poly.k} at list lengths $L=200$ and $L=1{,}000$. A separate persistent harness adds \texttt{concat} and \texttt{get\_nth}.
-  \item \emph{Karatsuba arithmetic.} The study measures \texttt{times} on 64- to 1{,}024-bit operands and nine successive squarings starting at 987654321. We denote the squaring workload by $s^9$. Its result, $987654321^{512}$, has 15{,}299 bits.
-  \item \emph{JSON parsing.} The \texttt{parse\_json} relation in \texttt{lib/djson.k} parses a 29-byte example and a 60-object document.
-\end{enumerate}
-Table~\ref{tab:bench} reproduces representative standalone results. Native figures are process wall times and peak resident set sizes (RSS). The Wasm memory columns use different metrics. For example, the 55.2~KiB of live \ktvm{} buffers on $s^9$ occupy part of a 19~MiB linear memory. For the $L=1{,}000$ reversal and split cases, the study also reports different serialized output sizes (9{,}904~bytes for \kvm{} Wasm and 2{,}784 for \ktvm{} Wasm), which affect the end-to-end comparison.
-
-Table~\ref{tab:harness} reports mean wall time per five-operation iteration after warm-up. The harness obtains the evaluation column from a separate traced invocation of each operation, so an evaluation sample can exceed the mean wall time. The study gives no machine configuration or run-to-run uncertainty for the standalone cases. The comparisons below describe the reported run.
-
-\begin{table}[htbp]
-\centering
-\caption{Single-invocation latency and memory on Wasm and native LLVM (\texttt{-O3}). Wasm columns show committed linear memory for \kvm{} and peak live buffer bytes for \ktvm{}. Native memory is peak process RSS from \texttt{/usr/bin/time -v}. For \ktvm{}, \texttt{n} counts peak live nodes and \texttt{rb} counts rollbacks. Bold marks the shorter time when both runs completed.}
-\label{tab:bench}
-\scriptsize
-\setlength{\tabcolsep}{3.5pt}
-\begin{tabular}{@{} l r r r r @{}}
-\toprule
-\textbf{Workload} & \textbf{\kvm{} Wasm} & \textbf{\ktvm{} Wasm} & \textbf{\kvm{} LLVM} & \textbf{\ktvm{} LLVM} \\
-\midrule
-\multicolumn{5}{@{}l}{\textit{A.\ Deep Streaming Bitstreams}} \\
-\texttt{lsb\_add} 512b       & 10.12 ms (256 KiB)    & \textbf{1.83 ms} (1.0 KiB, 4n)    & 4.85 ms (5.32 MiB)    & \textbf{4.15 ms} (1.20 MiB, 2n) \\
-\texttt{lsb\_add} 4{,}096b   & \textit{Stack ovf.}   & 1.23 ms (8.0 KiB, 4n)    & 5.55 ms (10.59 MiB)   & \textbf{4.71 ms} (1.34 MiB, 2n) \\
-\texttt{lsb\_add} 65{,}536b  & \textit{Stack ovf.}   & 12.69 ms (128 KiB, 4n)   & \textit{SIGSEGV} (109 MiB) & 5.34 ms (1.47 MiB, 2n) \\
-\texttt{lsb\_trim} 16{,}000b & \textit{Stack ovf.}   & 2.13 ms (8.0 KiB, 5n)    & 6.54 ms (16.71 MiB)   & \textbf{3.98 ms} (1.34 MiB, 1n) \\
-\midrule
-\multicolumn{5}{@{}l}{\textit{B.\ Polymorphic Structural Lists} (\texttt{Examples/poly.k}, $L = 1000$)} \\
-\texttt{poly.length}         & 37.08 ms (1.25 MiB)   & \textbf{22.89 ms} (8.0 KiB, 44n)  & \textbf{6.28 ms} (11.96 MiB) & 8.90 ms (1.47 MiB, 26n) \\
-\texttt{poly.reverse}        & 63.75 ms (320 KiB)    & \textbf{3.81 ms} (51 KiB, 2007n)  & \textbf{3.90 ms} (7.38 MiB)  & 5.09 ms (1.97 MiB, 1755n) \\
-\texttt{poly.split\_by}      & 74.95 ms (1.25 MiB)   & \textbf{27.73 ms} (30 KiB, 1048n) & \textbf{5.43 ms} (10.31 MiB) & 15.59 ms (1.72 MiB, 1034n) \\
-\midrule
-\multicolumn{5}{@{}l}{\textit{C.\ Divide-and-Conquer Karatsuba Arithmetic} (\texttt{lib/integer.k})} \\
-\texttt{times} 256b          & \textbf{11.41 ms} (1.50 MiB) & 26.66 ms (5.9 KiB, 204n)   & 12.81 ms (10.05 MiB)  & \textbf{8.66 ms} (1.65 MiB, 136n) \\
-\texttt{times} 1024b         & \textbf{103.0 ms} (3.88 MiB) & 177.3 ms (12.2 KiB, 285n)  & 91.33 ms (15.73 MiB)  & \textbf{46.73 ms} (1.65 MiB, 192n) \\
-$s^9$ ($987654321^{512}$)    & \textbf{2{,}021 ms} (41.8 MiB)& 4{,}665 ms (55.2 KiB, 361n)& 3{,}629 ms (48.48 MiB)& \textbf{1{,}136 ms} (1.72 MiB, 242n) \\
-\midrule
-\multicolumn{5}{@{}l}{\textit{D.\ Speculative RFC 8259 JSON Parsing} (\texttt{lib/djson.k})} \\
-\texttt{djson} 29 B          & 66.06 ms (320 KiB)    & \textbf{17.38 ms} (4.7 KiB, 1 rb) & \textit{Exit 3}       & 6.18 ms (3.22 MiB, 149n) \\
-\texttt{djson} 60 objs       & 626.4 ms (2.63 MiB)   & \textbf{499.1 ms} (21.6 KiB, 60 rb)& \textit{Exit 3}      & 89.83 ms (3.22 MiB, 170n) \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-\begin{table}[htbp]
-\centering
-\caption{Warm, persistent five-operation \texttt{poly} harness (\texttt{reverse}, \texttt{concat}, \texttt{split\_by}, \texttt{get\_nth}, \texttt{length}) showing mean end-to-end latency and a separate evaluation sample.}
-\label{tab:harness}
-\footnotesize
-\begin{tabular}{@{} l l r r r r @{}}
-\toprule
-\textbf{Size} & \textbf{Backend} & \textbf{Total Mean} & \textbf{Eval Sample} & \textbf{Min} & \textbf{Speedup (Total)} \\
-\midrule
-$L = 200$   & \kvm{} Wasm (in-process) & 47.344 ms & 0.655 ms  & 41.609 ms & $1.00\times$ \\
-$L = 200$   & \ktvm{} Wasm (opt)       & \textbf{10.985 ms} & 10.722 ms & 10.499 ms & $\mathbf{4.31\times}$ vs.\ \kvm{} Wasm \\
-$L = 200$   & \kvm{} LLVM (persistent) & \textbf{1.614 ms}  & \textbf{1.382 ms} & 1.259 ms  & $\mathbf{2.04\times}$ vs.\ \ktvm{} LLVM \\
-$L = 200$   & \ktvm{} LLVM (opt)       & 3.298 ms  & 2.707 ms  & 3.101 ms  & $1.00\times$ \\
-\midrule
-$L = 1{,}000$ & \kvm{} Wasm (in-process) & 271.819 ms & 2.955 ms  & 251.680 ms & $1.00\times$ \\
-$L = 1{,}000$ & \ktvm{} Wasm (opt)       & \textbf{56.307 ms}  & 54.738 ms & 54.423 ms  & $\mathbf{4.83\times}$ vs.\ \kvm{} Wasm \\
-$L = 1{,}000$ & \kvm{} LLVM (persistent) & \textbf{5.567 ms}   & \textbf{3.321 ms} & 5.215 ms   & $\mathbf{3.10\times}$ vs.\ \ktvm{} LLVM \\
-$L = 1{,}000$ & \ktvm{} LLVM (opt)       & 17.252 ms  & 17.320 ms & 16.999 ms  & $1.00\times$ \\
-\bottomrule
-\end{tabular}
-\end{table}
-
-\subsection{What the measurements capture}
-
-\paragraph{List operations.}
-At $L=1{,}000$, the \kvm{} Wasm evaluation sample was 2.96~ms, while the mean end-to-end time was 271.8~ms. For \ktvm{} Wasm the corresponding figures were 54.7~ms and 56.3~ms. The \kvm{} evaluator is timed inside the Wasm call, whereas the \ktvm{} sample includes its wire runner. The end-to-end comparison includes the boundary work of both engines. For persistent native execution, \kvm{} had the shorter end-to-end time at both list lengths, including 5.57~ms against 17.25~ms at $L=1{,}000$.
-
-\paragraph{Depth and memory.}
-\ktvm{} completed the 65{,}536-bit addition with four peak live nodes in Wasm and two in native execution. The Wasm \kvm{} run overflowed its stack and the native process terminated with \texttt{SIGSEGV}. On $s^9$, both native runs completed. Peak RSS was 48.48~MiB for \kvm{} and 1.72~MiB for \ktvm{}, a factor of 28.2. The number of live nodes also depends on the algorithm. Native list reversal reached 1{,}755 nodes at $L=1{,}000$.
-
-\paragraph{Arithmetic and parsing.}
-Native \ktvm{} took 1.14~s for $s^9$, compared with 3.63~s for \kvm{}. On Wasm the same computation took 4.66~s and 2.02~s respectively. Tables accelerate inner arithmetic loops, while the outer computation still requires scheduling (about 33.4 million \ktvm{} steps in the Wasm run). These timings measure the combined effect of the optimization passes and the runtime. In the native profiles, schema scanning accounted for about 11\% of samples on $s^9$ and 25\% on the 60-object JSON input. Locating a variable-width field in a packed product requires scanning preceding fields. The 60-object parse completed in 89.8~ms on native \ktvm{} and exited with status~3 on native \kvm{}.
-
-\paragraph{How much input does one rollback retain?}
-We ran a two-branch \texttt{spec} over \texttt{bits[]} on the v9.0.0 JavaScript reference VM. The first branch consumed leading \texttt{0} tags, returned the empty sequence on the terminator, and failed on a \texttt{1}. The second branch forwarded the original input. Each input contained 1{,}024 digits and a terminator, encoded in 2{,}050 bits.
-We recorded the replay deque's logical length after each tap step. Placing the sole \texttt{1} first gave a peak of 30 bits, one full tap transfer. Placing it last gave a peak of 2{,}050 bits, the entire input payload. Both runs recorded one rollback and returned the original sequence. The rollback counts in Table~\ref{tab:bench} therefore leave open how much input each choice retained. The experiment can be reproduced from the repository root with \texttt{node paper/replay-diagnostic.mjs}.
-
-\subsection{Controlled compiler experiments}
-\label{sec:experiments}
-We ran a second suite specifically to decide which compiler changes to investigate. The runner and archived samples are in \texttt{harness/experiments/}. Five K relations exercise different parts of the implementation. The streaming fixture's \texttt{lsb\_add} and the standard library's \texttt{times} test arithmetic. Identity and \texttt{reverse} take the same packed lists, so changing element width at fixed list length reveals costs that depend on payload size. The JSON parser takes arrays of objects with the same field names and a Unicode string. Replacing one numeric digit in each object changes number conversion while keeping input and output lengths fixed.
-
-Each optimized module ran on Wasm and native ARM64 Linux (Node.js 22.23.1, Clang 23.1.5). We repeated the suite in two fresh processes. Each run discarded three warm-up batches and measured nine batches of four requests per input and variant. The Wasm clock covers the wire runner. For native execution we timed validation and input preparation, evaluation, and output framing and cleanup inside a persistent executable, excluding IPC. Compilation was timed separately. Every timed call had to reproduce the expected output envelope. Each JSON variant also had to return partial failure for a truncated document. An untimed execution on the JavaScript reference VM counted node allocations, procedure spawns, and replay bits for each choice.
-
-\begin{table}[htbp]
-\centering
-\caption{Paired inputs with the default optimizer. Each timing is the median of the nine per-call batch means in one run, in microseconds. Node counts come from the separate reference execution. Each eight-object JSON frame occupies 612 input bytes and 913 output bytes.}
-\label{tab:controlled}
-\footnotesize
-\begin{tabular}{@{}lrrrrr@{}}
-\toprule
- & \multicolumn{2}{c}{Wasm} & \multicolumn{2}{c}{Native} & Reference VM \\
-Input & Run A & Run B & Run A & Run B & Nodes allocated \\
-\midrule
-Parse eight objects, digit \texttt{0} & 3,425 & 3,473 & 692 & 697 & 16,064 \\
-Parse eight objects, digit \texttt{1} & 8,969 & 10,956 & 1,955 & 2,144 & 52,360 \\
-Parse eight objects, digit \texttt{7} & 9,037 & 9,246 & 2,062 & 2,031 & 54,016 \\
-Identity, 128 elements of 64 digits & 274 & 290 & 45.7 & 46.3 & 2 \\
-Reverse, same list                  & 621 & 627 & 119 & 113 & 746 \\
-Multiply, 128-bit operands          & 2,839 & 2,751 & 685 & 675 & 13,832 \\
-\bottomrule
-\end{tabular}
-\end{table}
+Informal comparisons between \ktvm{} and K's heap-allocated register machine (\kvm) on WebAssembly and native LLVM targets highlight four structural trade-offs:
+\begin{itemize}
+  \item \textbf{Boundary marshaling vs.\ pointer relinking:} Across WebAssembly boundaries, heap decoding and encoding dominate \kvm{}, making \ktvm{} substantially faster on structural workloads; inside a persistent native binary, \kvm{}'s $O(1)$ pointer relinking remains faster on pointer-heavy list operations.
+  \item \textbf{Stack safety and compact memory:} \ktvm{}'s iterative demand stack, \texttt{after} settlement, and immediate reclamation handle arbitrarily deep bitstreams in a handful of live nodes where recursive \kvm{} overflows the stack, while keeping memory far smaller on divide-and-conquer arithmetic than bump-allocated trees.
+  \item \textbf{Multi-bit table kernels vs.\ outer dispatch:} Fused MWTR tables let native \ktvm{} outperform \kvm{} on large arithmetic loops while staying cache-resident; in WebAssembly, indirect dispatch across non-fused outer network steps can still favor \kvm{}'s direct recursive calls at the cost of much higher memory.
+  \item \textbf{Linear scanning and replay sensitivity:} Omitting internal wire offsets means projecting non-tail fields of variable-width products requires DPDA scanning (noticeable on composite inputs such as JSON). Likewise, rollback count alone does not bound replay memory: one late-failing speculative branch can retain up to the entire remaining payload.
+\end{itemize}
 
 % ============================================================================
-\section{Investigating Changes to the Compiler}
+\section{Related Work, Open Directions, and Conclusion}
 \label{sec:conclusion}
 % ============================================================================
 
-For repeated execution on the workloads in Table~\ref{tab:controlled}, we would investigate the following changes in order. The first has a matched control that isolates the cost of processing a nonzero numeral. The second has a direct phase measurement. The third transfers a result observed in one fused loop to a more complex caller and needs a fresh test there.
-\begin{enumerate}
-  \item \textbf{Specialize exact integer conversion.} The JSON library already has a direct path for zero. For the eight literals \texttt{1}, the reference VM spawned \texttt{f64\_div\_steps} 424 times and \texttt{f64\_lsb\_sub\_step} 832 times. The nonzero integer path in \texttt{dj\_decimal\_to\_float64} supplies a constant denominator of one. Test whether specializing that call shortens execution for exactly representable integers. Include signed zero, rounding boundaries, fractions, and exponents in the correctness checks.
-  \item \textbf{Reduce copying during wire validation.} On the wide-list identity case, native input preparation took 38.2 and 38.8~$\mu$s in the two runs, about 84\% of the request. With eight-digit elements it took 6.2 and 5.6~$\mu$s at the same list length. The current native runner validates the payload while copying it from a temporary deque into the root input. Test a scanner that reads the immutable frame directly, using the same identity and reversal inputs and malformed frames.
-  \item \textbf{Reduce repeated arithmetic helper calls.} With tables disabled, 512-digit addition took 597--602~$\mu$s native without fusion and 9.0--9.3~$\mu$s with the fusion pipeline. That loop already benefits from fusion. The 128-bit multiplication still spawns two specializations of \texttt{lsb\_add} 510 times in total on the reference VM. Inspect the call boundaries around those helpers, then measure any change in allocations, code size, and elapsed time on both targets.
-\end{enumerate}
-
-\paragraph{When compilation is on the critical path.}
-For a short-lived command, time to the first result changes the order of investigation. We compiled identical generated C for the JSON parser at two Clang optimization levels. In runs A and B, \texttt{-O1} took 7.53 and 8.47~s, and \texttt{-O3} took 9.91 and 9.84~s. The \texttt{-O3} executable processed the eight \texttt{1} literals faster in both runs. Dividing its extra compilation time by the saving per request gives about 20,700 requests in A and 3,200 in B. Artifact lifetime and measurements on the intended host should guide the choice.
-
-\paragraph{Input retained by ordered choice.}
-In each eight-object parse, the number-parsing choice rolled back eight times and restored just 16 bits in total. The other completed choice peaked at eight saved bits. For these inputs, changing number conversion has a stronger experimental basis than changing replay. The late-failure control in Section~\ref{sec:eval} still motivates testing other parsers and inputs. Packrat parsers use inferred cuts to release storage held for backtracking~\cite{mizushima2010cuts}. A corresponding optimization in K must preserve upstream failure and any enclosing choice's replay.
-
-\paragraph{Repeated scans of packed products.}
-The native profiles attribute time to schema scanning but do not count repeated scans of a particular field. The lazy JavaScript codec in \texttt{codecs/runtime/prefix-codec.mjs} already remembers field offsets as it traverses a product. Gibbon's compilers use locations to traverse packed data and selectively store information for random access~\cite{vollmer2019gibbon,koparkar2021parallel}. One experiment would record selected offsets alongside an immutable input frame when validating it. Count repeated scans avoided, charge the time and space for the index, and compare with the current \texttt{mux}/\texttt{demux} fusion. A single-consumer traversal provides a control.
-
-\paragraph{Field order and buffering.}
-The field-use analysis in the lowerer already decides when a product can be split into separate channels. A further analysis could report which fields a procedure consumes once in wire order and which must be retained. Ordered linear types and single-pass tree transducers provide two ways of reasoning about traversal order~\cite{kodama2008ordered,alur2017stt}. The integer addition and list reversal examples exercise different constraints. Addition needs digits from two fields that arrive consecutively. Reversal reads one list in order but retains earlier elements until it knows the last one.
-
-\paragraph{Incremental wire input and output.}
-The Wasm and native runners receive whole frames. A runner that accepts fragments could be checked against the existing one by splitting an envelope inside a tag, at the schema--payload boundary, or just before the final byte. For terminating runs with ample resources, every partition should give the same result or failure. The scanner must distinguish waiting for a fragment from reaching the end of a truncated frame. XStream illustrates how to interleave parsing with output, and the chunking theorem of Cutler et al.\ gives a model for the equivalence test~\cite{frisch2007xstream,cutler2024stream}. In K, a later failure can invalidate a prefix produced internally. Measuring both the first bit produced and the first bit safe to publish would make that cost visible.
+\ktvm{} connects four research lines that point to natural extensions:
+\begin{itemize}
+  \item \textbf{Process calculi, Kahn networks, and backtracking cuts:} K draws on CCS~\cite{milner1989ccs} and CSP~\cite{hoare1985csp}, while \ktvm{}'s SPSC channels recall Kahn process networks~\cite{kahn1974semantics} extended with bit-exact rollback. Analogous to inferred \emph{cuts} in packrat PEG parsers~\cite{mizushima2010cuts}, static analysis could release a branch's replay buffer once all remaining alternatives are guaranteed to fail locally on every completion of the observed prefix, while preserving upstream failure and enclosing scopes.
+  \item \textbf{Tree automata, $s$-languages, and packed-data compilers:} Regular tree languages~\cite{comon2008tree,hosoya2003regular} underpin K schemas, while their \kwire{} bit encodings form $s$-languages~\cite{fraczak2004slang,bastien2006pnf} closely tied to Concatenation State Machines~\cite{debski2005csm}. Closest among packed-representation compilers are Gibbon/LoCal~\cite{vollmer2019gibbon} and Parallel Gibbon~\cite{koparkar2021parallel}, which compile byte-packed trees using locations and selective indirections. \ktvm{} works at bit granularity on zero-framing \kwire{} with strict partiality and ordered choice; recording selected aligned bit offsets together with their residual node lists $[v_1,\dots,v_k]$ (Section~\ref{sec:schemas}) alongside immutable input frames (generalizing K's lazy JS codec) could avoid repeated scans on multi-consumer products without changing the wire format.
+  \item \textbf{Single-pass transducers, ordered types, and incremental chunking:} Streaming tree transducers~\cite{alur2017stt} and ordered linear types~\cite{kodama2008ordered} characterize single-pass traversals and suggest separating wire-order procedures from buffering ones (\texttt{reverse}, \texttt{lsb\_add}). For incremental I/O beyond whole frames, XStream~\cite{frisch2007xstream} interleaves parsing and emission, while Cutler et al.~\cite{cutler2024stream} use type derivatives and a chunking homomorphism theorem to specify partition-invariant streaming paired with a transactional sink.
+  \item \textbf{Worst-case wire-speed inspection:} Applying the MWTR criterion~\cite{yazdani2006speed} via exact max-plus cycle-ratio computation~\cite{cochet1998howard} brings content-inspection throughput bounds into compiler table synthesis.
+\end{itemize}
 
 \paragraph{Conclusion.}
-The first K paper specifies what a relation computes and how its result is encoded. K v9.0.0 provides three places to examine how the compiler gets there. The lowered network shows which parts of the source can fail and which channels carry their data. The optimized module shows which decisions have become kernel operations or table lookups. Running the two on the same wire input then shows what those decisions cost on a particular backend. These artifacts give subsequent compiler revisions a common point of comparison.
+The first K paper~\cite{fraczak2026k} paired every tree document with the schema needed to interpret its wire encoding. In \ktvm{}, that same schema governs execution itself---determining where constructors emit prefixes, where projections scan, when buffers splice without copying, and how multi-bit tables are synthesized and checked. Combined with an iterative pull scheduler, partiality barriers, and scoped speculative replay, \ktvm{} provides a direct packed-wire execution model across JavaScript, WebAssembly, and native LLVM backends.
 
 % ============================================================================
 % References
 % ============================================================================
-\begin{thebibliography}{10}
+{\small
+\begin{thebibliography}{18}
+\setlength{\itemsep}{1pt}
 
 \bibitem{fraczak2026k}
 W.~Fraczak.
 \newblock K: the programming language.
 \newblock \emph{Zenodo}, Record 23652382, October 2026.
 \newblock \url{https://zenodo.org/records/23652382}.
+
+\bibitem{fraczak2004slang}
+W.~Fraczak and A.~Podolak.
+\newblock A characterization of s-languages.
+\newblock \emph{Information Processing Letters}, 89(2), 65--70, 2004. \url{https://doi.org/10.1016/j.ipl.2003.10.006}.
+
+\bibitem{bastien2006pnf}
+C.~Bastien, J.~Czyzowicz, W.~Fraczak, and W.~Rytter.
+\newblock Prime normal form and equivalence of simple grammars.
+\newblock \emph{Theoretical Computer Science}, 363(2), 124--134, 2006. \url{https://doi.org/10.1016/j.tcs.2006.07.021}.
+
+\bibitem{debski2005csm}
+W.~Debski and W.~Fraczak.
+\newblock Concatenation state machines and simple functions.
+\newblock In \emph{Implementation and Application of Automata (CIAA 2004)}, LNCS 3317, pages 113--124. Springer, 2005. \url{https://doi.org/10.1007/978-3-540-30500-2_11}.
 
 \bibitem{yazdani2006speed}
 M.~Yazdani, W.~Fraczak, F.~Welfeld, and I.~Lambadaris.
@@ -697,17 +638,7 @@ C.~Koparkar, M.~Rainey, M.~Vollmer, M.~Kulkarni, and R.~R.~Newton.
 \newblock Efficient tree-traversals: Reconciling parallelism and dense data representations.
 \newblock \emph{Proceedings of the ACM on Programming Languages}, 5(ICFP), article 91, 2021. \url{https://doi.org/10.1145/3473596}.
 
-\bibitem{kstudy}
-W.~Fraczak.
-\newblock KVM vs.\ kTVM: A high-level comparative study.
-\newblock Benchmark tables and profiling observations in the K v9.0.0 repository.
-\newblock \url{https://github.com/fraczak/k/blob/v9.0.0/DOCS/KVM_VS_KTVM_COMPARATIVE_STUDY.md}.
-
-\bibitem{k2026github}
-W.~Fraczak.
-\newblock K language implementation (v9.0.0) and interactive browser REPL.
-\newblock \url{https://github.com/fraczak/k/tree/v9.0.0}.
-
 \end{thebibliography}
+}
 
 \end{document}
