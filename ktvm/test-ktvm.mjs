@@ -41,14 +41,28 @@ import {
   compileSchemaExprToPlist,
   mooreKey,
   schemasEquivalent,
+  normalizeNodeList,
+  nodeListComplete,
+  stepNodeListTag,
+  stepNodeListLabel,
+  wireLanguageKey,
+  wireLanguagesEqual,
+  productFields,
   validateModule,
   specializeKTVM,
   clearSpecializationCache,
   executeKTVM,
   executeKTVMWire,
+  splitWireHeaderOnly,
   splitEnvelopedWire,
   encodePayloadToDeque,
-  decodeDequeToValue
+  decodeDequeToValue,
+  encodeValueToEnvelopedWire,
+  DPDA_RESULT,
+  createSchemaCursor,
+  cursorNodeList,
+  stepSchemaCursor,
+  scanBufferAlignedOffset
 } from "./index.mjs";
 
 // --- Helpers to build K Values cleanly ---
@@ -1369,6 +1383,421 @@ test("packed_base64 chunk_table + fsm_table_step + kernel handoff work end-to-en
   assert.equal(rPack.status, "OK");
   assert.equal(bitsToBigIntLSB(rPack.value), 112344n);
   assert.ok(rPack.telemetry.tableLookups >= 10);
+});
+
+// ============================================================================
+// 7. s-Language Node-List Derivatives, Wire Equivalence & Aligned Scanner
+// ============================================================================
+
+function compileSchemaSnippet(src, refName) {
+  const mod = parseModule(`ktvm 0.1 mono;\n${src}`);
+  return compileSchemaExprToPlist({ kind: "ref", name: refName, args: [] }, mod.schemas);
+}
+
+test("Node-list prefix derivatives: unit/product normalization, tag/label steps, and cycle checks", () => {
+  const listPlist = compileSchemaSnippet(
+    `
+      schema $bits = union { 0: $bits, 1: $bits, _: unit };
+      schema $int = union { +: $bits, -: $bits };
+      schema $list = union { cons: product { car: $int, cdr: $list }, nil: unit };
+    `,
+    "$list"
+  );
+
+  // Initial list root is already a union (`closed-union` at node 0)
+  assert.deepEqual(normalizeNodeList(listPlist, [0]), [0]);
+  assert.equal(nodeListComplete(listPlist, [0]), false);
+
+  // Step /cons -> expands product { car: $int, cdr: $list } into [intId, listId]
+  const sCons = stepNodeListLabel(listPlist, [0], "cons");
+  assert.equal(sCons.ok, true);
+  assert.equal(sCons.label, "cons");
+  assert.equal(sCons.ordinal, 0);
+  assert.equal(sCons.width, 1);
+  assert.equal(sCons.nextNodes.length, 2);
+  const [intId, listId] = sCons.nextNodes;
+  assert.equal(listId, 0);
+
+  // Step sign `+` on [intId, listId] -> [bitsId, listId]
+  const sPlus = stepNodeListLabel(listPlist, sCons.nextNodes, "+");
+  assert.equal(sPlus.ok, true);
+  assert.equal(sPlus.width, 1);
+  const [bitsId, tailListId] = sPlus.nextNodes;
+  assert.equal(tailListId, 0);
+
+  // Step bit `1` then `_` (unit!) on [bitsId, listId] -> collapses unit, leaving [listId]
+  const sOne = stepNodeListTag(listPlist, sPlus.nextNodes, 1);
+  assert.equal(sOne.ok, true);
+  assert.equal(sOne.label, "1");
+  assert.equal(sOne.width, 2);
+  assert.deepEqual(sOne.nextNodes, [bitsId, 0]);
+
+  const sTerm = stepNodeListLabel(listPlist, sOne.nextNodes, "_");
+  assert.equal(sTerm.ok, true);
+  assert.deepEqual(sTerm.nextNodes, [0]);
+
+  // Step /nil -> unit eliminates completely to []
+  const sNil = stepNodeListLabel(listPlist, sTerm.nextNodes, "nil");
+  assert.equal(sNil.ok, true);
+  assert.deepEqual(sNil.nextNodes, []);
+  assert.equal(nodeListComplete(listPlist, sNil.nextNodes), true);
+
+  // Error cases: stepping complete list, bad ordinal, unknown label
+  assert.equal(stepNodeListTag(listPlist, [], 0).ok, false);
+  assert.equal(stepNodeListTag(listPlist, [bitsId], 3).ok, false);
+  assert.equal(stepNodeListLabel(listPlist, [0], "missing").ok, false);
+
+  // Shared unit-product diamond must normalize cleanly in linear time (not a cycle!)
+  const unitDiamond = [
+    ["closed-product", [["a", 1], ["b", 1]]],
+    ["closed-product", [["c", 2], ["d", 2]]],
+    ["closed-product", []]
+  ];
+  assert.deepEqual(normalizeNodeList(unitDiamond, [0]), []);
+  assert.equal(nodeListComplete(unitDiamond, [0]), true);
+
+  // True unguarded product cycle must throw KTVMSchemaError
+  const cyclicProd = [
+    ["closed-product", [["a", 1]]],
+    ["closed-product", [["b", 0]]]
+  ];
+  assert.throws(() => normalizeNodeList(cyclicProd, [0]), KTVMSchemaError);
+});
+
+test("Bit-level s-language equivalence (wireLanguagesEqual) vs structural schemasEquivalent", () => {
+  const bitsInt1 = compileSchemaSnippet(
+    `
+      schema $bits = union { 0: $bits, 1: $bits, _: unit };
+      schema $int = union { +: $bits, -: $bits };
+      schema $pair = product { a: $int, b: $bits };
+    `,
+    "$pair"
+  );
+  const bitsInt2 = compileSchemaSnippet(
+    `
+      schema $b = union { x0: $b, x1: $b, z: unit };
+      schema $i = union { neg: $b, pos: $b };
+      schema $p = product { first: $i, second: $b };
+    `,
+    "$p"
+  );
+  // Renamed labels: same bit language, distinct structural Moore schemas!
+  assert.equal(wireLanguagesEqual(bitsInt1, [0], bitsInt2, [0]), true);
+  assert.equal(schemasEquivalent(bitsInt1, 0, bitsInt2, 0), false);
+
+  // Product associativity: {{A, B}, C} vs {A, {B, C}} and node-list [A, B, C]
+  const leftAssoc = compileSchemaSnippet(
+    `
+      schema $u2 = union { a: unit, b: unit };
+      schema $u3 = union { a: unit, b: unit, c: unit };
+      schema $s = product { ab: product { a: $u2, b: $u3 }, c: $u2 };
+    `,
+    "$s"
+  );
+  const rightAssoc = compileSchemaSnippet(
+    `
+      schema $u2 = union { x: unit, y: unit };
+      schema $u3 = union { x: unit, y: unit, z: unit };
+      schema $s = product { a: $u2, bc: product { b: $u3, c: $u2 } };
+    `,
+    "$s"
+  );
+  assert.equal(wireLanguagesEqual(leftAssoc, [0], rightAssoc, [0]), true);
+  assert.equal(schemasEquivalent(leftAssoc, 0, rightAssoc, 0), false);
+  const flatNodes = normalizeNodeList(leftAssoc, [0]);
+  assert.equal(flatNodes.length, 3);
+  assert.equal(wireLanguagesEqual(leftAssoc, flatNodes, rightAssoc, [0]), true);
+
+  // Unit elimination and 1-tag union elimination
+  const plainInt = compileSchemaSnippet(
+    `
+      schema $bits = union { 0: $bits, 1: $bits, _: unit };
+      schema $int = union { +: $bits, -: $bits };
+    `,
+    "$int"
+  );
+  const wrappedInt = compileSchemaSnippet(
+    `
+      schema $bits = union { 0: $bits, 1: $bits, _: unit };
+      schema $int = union { +: $bits, -: $bits };
+      schema $wrap = product { a: unit, b: union { only: $int }, c: product { u: unit } };
+    `,
+    "$wrap"
+  );
+  assert.equal(wireLanguagesEqual(plainInt, 0, wrappedInt, 0), true);
+
+  // Dead union branch elimination (`<a:{}, b:{}, c:{}, d:<>>` == `<a:{}, b:{}, c:{}>`)
+  const threeTag = [
+    ["closed-union", [["a", 1], ["b", 1], ["c", 1]]],
+    ["closed-product", []]
+  ];
+  const fourWithDead = [
+    ["closed-union", [["a", 1], ["b", 1], ["c", 1], ["d", 2]]],
+    ["closed-product", []],
+    ["closed-union", []]
+  ];
+  assert.equal(wireLanguagesEqual(threeTag, 0, fourWithDead, 0), true);
+
+  // Prime suffix factoring (R2 & R3):
+  // 1) 4-tag union == product of two 2-tag unions == nested 2-tag unions (all = {00,01,10,11})
+  const fourTag = compileSchemaSnippet(`schema $s = union { a: unit, b: unit, c: unit, d: unit };`, "$s");
+  const twoByTwo = compileSchemaSnippet(
+    `
+      schema $bit = union { 0: unit, 1: unit };
+      schema $s = product { a: $bit, b: $bit };
+    `,
+    "$s"
+  );
+  const nestedTwo = compileSchemaSnippet(
+    `
+      schema $bit = union { 0: unit, 1: unit };
+      schema $s = union { a: $bit, b: $bit };
+    `,
+    "$s"
+  );
+  assert.equal(wireLanguagesEqual(fourTag, 0, twoByTwo, 0), true);
+  assert.equal(wireLanguagesEqual(fourTag, 0, nestedTwo, 0), true);
+
+  // 2) `int[] = < +: bits[], -: bits[] >` == `{ a_sign: < +: unit, -: unit >, b_mag: bits[] }`
+  const splitInt = compileSchemaSnippet(
+    `
+      schema $bits = union { 0: $bits, 1: $bits, _: unit };
+      schema $sign = union { +: unit, -: unit };
+      schema $s = product { a_sign: $sign, b_mag: $bits };
+    `,
+    "$s"
+  );
+  assert.equal(wireLanguagesEqual(plainInt, 0, splitInt, 0), true);
+
+  // 3) Recursive unrolling (`< 0: S, 1: {} >` == `< 0: < 0: S, 1: {} >, 1: {} >`)
+  const rec1 = compileSchemaSnippet(`schema $s = union { 0: $s, 1: unit };`, "$s");
+  const rec2 = compileSchemaSnippet(`schema $s = union { 0: union { 0: $s, 1: unit }, 1: unit };`, "$s");
+  assert.equal(wireLanguagesEqual(rec1, 0, rec2, 0), true);
+
+  // Negative cases: MUST return false when bit languages differ!
+  const twoTag = compileSchemaSnippet(`schema $s = union { a: unit, b: unit };`, "$s");
+  assert.equal(wireLanguagesEqual(twoTag, 0, threeTag, 0), false);
+
+  const ordAB = compileSchemaSnippet(
+    `
+      schema $u2 = union { a: unit, b: unit };
+      schema $u3 = union { a: unit, b: unit, c: unit };
+      schema $s = product { a: $u2, b: $u3 };
+    `,
+    "$s"
+  );
+  const ordBA = compileSchemaSnippet(
+    `
+      schema $u2 = union { a: unit, b: unit };
+      schema $u3 = union { a: unit, b: unit, c: unit };
+      schema $s = product { a: $u3, b: $u2 };
+    `,
+    "$s"
+  );
+  assert.equal(wireLanguagesEqual(ordAB, 0, ordBA, 0), false);
+
+  const rev1 = compileSchemaSnippet(
+    `
+      schema $bits = union { 0: $bits, 1: $bits, _: unit };
+      schema $s = union { a: $bits, b: unit };
+    `,
+    "$s"
+  );
+  const rev2 = compileSchemaSnippet(
+    `
+      schema $bits = union { 0: $bits, 1: $bits, _: unit };
+      schema $s = union { a: unit, b: $bits };
+    `,
+    "$s"
+  );
+  assert.equal(wireLanguagesEqual(rev1, 0, rev2, 0), false);
+
+  // Empty language vs unit language
+  const emptyPlist = [["closed-union", []]];
+  const unitPlist = [["closed-product", []]];
+  const unprodCycle = [["closed-union", [["a", 0], ["b", 0]]]];
+  assert.equal(wireLanguageKey(emptyPlist, 0), "EMPTY");
+  assert.equal(wireLanguageKey(unprodCycle, 0), "EMPTY");
+  assert.equal(wireLanguageKey(unitPlist, 0), "EPS");
+  assert.equal(wireLanguagesEqual(emptyPlist, 0, unitPlist, 0), false);
+  assert.equal(wireLanguagesEqual(emptyPlist, 0, unprodCycle, 0), true);
+});
+
+test("Unified SchemaCursor, BitDeque node-list getters, and scanBufferAlignedOffset", () => {
+  const listPlist = compileSchemaSnippet(
+    `
+      schema $bits = union { 0: $bits, 1: $bits, _: unit };
+      schema $int = union { +: $bits, -: $bits };
+      schema $list = union { cons: product { car: $int, cdr: $list }, nil: unit };
+    `,
+    "$list"
+  );
+
+  // BitDeque prodNodeList / consNodeList getters
+  const emptyChan = new BitDeque(700);
+  assert.deepEqual(emptyChan.prodNodeList, []);
+  assert.deepEqual(emptyChan.consNodeList, []);
+  emptyChan.release();
+
+  const typedChan = new BitDeque(701, {
+    prodSchema: listPlist,
+    prodNodeId: 0,
+    consSchema: listPlist,
+    consNodeId: 0
+  });
+  assert.deepEqual(typedChan.prodNodeList, [0]);
+  assert.deepEqual(typedChan.consNodeList, [0]);
+  typedChan.release();
+
+  // Build list `[+5, -13, +0]` and encode to enveloped k-wire bytes
+  const elems = [
+    Value.variant("+", bitsFromBigIntLSB(5n)),
+    Value.variant("-", bitsFromBigIntLSB(13n)),
+    Value.variant("+", bitsFromBigIntLSB(0n))
+  ];
+  let listVal = Value.variant("nil", UNIT);
+  for (let i = elems.length - 1; i >= 0; i--) {
+    listVal = Value.variant("cons", Value.product({ car: elems[i], cdr: listVal }));
+  }
+  const wire = encodeValueToEnvelopedWire(listVal, listPlist);
+  const { plist: hdrPlist, headerBitLen } = splitWireHeaderOnly(wire);
+
+  // Walk the raw enveloped buffer strictly via node-list aligned offsets!
+  let offset = headerBitLen;
+  let nodes = [0];
+  const decodedElems = [];
+
+  while (true) {
+    const tagStep = scanBufferAlignedOffset(wire, offset, hdrPlist, nodes, { mode: "tag" });
+    assert.equal(tagStep.ok, true);
+    offset = tagStep.bitOffset;
+    nodes = tagStep.nodes;
+    if (tagStep.label === "nil") {
+      assert.equal(tagStep.complete, true);
+      assert.deepEqual(nodes, []);
+      break;
+    }
+    assert.equal(tagStep.label, "cons");
+    assert.equal(nodes.length, 2);
+    const elemStart = offset;
+    const elemNodeId = nodes[0];
+
+    // Skip the complete head `int[]` sub-value to reach the aligned `cdr` offset
+    const valStep = scanBufferAlignedOffset(wire, offset, hdrPlist, nodes, { mode: "value" });
+    assert.equal(valStep.ok, true);
+    assert.equal(valStep.headNodeId, elemNodeId);
+    const elemEnd = valStep.bitOffset;
+
+    // Independently slice [elemStart..elemEnd) into a fresh BitDeque and decode under elemNodeId
+    const sliceDq = new BitDeque(702);
+    for (let b = elemStart; b < elemEnd; b++) {
+      const bit = (wire[b >>> 3] >>> (7 - (b & 7))) & 1;
+      sliceDq.pushBits(bit, 1);
+    }
+    sliceDq.close();
+    const elemVal = decodeDequeToValue(sliceDq, hdrPlist, elemNodeId, { exact: true });
+    sliceDq.release();
+    decodedElems.push({ sign: elemVal.tag, mag: bitsToBigIntLSB(elemVal.value) });
+
+    offset = elemEnd;
+    nodes = valStep.nodes;
+    assert.deepEqual(nodes, [0]); // back at aligned `[listNodeId]`!
+  }
+
+  assert.deepEqual(decodedElems, [
+    { sign: "+", mag: 5n },
+    { sign: "-", mag: 13n },
+    { sign: "+", mag: 0n }
+  ]);
+  const trailingPadBits = wire.length * 8 - offset;
+  assert.ok(trailingPadBits >= 0 && trailingPadBits < 8);
+
+  // Resumable SchemaCursor fed 1 bit at a time across a multi-node list [intId, listId]
+  const intNodeId = stepNodeListLabel(listPlist, [0], "cons").nextNodes[0];
+  const srcFull = new BitDeque(703);
+  encodePayloadToDeque(elems[0], listPlist, srcFull, intNodeId);
+  encodePayloadToDeque(listVal, listPlist, srcFull, 0);
+  const fullBits = srcFull.toBitString();
+  srcFull.release();
+
+  const streamIn = new BitDeque(704);
+  const streamOut = new BitDeque(705);
+  const cursor = createSchemaCursor(listPlist, [intNodeId, 0]);
+  assert.deepEqual(cursorNodeList(cursor), [intNodeId, 0]);
+
+  let res = DPDA_RESULT.NEED_BITS;
+  for (let i = 0; i < fullBits.length; i++) {
+    streamIn.pushBits(fullBits[i] === "1" ? 1 : 0, 1);
+    res = stepSchemaCursor(streamIn, cursor, streamOut);
+    if (i < fullBits.length - 1) {
+      assert.equal(res, DPDA_RESULT.NEED_BITS);
+      assert.ok(cursorNodeList(cursor).length >= 1);
+    }
+  }
+  assert.equal(res, DPDA_RESULT.DONE);
+  assert.deepEqual(cursorNodeList(cursor), []);
+  assert.equal(streamOut.toBitString(), fullBits);
+  streamIn.release();
+  streamOut.release();
+
+  // Nested product: whole-field skip vs flattened leaf skip
+  const nestedProd = compileSchemaSnippet(
+    `
+      schema $bits = union { 0: $bits, 1: $bits, _: unit };
+      schema $int = union { +: $bits, -: $bits };
+      schema $inner = product { p: $int, q: $bits };
+      schema $outer = product { first: $inner, second: $int };
+    `,
+    "$outer"
+  );
+  const outerVal = Value.product({
+    first: Value.product({
+      p: Value.variant("+", bitsFromBigIntLSB(3n)),
+      q: bitsFromBigIntLSB(6n)
+    }),
+    second: Value.variant("-", bitsFromBigIntLSB(9n))
+  });
+  const outerWire = encodeValueToEnvelopedWire(outerVal, nestedProd);
+  const outerHdr = splitWireHeaderOnly(outerWire);
+  const topFields = productFields(outerHdr.plist, 0);
+  const fieldIds = topFields.map((f) => f.targetId);
+
+  // Skip whole `first` (`$inner`) in one step -> leaves `[second]`
+  const afterFirst = scanBufferAlignedOffset(outerWire, outerHdr.headerBitLen, outerHdr.plist, fieldIds, {
+    mode: "value"
+  });
+  assert.equal(afterFirst.ok, true);
+  assert.deepEqual(afterFirst.nodes, [fieldIds[1]]);
+  assert.equal(afterFirst.complete, false);
+
+  // Decode `second` directly from `afterFirst.bitOffset`
+  const afterSecond = scanBufferAlignedOffset(outerWire, afterFirst.bitOffset, outerHdr.plist, afterFirst.nodes, {
+    mode: "value"
+  });
+  assert.equal(afterSecond.ok, true);
+  assert.deepEqual(afterSecond.nodes, []);
+  assert.equal(afterSecond.complete, true);
+
+  // Error checks in scanBufferAlignedOffset: truncated `cons` (bit 0 = cons, missing car/cdr),
+  // invalid ordinal 0b11, out-of-bounds bit offset, and 0-bit union cycle.
+  assert.equal(
+    scanBufferAlignedOffset(new Uint8Array([0b00000000]), 0, listPlist, [0], { mode: "value", totalBits: 1 }).ok,
+    false
+  );
+  const bitsOnly = compileSchemaSnippet(`schema $bits = union { 0: $bits, 1: $bits, _: unit };`, "$bits");
+  assert.equal(
+    scanBufferAlignedOffset(new Uint8Array([0b11000000]), 0, bitsOnly, [0], { mode: "tag", totalBits: 2 }).ok,
+    false
+  );
+  assert.equal(
+    scanBufferAlignedOffset(new Uint8Array([0]), 9, bitsOnly, [0], { mode: "value" }).ok,
+    false
+  );
+  const zeroUnionCycle = [["closed-union", [["loop", 0]]]];
+  assert.equal(
+    scanBufferAlignedOffset(new Uint8Array([0]), 0, zeroUnionCycle, [0], { mode: "value" }).ok,
+    false
+  );
 });
 
 // --- Summary ---

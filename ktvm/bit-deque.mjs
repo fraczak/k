@@ -1,10 +1,15 @@
 /**
  * kTVM Channel ADT (`BitDeque`), Kernel-Local LIFO `BitStack`, and `QuotaTracker`.
  *
- * Implements DOCS/KTVM_SPEC.md §3:
- *   - SPSC bit-addressable double-ended queue with power-of-2 Uint32Array ring buffer
- *   - Dual schema state `(prodSchema, consSchema)` + `aligned` boundary flag
- *   - Strictly monotone status lifecycle: `OPEN -> CLOSED | FAILED`
+ * Implements DOCS/KTVM_SPEC.md §3 and the 8-tuple channel state:
+ *   c = <buf, st, prodSchema, consSchema, aligned, prod, cons, scope>
+ *   - buf: unread bit sequence in a power-of-2 Uint32Array ring buffer
+ *   - st (`status`): strictly monotone lifecycle `OPEN -> CLOSED | FAILED`
+ *   - prodSchema / prodNodeId: suffix schema owed by producer at value boundaries
+ *   - consSchema / consNodeId: full schema expected by consumer at value boundaries
+ *   - aligned: consumer boundary-alignment flag (`true` iff no mid-value bits shifted)
+ *   - prod, cons: unique owning producer / consumer handles (SPSC linearity)
+ *   - scope: enclosing speculation scope ID (`0` = root scope)
  *   - Global byte / node / step quota enforcement (`KTVMQuotaError`)
  */
 
@@ -129,6 +134,16 @@ export class BitDeque {
 
   get isFailed() {
     return this.status === CHAN_STATUS.FAILED;
+  }
+
+  /** Singleton residual node list `[prodNodeId]` at the producer's aligned boundary. */
+  get prodNodeList() {
+    return this.prodSchema ? [this.prodNodeId] : [];
+  }
+
+  /** Singleton residual node list `[consNodeId]` at the consumer's aligned boundary. */
+  get consNodeList() {
+    return this.consSchema ? [this.consNodeId] : [];
   }
 
   hasBits(n = 1) {

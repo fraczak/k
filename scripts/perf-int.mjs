@@ -254,7 +254,7 @@ if (runWasm) {
         const wasmPath = path.join(cacheDir, `perf_int_wasm_${op}.wasm`);
         const exePath = path.join(cacheDir, `perf_int_wasm_${op}.exe`);
         const wasmBuf = await compileWasmArtifactFromObject(relation.object, {
-          entry: "__main__"
+          entry: relation.relHash
         });
         fs.writeFileSync(wasmPath, wasmBuf);
         const runBin = fileURLToPath(import.meta.resolve("../backends/wasm/bin/k-wasm-run.mjs"));
@@ -612,7 +612,7 @@ for (const algo of squaringAlgos) {
     try {
       const sWasmPath = path.join(cacheDir, `perf_int_wasm_${algo.id}.wasm`);
       const sWasmExe = path.join(cacheDir, `perf_int_wasm_${algo.id}.exe`);
-      const wasmBuf = await compileWasmArtifactFromObject(algo.rel.object, { entry: "__main__" });
+      const wasmBuf = await compileWasmArtifactFromObject(algo.rel.object, { entry: algo.rel.relHash });
       fs.writeFileSync(sWasmPath, wasmBuf);
       const runBin = fileURLToPath(import.meta.resolve("../backends/wasm/bin/k-wasm-run.mjs"));
       fs.writeFileSync(sWasmExe, `#!/bin/sh\nexec node "${runBin}" "${sWasmPath}" "$@"\n`, { mode: 0o755 });

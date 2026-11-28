@@ -21,7 +21,7 @@ Its design rests on five core principles:
 2. **Two-Layer Polymorphism (`kTVM-P` → `kTVM`):** Mirrors K's `KIR-P`/`KVM-P` layering. A polymorphic `kTVM-P` module declares schema parameters and open pattern constraints. When a concrete enveloped `k-wire` input arrives at the execution boundary, **input-schema compatibility checking** is unified with **shape refinement**, binding schema parameters, splitting accessed product channels, resolving tag bit-widths, pruning dead branches, and specializing procedures into a concrete monomorphic `kTVM` module.
 3. **Two-Tier Execution ISA (Network + Kernel):**
    - The **Network Layer** dynamically instantiates finite transducer DAGs over bit-addressable `BitDeque` channels, supporting lazy demand-driven recursion (`spawn`), bounded-topology branching recursion (`spawn_seq` / `after`), deterministic multi-port switching (`switch`), bit-exact speculative backtracking (`spec`), strict partiality draining (`drain`/`barrier`/`gate`), and $O(1)$ zero-copy graph rewrites (`splice`, `wrap`/`match`, `mux`/`demux` fusion).
-   - The **Kernel Layer** executes compiled single-node deterministic state machines, tail-modulo-constructor (TMC) streaming loops, local-register/local-stack automata, and static **variable-width bit-chunk tables** selected under Howard's Minimum Weight-to-Time Ratio (MWTR) criterion.
+   - The **Kernel Layer** executes compiled single-node deterministic state machines, tail-modulo-constructor (TMC) streaming loops, local-register/local-stack automata, and static **variable-width bit-chunk tables** selected under the Minimum Weight-to-Time Ratio (MWTR) criterion ([speed-eval.pdf](speed-eval.pdf)).
 4. **Formal Soundness by Construction:** Every operational invariant (dual producer/consumer channel schemas, exact value-boundary alignment, upstream-failure vs. local-mismatch separation, strict discarded-input draining, iterative non-recursive pushdown traversal) is encoded directly into the machine state and static validation rules.
 5. **Backend & Storage Independence:** The textual DSL (`.ktvmp` / `.ktvm`) is both human-readable and machine-verifiable, serving as the single contract between the K front-end/optimizers and multiple execution targets (JS reference VM, C/LLVM, WebAssembly). The `BitDeque` channel model is encapsulated behind an abstract ADT interface so alternative backing representations can be explored without altering VM semantics.
 
@@ -32,7 +32,7 @@ flowchart LR
   KTVMP --> SPEC
   SPEC -->|"Schema Contradiction"| ERR["Static Schema Error"]
   SPEC -->|"Compatible: (S_in -> S_out)"| KTVM["Concrete kTVM Module (.ktvm)<br/>Closed schemas, split ports, exact widths"]
-  KTVM --> OPT["kTVM -> kTVM Passes<br/>CPS TMC Fusion, Bit-Chunk & Howard MWTR"]
+  KTVM --> OPT["kTVM -> kTVM Passes<br/>CPS TMC Fusion, Bit-Chunk & MWTR"]
   OPT --> EXEC["Backends<br/>Ref VM / C / LLVM / Wasm"]
   EXEC --> OUT["k-wire Output Envelope<br/>(S_out, payload bits)"]
 ```
@@ -60,24 +60,27 @@ A schema expression $\sigma$ is formed over a finite set of named recursive sche
 
 **Canonical Label Order:** Within any `product` or `union`, labels are unique and sorted strictly in canonical K Unicode code-point order (matching `prefix-codec.mjs`). An empty union `union {}` has no valid values ($\mathcal{L}(\texttt{union \{\}}) = \emptyset$).
 
-### 2.2 Regular-Tree Equivalence (Moore Quotient)
+### 2.2 Structural Wire Equivalence and Bit-Level $s$-Language Equivalence
 
-Every closed schema $\sigma$ denotes a finite deterministic tree automaton (property-list graph) $G(\sigma) = (V, E, v_0)$. Two closed schemas $\sigma_1, \sigma_2$ are **wire-equivalent** (written $\sigma_1 \equiv \sigma_2$) iff their **Moore minimal bisimulation quotients** are isomorphic:
-- Same node kind (`closed-product` or `closed-union`) at every reachable state pair;
-- Identical ordered edge label lists at every reachable state pair;
-- Equivalent child target states for every edge.
+Every closed schema $\sigma$ denotes a finite deterministic tree automaton (property-list graph) $G(\sigma) = (V, E, v_0)$. Two closed schemas $\sigma_1, \sigma_2$ are **structurally wire-equivalent** (written $\sigma_1 \equiv \sigma_2$) iff their rooted labeled graphs are bisimilar (equivalently, their minimal quotients under bisimulation, computed by `mooreMinimize` / `schemasEquivalent`, are isomorphic):
+- Same node kind (`closed-product` or `closed-union`) at every related vertex pair;
+- Identical ordered edge label lists at every related vertex pair;
+- Related target vertices for every edge.
 
-Because `k-wire` serialization depends *solely* on node kinds and canonical ordered edge lists, $\sigma_1 \equiv \sigma_2 \implies \mathcal{L}(\sigma_1) = \mathcal{L}(\sigma_2)$ bit-for-bit. Consequently, zero-copy `splice` is sound between any two wire-equivalent schemas without inspecting a single payload bit.
+Because `k-wire` serialization depends *solely* on node kinds and canonical ordered edge lists, $\sigma_1 \equiv \sigma_2 \implies \mathcal{L}(\sigma_1) = \mathcal{L}(\sigma_2)$ bit-for-bit. Consequently, zero-copy `splice` is sound between any two wire-equivalent schemas without inspecting a single payload bit, while preserving K label identity for `coerce`, `mux`/`demux` fusion, and `kTVM-P` contract unification.
 
-### 2.3 Prefix Derivative ($\partial_w \sigma$)
+At the raw bit-language level ($\mathcal{L}(\sigma) \subseteq \{0,1\}^*$), `schema.mjs` additionally provides a strictly coarser label-erased equivalence (`wireLanguageKey` / `wireLanguagesEqual`) that flattens associative product nesting, eliminates empty units and $1$-tag ($0$-bit) unions, prunes empty branches, expands multi-bit tags into binary $\{0,1\}$ decision tries, and applies sound right-suffix factoring before minimization.
 
-For a closed schema $\sigma$ and a valid bit prefix $w \in \{0,1\}^*$, the **schema derivative** tracks the remaining suffix obligation after emitting $w$:
-- For $\sigma = \texttt{union \{ } t_0:\sigma_0, \dots, t_{n-1}:\sigma_{n-1} \texttt{ \}}$ with $w = \mathrm{bits}_{\lceil\log_2 n\rceil}(i)$:
-  $$\sigma \xrightarrow{|t_i} \sigma_i$$
-- For $\sigma = \texttt{product \{ } f_0:\sigma_0, \dots, f_{m-1}:\sigma_{m-1} \texttt{ \}}$ after emitting complete valid values for fields $f_0 \dots f_{k-1}$:
-  $$\sigma \xrightarrow{f_0 \cdots f_{k-1}} \texttt{product \{ } f_k:\sigma_k, \dots, f_{m-1}:\sigma_{m-1} \texttt{ \}}$$
-  and specifically after $f_0 \dots f_{m-2}$, the remaining suffix obligation is simply $\sigma_{m-1}$.
-- For $\sigma = \texttt{unit}$: emitting $\varepsilon$ completes the value ($\sigma \xrightarrow{\varepsilon} \bot_{\text{done}}$).
+### 2.3 Prefix Derivatives as Node Lists
+
+Every closed `k-wire` payload language $\mathcal{L}(\sigma) \subseteq \{0,1\}^*$ is a simple language ($s$-language); by the characterization of $s$-languages via finite prime generators in Fraczak & Podolak (*Inf. Process. Lett.* 89(2), 2004) and Bastien–Czyzowicz–Fraczak–Rytter (*TCS* 363(2), 2006), every left quotient $w^{-1}\mathcal{L}(\sigma)$ factors as a finite concatenation of sub-languages. Directly on $G(\sigma) = (V, E, v_0)$, writing $\mathcal{L}([v_1, \dots, v_k]) = \mathcal{L}(v_1)\cdots\mathcal{L}(v_k)$ (with $\mathcal{L}([]) = \{\varepsilon\}$), the residual pattern at any *aligned* offset (after complete union tags or sub-values, without stopping mid-tag) is represented by a finite list of graph nodes $[v_1, \dots, v_k] \in V^*$: $v_1$ is the schema of the sub-value starting at that offset and $[v_2, \dots, v_k]$ is the continuation of remaining sibling and ancestor sub-patterns.
+- **Head-Rewriting Prefix Derivative Rules (`normalizeNodeList`, `stepNodeListTag`, `stepNodeListLabel`, `scanBufferAlignedOffset`):**
+  1. **Unit elimination ($\varepsilon$):** $[v_{\{\}},\, \vec{u}] \equiv \vec{u}$.
+  2. **Product expansion:** $[v_{\{u_0\,f_0, \dots, u_{m-1}\,f_{m-1}\}},\, \vec{u}] \equiv [u_0, \dots, u_{m-1},\, \vec{u}]$.
+  3. **Tag step:** $[v_{\langle u_0\,t_0, \dots, u_{n-1}\,t_{n-1}\rangle},\, \vec{u}] \xrightarrow{|t_i} [u_i,\, \vec{u}]$ ($0 \le i < n$, consuming $\mathrm{bits}_{\lceil\log_2 n\rceil}(i)$).
+  4. **Complete sub-value step:** $[v_1,\, \vec{u}] \xrightarrow{d \in \mathcal{L}(v_1)} \vec{u}$.
+
+Reaching the empty list $[]$ completes the encoding with residual language $\{\varepsilon\}$. In particular, emitting a union tag $|t_i$ reduces $[v_{\langle\dots\rangle}]$ to the singleton $[u_i]$, and emitting fields $f_0 \dots f_{m-2}$ of an $m$-field product reduces $[v_{\{u_0\dots u_{m-1}\}}]$ to the singleton $[u_{m-1}]$.
 
 ---
 
@@ -85,18 +88,20 @@ For a closed schema $\sigma$ and a valid bit prefix $w \in \{0,1\}^*$, the **sch
 
 ### 3.1 Abstract Channel ADT (`BitDeque`)
 
-The uniform communication primitive in `kTVM` is a **Single-Producer, Single-Consumer (SPSC)** bit-addressable double-ended queue (`BitDeque`). Each live channel $c$ has abstract state:
+The uniform communication primitive in `kTVM` is a **Single-Producer, Single-Consumer (SPSC)** bit-addressable double-ended queue (`BitDeque`). Each live channel $c$ has abstract 8-tuple state:
 
 $$c = \langle \text{buf} \in \{0,1\}^*,\; \text{status} \in \{\mathsf{OPEN}, \mathsf{CLOSED}, \mathsf{FAILED}\},\; \sigma_{\text{prod}},\; \sigma_{\text{cons}},\; \text{aligned} \in \mathbb{B},\; \text{prod},\; \text{cons},\; \text{scope} \rangle$$
 
 Where:
-- `buf`: Unread bit sequence. Producers append at the back (`push_bits`); consumers read/remove from the front (`peek_bits`, `shift_bits`). Prefix constructors, tail-splicers, and speculative rollbacks prepend at the front (`unshift_bits`, `unshift_deque`).
-- `status`: Strictly monotone lifecycle:
+- `buf` $\in \{0,1\}^*$: Unread bit sequence. Producers append at the back (`push_bits`); consumers read/remove from the front (`peek_bits`, `shift_bits`). Prefix constructors, tail-splicers, and speculative rollbacks prepend at the front (`unshift_bits`, `unshift_deque`).
+- `status` $\in \{\mathsf{OPEN}, \mathsf{CLOSED}, \mathsf{FAILED}\}$: Strictly monotone lifecycle:
   $$\mathsf{OPEN} \longrightarrow \mathsf{CLOSED} \qquad \text{or} \qquad \mathsf{OPEN} \longrightarrow \mathsf{FAILED}$$
-  Once `CLOSED` or `FAILED`, `status` is immutable and no further producer writes occur.
-- `aligned`: `true` iff the consumer has not partially consumed a value from the current $\sigma_{\text{cons}}$ boundary (i.e., `buf` followed by the producer's remaining stream forms a complete value of $\sigma_{\text{cons}}$).
-- `prod`, `cons`: Unique owning producer node ID (or `EXT_IN` / `NONE` once closed) and unique owning consumer node ID (or `EXT_OUT`).
-- `scope`: Enclosing speculation scope ID (root scope is `0`).
+  Once `CLOSED` or `FAILED`, `status` is immutable, `prod = NONE`, and no further producer writes occur (a `CLOSED` channel may still hold unread bits in `buf`).
+- $\sigma_{\text{prod}}, \sigma_{\text{cons}} \in \mathcal{S}_{\text{closed}}$: Closed schema states in the module's pattern graphs. $\sigma_{\text{cons}}$ is the full schema expected by the consumer starting at its last value boundary; $\sigma_{\text{prod}}$ is the suffix schema still owed by the producer at the back of `buf` at producer value boundaries (initially $\sigma_{\text{prod}} = \sigma_{\text{cons}}$).
+- `aligned` $\in \mathbb{B} = \{\mathrm{true}, \mathrm{false}\}$: `true` iff the consumer has not partially consumed bits from the current $\sigma_{\text{cons}}$ boundary (so bit $0$ of `buf` starts a complete $\sigma_{\text{cons}}$ encoding). Shifting raw bits mid-value sets `aligned := false`; advancing $\sigma_{\text{cons}}$ along a prefix derivative to a clean sub-value boundary (`match /tag`, final-field `demux`, `shift_tag`) restores `aligned := true`.
+- `prod` $\in \mathrm{NodeId} \cup \{\mathsf{EXT\_IN}, \mathsf{NONE}\}$: Unique owning producer handle—an active transducer node ID in $N$, the external wire input `EXT_IN`, or `NONE` once closed, failed, or retired.
+- `cons` $\in \mathrm{NodeId} \cup \{\mathsf{EXT\_OUT}, \mathsf{NONE}\}$: Unique owning consumer handle—an active transducer node ID in $N$, the external wire output `EXT_OUT`, or `NONE` when detached or retired.
+- `scope` $\in \mathbb{N}$: Enclosing speculation scope ID in the rooted scope tree $S$ (root scope is `0`).
 
 **Required ADT Operations (Complexity Targets):**
 
@@ -110,16 +115,16 @@ Where:
 | `push_deque(dst, src)` | $c, c'$ | Append all bits of `src.buf` to back of `dst.buf`; empty `src` | $O(|\text{src}| / 32)$ |
 | `close(c)` / `fail(c)` | $c$ | Transition `OPEN` → `CLOSED` or `FAILED`; clear `c.prod := NONE` | $O(1)$ |
 
-> **Abstraction Boundary & Production Backing Stores:** Nothing in the operational semantics depends on `BitDeque`'s internal layout. The JS reference VM uses a power-of-2 word ring buffer for simplicity, while the WebAssembly and C/LLVM backends use **segmented fixed-size slabs with a `<= 128b` inline buffer** (zero slab allocation on short-lived streaming FIFOs, zero linear-memory fragmentation, $O(1)$ free-list alloc/rollback, and exact global byte-quota enforcement).
+> **Abstraction Boundary & Production Backing Stores:** Nothing in the operational semantics depends on `BitDeque`'s internal layout. The JS reference VM uses a growable power-of-2 word ring buffer, while the WebAssembly and C/LLVM backends pair a **`<= 128b` inline ring buffer with growable power-of-2 ring buffers** (backed by a fast bump arena and, in C/LLVM, a power-of-2 buffer free list), giving zero heap allocation on short-lived streaming FIFOs, $O(1)$ buffer adoption on `splice`, and exact global byte-quota enforcement.
 
 ### 3.2 Dual-Schema Suffix Invariant $\mathcal{I}(c)$
 
 Separating producer suffix schema $\sigma_{\text{prod}}(c)$ from consumer schema $\sigma_{\text{cons}}(c)$ is essential whenever a prefix constructor (`wrap |tag`) or partial product emitter (`mux`) emits prefix bits ahead of an upstream producer.
 
-Let $w_{\text{read}}(c) \in \{0,1\}^*$ denote the ghost history of bits already shifted by `c.cons` since the last aligned boundary ($w_{\text{read}}(c) = \varepsilon$ whenever `c.aligned = true`). Every well-formed channel $c$ maintains:
+Let $w_{\text{read}}(c) \in \{0,1\}^*$ denote the ghost history of bits already shifted by `c.cons` since the last aligned boundary ($w_{\text{read}}(c) = \varepsilon$ whenever `c.aligned = true`), and let $R_c \subseteq \{0,1\}^*$ denote the residual language of suffixes still owed by the producer. By Section 2.3, at any aligned producer position $R_c = \mathcal{L}(\vec{p}_c) = \mathcal{L}(p_1)\cdots\mathcal{L}(p_k)$ for a finite list of schema nodes $\vec{p}_c = [p_1, \dots, p_k] \in V^*$ maintained by the producer's control or DPDA cursor; at a producer value boundary, $\vec{p}_c = [\sigma_{\text{prod}}(c)]$ is a singleton, so $R_c = \mathcal{L}(\sigma_{\text{prod}}(c))$. Every well-formed channel $c$ maintains:
 
 $$\mathcal{I}(c) :\quad \begin{cases}
-\forall w_{\text{rem}} \in \mathcal{L}(\sigma_{\text{prod}}(c)).\; w_{\text{read}}(c) \cdot c.\text{buf} \cdot w_{\text{rem}} \in \mathcal{L}(\sigma_{\text{cons}}(c)) & \text{if } c.\text{status} = \mathsf{OPEN} \\
+\forall w_{\text{rem}} \in R_c.\; w_{\text{read}}(c) \cdot c.\text{buf} \cdot w_{\text{rem}} \in \mathcal{L}(\sigma_{\text{cons}}(c)) & \text{if } c.\text{status} = \mathsf{OPEN} \\
 w_{\text{read}}(c) \cdot c.\text{buf} \in \mathcal{L}(\sigma_{\text{cons}}(c)) & \text{if } c.\text{status} = \mathsf{CLOSED}
 \end{cases}$$
 
@@ -130,8 +135,8 @@ w_{\text{read}}(c) \cdot c.\text{buf} \in \mathcal{L}(\sigma_{\text{cons}}(c)) &
 All zero-copy forwarding (`ID`), matched variant stripping (`DIV`), prepend-splicing (`VID`), last-field `MUX` tail-splicing, last-branch `spec` retirement, and compiled-kernel `handoff` reduce to a **single algebraic operation** `splice(src -> dst)`:
 
 **Preconditions:**
-1. `src.aligned = true` (the consumer side of `src` is at a fresh value boundary of $\sigma_{\text{cons}}(\text{src})$).
-2. $\sigma_{\text{cons}}(\text{src}) \equiv \sigma_{\text{prod}}(\text{dst})$ (the full value produced by `src` matches the remaining suffix obligation of `dst`).
+1. `src.aligned = true` (the consumer side of `src` is at a fresh value boundary of $\sigma_{\text{cons}}(\text{src})$, so $w_{\text{read}}(\text{src}) = \varepsilon$).
+2. `dst` is at a producer value boundary ($R_{\text{dst}} = \mathcal{L}(\sigma_{\text{prod}}(\text{dst}))$) with $\sigma_{\text{cons}}(\text{src}) \equiv \sigma_{\text{prod}}(\text{dst})$ (the full value produced by `src` matches the remaining suffix obligation of `dst`).
 3. `src` and `dst` are in compatible scopes (either same scope, or committing an outer `spec` staging buffer).
 
 **Operational Effect of `splice(src -> dst)`:**
@@ -142,15 +147,15 @@ All zero-copy forwarding (`ID`), matched variant stripping (`DIV`), prepend-spli
    - Else: execute `push_deque(dst, src)` ($O(|\text{src.buf}|)$ bits moved).
 2. **Metadata & Ownership Transfer:**
    - `dst.consSchema` and `dst.aligned` remain **unchanged**!
-   - `dst.prodSchema := src.prodSchema` (if `src` is `OPEN`).
+   - `dst.prodSchema := src.prodSchema` (if `src` is `OPEN`), transferring $R_{\text{dst}}' := R_{\text{src}}$.
    - `dst.status := src.status`.
    - `dst.prod := src.prod` (and if `src.prod != NONE`, rebind that producer's output port handle from `src` to `dst`).
    - Retire channel `src`.
 
 **Corollary (Inductive Preservation of $\mathcal{I}$):**
-Since `src` satisfies $\forall w_{\text{rem}} \in \mathcal{L}(\sigma_{\text{prod}}(\text{src})).\; \text{src.buf} \cdot w_{\text{rem}} \in \mathcal{L}(\sigma_{\text{cons}}(\text{src}))$, and $\sigma_{\text{cons}}(\text{src}) \equiv \sigma_{\text{prod}}(\text{dst})$, substituting $\text{src.buf} \cdot w_{\text{rem}}$ into $\mathcal{I}(\text{dst})$ yields:
+Since `src.aligned = true`, $\mathcal{I}(\text{src})$ gives $\forall w_{\text{rem}} \in R_{\text{src}}.\; \text{src.buf} \cdot w_{\text{rem}} \in \mathcal{L}(\sigma_{\text{cons}}(\text{src}))$ (or $\text{src.buf} \in \mathcal{L}(\sigma_{\text{cons}}(\text{src}))$ when `CLOSED`). Because $R_{\text{dst}} = \mathcal{L}(\sigma_{\text{prod}}(\text{dst})) = \mathcal{L}(\sigma_{\text{cons}}(\text{src}))$, substituting $\text{src.buf} \cdot w_{\text{rem}}$ into $\mathcal{I}(\text{dst})$ yields:
 $$w_{\text{read}}(\text{dst}) \cdot (\text{dst.buf} \cdot \text{src.buf}) \cdot w_{\text{rem}} \in \mathcal{L}(\sigma_{\text{cons}}(\text{dst}))$$
-Thus $\mathcal{I}(\text{dst})$ is preserved unconditionally—whether `dst` had a prepended tag (`|+`), a serialized `car` field (`|cons · car`), or a consumer already mid-stream (`aligned = false`).
+Thus $\mathcal{I}(\text{dst})$ is preserved unconditionally—whether `dst` had a prepended tag (`|+`), a serialized `car` field (`|cons · car`), a mid-value producer on `src`, or a consumer already mid-stream (`aligned = false`).
 
 ---
 
@@ -198,7 +203,7 @@ This pass combines **compatibility verification** and **structural shape refinem
    - Lower `project .f` on split ports into direct channel wiring + `drain` on unused siblings, or on unsplit channels into `demux` + `drain` (or sequential `dpda_skip` + `splice`/`dpda_copy`).
 
 5. **Post-Specialization Kernel & Bit-Chunk Optimization (Optional `kTVM` → `kTVM`):**
-   - With all schemas closed and bit-widths exact, the compiler may optionally fuse acyclic subgraphs and self-tail/TMC loops into `kernel` blocks and synthesize `chunk_table`/`stack_table`/`fsm_table` blocks via Howard's MWTR optimizer.
+   - With all schemas closed and bit-widths exact, the compiler may optionally fuse acyclic subgraphs and self-tail/TMC loops into `kernel` blocks and synthesize `chunk_table`/`stack_table`/`fsm_table` blocks via the MWTR optimizer.
 
 > **Caching & Amortized Cost:** The specialized module `M` is keyed purely by `(moduleHash, entry, MooreKey(S_in))`. Repeated invocations with the same input envelope schema reuse the cached specialized `kTVM` directly with zero re-specialization overhead.
 
@@ -315,7 +320,7 @@ A `kernel` is a single transducer node compiled from an acyclic subgraph, a self
 
 ---
 
-## 6. Static Bit-Chunk Tables and Howard MWTR Contract
+## 6. Static Bit-Chunk Tables and MWTR Contract
 
 To achieve multi-bit-per-lookup native speed directly over `k-wire`, `kTVM` makes static read-only transition tables first-class module declarations.
 
@@ -349,7 +354,7 @@ A `kTVM` module may declare three kinds of immutable tables (`table &name ...`):
 
 Every `table` declaration may carry optional metadata:
 - `verified_against: @kernel_name` — asserts that the table is **bisimulation-equivalent** to the reference un-chunked `kernel` CFG over all valid `k-wire` inputs. In production compilation, static bisimulation verification is **enabled by default** (with an explicit opt-out flag for oversized tables), catching optimizer defects before code generation.
-- `mwtr: { rho: <float>, bytes: <int>, budget_class: "L1" | "L2" | ... }` — records the worst-case asymptotic bits-per-lookup ratio $\rho^*$ computed by **Howard's policy-improvement algorithm** ([speed-eval.pdf](speed-eval.pdf)) over the table's strongly connected transition graph (with cycle weight = bits shifted, cycle time = lookups, accounting for amortized stack pops in `stack_table`), together with its static byte footprint. Default global budget is **`64 KB` (L1-resident)**, configurable via CLI/API, with graceful fallback to un-chunked `kernel` CFG on wide alphabets (`ascii[]`/`unicode[]` in `lib/djson.k`).
+- `mwtr: { rho: <float>, bytes: <int>, budget_class: "L1" | "L2" | ... }` — records the worst-case asymptotic bits-per-lookup ratio $\rho^*$ computed by max-plus policy-improvement cycle-ratio computation (Cochet-Terrasson et al., 1998; [speed-eval.pdf](speed-eval.pdf)) over the table's strongly connected transition graph (with cycle weight = bits shifted, cycle time = lookups, accounting for amortized stack pops in `stack_table`), together with its static byte footprint. Default global budget is **`64 KB` (L1-resident)**, configurable via CLI/API, with graceful fallback to un-chunked `kernel` CFG on wide alphabets (`ascii[]`/`unicode[]` in `lib/djson.k`).
 
 ---
 
@@ -876,11 +881,11 @@ proc @lsb_mul_karatsuba(%x: $bits, %y: $bits) -> (%out: $bits) branching total {
 
 1. **Core IR, Validator, Specializer & Reference VM (`ktvm/`):**
    - `ast.mjs`, `parser.mjs`, `printer.mjs`, `json.mjs`: round-trip `.ktvmp`/`.ktvm` DSL + `format: "k-tvm"` JSON export.
-   - `schema.mjs`: Moore quotient minimization, prefix derivatives, and bridge to K's `intersectPropertyListPatterns`.
+   - `schema.mjs`: Moore quotient minimization (`mooreKey`, `schemasEquivalent`), node-list prefix derivatives (`normalizeNodeList`, `nodeListComplete`, `stepNodeListTag`, `stepNodeListLabel`), bit-level $s$-language wire equivalence (`wireLanguageKey`, `wireLanguagesEqual`), and bridge to K's `intersectPropertyListPatterns`.
    - `validator.mjs`: enforces all 6 static validation rules (Section 8)—including SPSC linearity, `(prodSchema, consSchema)` checking, DAG acyclicity, and always-on table-to-`CFG` bisimulation verification.
-   - `bit-deque.mjs`: power-of-2 ring-buffer `BitDeque` ADT with configurable byte quotas (`maxBitDequeBytes`).
+   - `bit-deque.mjs`: power-of-2 ring-buffer `BitDeque` ADT (full 8-tuple channel state + `prodNodeList`/`consNodeList` helpers) with configurable byte quotas (`maxBitDequeBytes`).
    - `specialize.mjs`: standalone `specializeKTVM(ktvmp, entry, S_in)` → `SchemaError` or concrete envelope-free `.ktvm` + `S_out`.
-   - `vm.mjs` & `wire.mjs`: strictly iterative small-step reference interpreter + iterative `k-wire` boundary codec + runtime quotas (`maxBitDequeBytes`, `maxNodes`, `maxSteps`).
+   - `vm.mjs` & `wire.mjs`: strictly iterative small-step reference interpreter, unified 1-state DPDA `SchemaCursor`, aligned-offset raw-buffer scanner (`scanBufferAlignedOffset`), iterative `k-wire` boundary codec, and runtime quotas (`maxBitDequeBytes`, `maxNodes`, `maxSteps`).
    - Verified by `ktvm/test-ktvm.mjs`.
 2. **`KIR-P → kTVM-P` Lowering & Full Standard-Library Parity (`ktvm/lower-kir.mjs`):**
    - Lowers all `KIR-P` opcodes (`usedPaths`, deterministic `switch` vs. `spec`, `isBranchingRecursive` `after %tok`, optional `retypeObjectRelationForBackend` fallback).
@@ -888,15 +893,15 @@ proc @lsb_mul_karatsuba(%x: $bits, %y: $bits) -> (%out: $bits) branching total {
    - Verified by `ktvm/test-conformance.mjs` against `conformance/`, `lib/generic.k`, `lib/integer.k`, `lib/ieee.k`, `lib/djson.k`, `ktvm/fixtures/integer-streaming.k`, and differential fuzzing.
 3. **Verified `kTVM → kTVM` Optimization Passes (`ktvm/optimize/`):**
    - CPS symbolic `kernel` fusion, bounded short-bit unfolding, entry-guard `spec → switch` compilation, and TMC forward streaming (register & local LIFO `stack` promotion).
-   - Bit-chunk / stack-chunk / heterogeneous FSM table synthesis (`SWAR` compression, `64 KB` default L1 Howard `MWTR` budget, graceful wide-alphabet `CFG` fallback, always-on bisimulation verification).
+   - Bit-chunk / stack-chunk / heterogeneous FSM table synthesis (`SWAR` compression, `64 KB` default L1 `MWTR` budget, graceful wide-alphabet `CFG` fallback, always-on bisimulation verification).
    - Verified by `ktvm/test-optimize.mjs`.
 4. **WebAssembly & Native C/LLVM Backends (`ktvm/wasm/`, `ktvm/llvm/`):**
-   - `ktvm/wasm/` lowers concrete `.ktvm` to WAT/Wasm via `wabt` with a flat active-node slab pool, `<= 128b`-inline + segmented-slab `BitDeque`s with global quota, static data segments for chunk tables, and an iterative worklist pull scheduler. Integrated directly into the terminal and browser REPLs (`:engine ktvm` / `--ktvm`) and verified by `ktvm/wasm/test-wasm.mjs`.
+   - `ktvm/wasm/` lowers concrete `.ktvm` to WAT/Wasm via `wabt` with a bump arena, `<= 128b`-inline + growable power-of-2 ring-buffer `BitDeque`s with global quota, static data segments for chunk tables, and an iterative worklist pull scheduler. Integrated directly into the terminal and browser REPLs (`:engine ktvm` / `--ktvm`) and verified by `ktvm/wasm/test-wasm.mjs`.
    - `ktvm/llvm/` lowers concrete `.ktvm` to C/LLVM IR linked against `ktvm/llvm/runtime.h`, verified by `ktvm/llvm/test-llvm.mjs` and benchmarked head-to-head against kVM in [KVM_VS_KTVM_COMPARATIVE_STUDY.md](KVM_VS_KTVM_COMPARATIVE_STUDY.md).
 
 ### 11.2 Intentionally Isolated Evolution Hooks
 
 To keep `kTVM` adaptable as empirical results arrive:
-- **Channel Storage:** Encapsulated behind the `BitDeque` ADT (Section 3.1); ring buffer in JS ref VM and `<= 128b`-inline + segmented fixed-size slabs in Wasm/C share the exact same operational semantics.
+- **Channel Storage:** Encapsulated behind the `BitDeque` ADT (Section 3.1); growable power-of-2 ring buffers in the JS ref VM and `<= 128b`-inline + growable power-of-2 ring buffers in Wasm/C (with bump arena and power-of-2 free list in C) share the exact same operational semantics.
 - **Port-Splitting Policy:** Controlled purely inside `specialize.mjs` (Section 4.2 Step 3); changing between access-profile splitting, full product splitting, or unsplit single-channel execution changes only the refined `kTVM` shape, not the VM ISA.
 - **Scheduling Policy:** Demand-driven pull + `after %tok` is the baseline; future backends may explore work-stealing or bounded-buffer scheduling over the same acyclic DAG semantics.
