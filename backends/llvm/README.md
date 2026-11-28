@@ -76,7 +76,7 @@ runner checks incoming schemas against the compiled contract and serializes
 the result with its output pattern. Partial failure is distinct from malformed
 input, type errors, or compiler failures.
 
-The object and kVM executable drivers accept wire input as validated packed
+In mixedVM mode, the executable drivers accept wire input as validated packed
 views. Each view owns its backing through its input runtime. Matching or
 projecting caches one outer constructor. New nodes can retain the original
 child handles. Keep the input runtime alive until the result has been consumed.
@@ -118,3 +118,11 @@ shell integration, and shared conformance fixtures.
 `npm run perf:int`, `npm run perf:ieee`, and `npm run perf:poly:trace`
 compare execution lanes. See the [profiling guide](../../DOCS/PROFILING_AND_TRACING.md)
 for measurement boundaries and target selection.
+
+
+## VM selection
+
+The default execution mode is kVM with constructed input values. Select
+`--vm mixedVM` when running or compiling to retain packed input views during
+evaluation. Compilation APIs accept `{ vm: "mixedVM" }`. See the
+[mixedVM design](../../DOCS/MIXED_VALUES.md) for ownership and encoding behavior.

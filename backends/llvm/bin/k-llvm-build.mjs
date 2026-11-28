@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 
+import { takeVMOption } from "../../vm-mode.mjs";
+
 import fs from "node:fs";
 import { argv, exit, stdin } from "node:process";
 import {
@@ -33,6 +35,7 @@ function helpText() {
     "stdout is encoded with the compiled output pattern.",
     "",
     "Options:",
+    "  --vm mode         Select kVM (default) or mixedVM.",
     "  -o, --output path        Specify output file path explicitly.",
     "  --input-pattern pattern  Input pattern JSON or file for spec.",
     "  --retype rel             Relation to specialize (default: main).",
@@ -71,6 +74,7 @@ function readPattern(inputPattern) {
 
 try {
   const args = argv.slice(2);
+  const vm = takeVMOption(args);
   if (args.includes("-h") || args.includes("--help")) {
     usage(console.log);
     exit(0);
@@ -138,7 +142,8 @@ try {
       entry: relation,
       inputPattern,
       clangOpt,
-      runtimeMode
+      runtimeMode,
+      vm
     });
   } else {
     const object = await compileProgramInputToObject(input, {
@@ -151,7 +156,8 @@ try {
       relation: relation || object.main,
       inputPattern,
       clangOpt,
-      runtimeMode
+      runtimeMode,
+      vm
     });
   }
 } catch (error) {

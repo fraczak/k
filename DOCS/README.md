@@ -24,7 +24,7 @@ The published [paper](https://zenodo.org/records/23652382) has a
 - [Contract derivation](TYPE_DERIVATION.md)
 - [KIR-P export](KIR_V1.md)
 - [kVM execution](KVM_EXECUTION_MODEL.md)
-- [Packed and constructed values](MIXED_VALUES.md)
+- [mixedVM packed and constructed values](MIXED_VALUES.md)
 - [kTVM packed-wire transducer VM](KTVM_SPEC.md)
 - [kVM vs. kTVM comparative study](KVM_VS_KTVM_COMPARATIVE_STUDY.md)
 - [Profiling and benchmarks](PROFILING_AND_TRACING.md)

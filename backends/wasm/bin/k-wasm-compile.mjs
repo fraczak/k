@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 
+import { takeVMOption } from "../../vm-mode.mjs";
+
 import fs from "node:fs";
 import { argv, exit, stdin, stdout } from "node:process";
 
@@ -25,6 +27,7 @@ function helpText() {
     "  output-wasm      Output .wasm path. Writes to stdout if omitted.",
     "",
     "Options:",
+    "  --vm mode         Select kVM (default) or mixedVM.",
     "  -o, --output path  Specify output file path explicitly.",
     "  --lib file         Load one .klib or .k library before compiling.",
     "  --use spec         Use library alias in scope (repeatable).",
@@ -44,6 +47,7 @@ function usage(stream = console.error) {
 
 try {
   const args = argv.slice(2);
+  const vm = takeVMOption(args);
   if (args.includes("-h") || args.includes("--help")) {
     usage(console.log);
     exit(0);
@@ -75,7 +79,8 @@ try {
   const artifact = await compileProgramInput(input, {
     libraries,
     useSpecs,
-    stdin
+    stdin,
+    vm
   });
   if (outputPath == null) {
     stdout.write(artifact);

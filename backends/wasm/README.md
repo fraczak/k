@@ -75,11 +75,12 @@ A module contains the reachable functions, the arena runtime from
 | `entry` | Exported function called by the runner |
 | `inputPattern` / `outputPattern` | Patterns used by the arena adapters |
 | `tags` | Statically known variant tags and their IDs |
+| `vm` | Execution mode, `kVM` or `mixedVM` (defaults to `kVM`) |
 
 The entry ABI is `(input_pointer i32) -> (output_pointer i32, ok i32)`.
 `ok = 1` means a defined result; `ok = 0` means ordinary partial failure.
 
-For wire input, the host validates the frame and supplies an immutable packed
+In mixedVM mode, the host validates the frame and supplies an immutable packed
 view. A field projection or variant match asks the host for one child through
 the exported `view_access` table. Constructed nodes live in linear memory
 and can hold those child handles. The host encodes the result before it releases
@@ -119,3 +120,11 @@ npm run build:repl-html
 For performance measurements, use `npm run perf:ieee` or
 `npm run perf:poly:trace`. The [profiling guide](../../DOCS/PROFILING_AND_TRACING.md)
 explains execution lanes and boundary costs.
+
+
+## VM selection
+
+The default execution mode is kVM with constructed input values. Select
+`--vm mixedVM` when running or compiling to retain packed input views during
+evaluation. Compilation APIs accept `{ vm: "mixedVM" }`. See the
+[mixedVM design](../../DOCS/MIXED_VALUES.md) for ownership and encoding behavior.

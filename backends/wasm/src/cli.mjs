@@ -123,7 +123,8 @@ async function compileProgramInput(
     useSpecs = [],
     exportSpecs = [],
     stdin = null,
-    inputEnvelopePattern = null
+    inputEnvelopePattern = null,
+    vm = "kVM"
   } = {}
 ) {
   const specs = useSpecs.length > 0 ? useSpecs : exportSpecs;
@@ -132,7 +133,8 @@ async function compileProgramInput(
       libraries,
       use: specs,
       source: input.sourceName,
-      inputEnvelopePattern
+      inputEnvelopePattern,
+      vm
     });
   }
 
@@ -144,7 +146,8 @@ async function compileProgramInput(
       libraries,
       use: specs,
       source: input.sourceName,
-      inputEnvelopePattern
+      inputEnvelopePattern,
+      vm
     });
   }
 
@@ -153,20 +156,22 @@ async function compileProgramInput(
       libraries,
       use: specs,
       source: input.sourceName,
-      inputEnvelopePattern
+      inputEnvelopePattern,
+      vm
     });
   }
 
   if (input.kind === "ko") {
     const obj = decodeObject(fs.readFileSync(input.path));
     return compileWasmArtifactFromObject(obj, {
-      inputEnvelopePattern
+      inputEnvelopePattern,
+      vm
     });
   }
 
   if (input.kind === "kvm") {
     const kvm = JSON.parse(fs.readFileSync(input.path, "utf8"));
-    return compileWasmArtifactFromKVM(kvm);
+    return compileWasmArtifactFromKVM(kvm, { inputEnvelopePattern, vm });
   }
 
   throw new Error(`Unsupported input kind: ${input.kind}`);

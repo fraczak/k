@@ -1,3 +1,4 @@
+import { validateVM } from "../../vm-mode.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -474,7 +475,7 @@ function validateInputEnvelope(inputPattern, valuePattern) {
 async function compileWasmArtifactFromDefs(
   defs,
   mainRelName = "__main__",
-  { typingMode = "generic" } = {}
+  { typingMode = "generic", vm = "kVM" } = {}
 ) {
   resetTagIds();
   const mainRel = defs.rels[mainRelName];
@@ -495,6 +496,7 @@ async function compileWasmArtifactFromDefs(
     format: ARTIFACT_FORMAT,
     version: ARTIFACT_VERSION,
     abi: "arena-v1",
+    vm: validateVM(vm),
     entry: entryName || cleanName(mainRelName),
     inputPattern,
     outputPattern,
@@ -539,6 +541,7 @@ function normalizeKVMInput(kvmInput, { entry = "__main__", typingMode = "generic
 
 async function compileWasmArtifactFromKVM(kvmInput, options = {}) {
   resetTagIds();
+  const vm = validateVM(options.vm);
   const normalized = normalizeKVMInput(kvmInput, options);
   const { program: kvmProgram, relation } = normalized;
   const entry = normalized.entry;
@@ -563,6 +566,7 @@ async function compileWasmArtifactFromKVM(kvmInput, options = {}) {
     format: ARTIFACT_FORMAT,
     version: ARTIFACT_VERSION,
     abi: "arena-v1",
+    vm: validateVM(vm),
     entry: moduleWat.entryName,
     relation,
     inputPattern: mainFunc.inputPattern,
@@ -580,7 +584,7 @@ async function compileWasmArtifactFromKVM(kvmInput, options = {}) {
 
 async function compileWasmArtifactFromObject(
   object,
-  { entry = null, inputEnvelopePattern = null } = {}
+  { entry = null, inputEnvelopePattern = null, vm = "kVM" } = {}
 ) {
   if (!object?.rels) {
     throw new Error("Expected .ko input to contain k object relations");
@@ -624,7 +628,8 @@ async function compileWasmArtifactFromObject(
   }
 
   return compileWasmArtifactFromDefs(defs, mainRelName, {
-    typingMode
+    typingMode,
+    vm
   });
 }
 
@@ -635,7 +640,8 @@ async function compileWasmArtifact(
     use = [],
     exports = [],
     source: sourceName = null,
-    inputEnvelopePattern = null
+    inputEnvelopePattern = null,
+    vm = "kVM"
   } = {}
 ) {
   const specs = use.length > 0 ? use : exports;
@@ -680,7 +686,8 @@ async function compileWasmArtifact(
   }
 
   return compileWasmArtifactFromDefs(defs, "__main__", {
-    typingMode
+    typingMode,
+    vm
   });
 }
 
@@ -965,13 +972,15 @@ async function instantiateWasmArtifact(wasmBuffer) {
   const inputPattern = propertyListToPattern(metadata.inputPattern);
   const outputPattern = propertyListToPattern(metadata.outputPattern);
 
+  const mixed = validateVM(metadata.vm) === "mixedVM";
+  if (mixed && !exports.view_access) throw new Error("mixedVM artifact needs view access");
   let activeViews = null;
-  if (exports.view_access) {
+  if (mixed) {
     installViewAccess(exports.view_access, (handle, selector) => activeViews.project(handle, selector));
   }
   function execute(inputBuffer, options = {}) {
     const t0 = process.hrtime.bigint();
-    const { pattern: valuePattern, value } = decodeWire(inputBuffer, { expectedPattern: metadata.inputPattern });
+    const { pattern: valuePattern, value } = decodeWire(inputBuffer, mixed ? { expectedPattern: metadata.inputPattern } : {});
     if (!isMonomorphicPattern(metadata.inputPattern)) {
       validateInputEnvelope(metadata.inputPattern, valuePattern);
     }
@@ -980,7 +989,7 @@ async function instantiateWasmArtifact(wasmBuffer) {
     const arenaValues = new Map();
     const previous = activeViews;
     try {
-      activeViews = exports.view_access ? new ValueViews(tags, metadata.inputPattern) : null;
+      activeViews = mixed ? new ValueViews(tags, metadata.inputPattern) : null;
       const ptrIn = activeViews ? activeViews.add(value, 0)
         : writeValueToArena(exports, value, inputPattern, 0, arenaValues, tags, metadata.inputPattern);
       const t2 = process.hrtime.bigint();

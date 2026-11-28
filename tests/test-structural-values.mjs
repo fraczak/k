@@ -54,8 +54,8 @@ const frameFor = tag => encodeToWire(Value.variant(tag, Value.product({})), choi
 const malformedChoice = Buffer.from(frameFor("b"));
 const otherChoice = frameFor("c");
 for (let i = 0; i < malformedChoice.length; i++) malformedChoice[i] |= otherChoice[i];
-assert.throws(() => decodeWire(malformedChoice), /choice/i);
-assert.throws(() => decodeWire(Buffer.concat([listWire, Buffer.from([1])])), /padding/);
+assert.throws(() => decodeWire(malformedChoice, { validate: true }), /choice/i);
+assert.throws(() => decodeWire(Buffer.concat([listWire, Buffer.from([1])]), { validate: true }), /padding/);
 
 const zero = Value.variant("0", Value.product({}));
 const bitSchema = [["closed-union", [["0", 1], ["1", 1]]], ["closed-product", []]];

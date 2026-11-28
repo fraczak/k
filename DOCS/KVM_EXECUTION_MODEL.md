@@ -99,4 +99,4 @@ paths. It does not specify a universal pointer layout for every backend.
 envelope mismatch, branch pruning, and CLI behavior. Both run under `npm test`.
 The separate backend suites validate target execution.
 
-The representation and ownership requirements for structural operations are specified in [One K instruction set over packed and constructed values](MIXED_VALUES.md).
+kVM uses constructed values by default. The separate mixedVM mode uses the same instructions over packed views and constructed nodes. Its selection, representation and ownership requirements are specified in [mixedVM execution](MIXED_VALUES.md).

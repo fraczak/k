@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 
+import { takeVMOption } from "../../vm-mode.mjs";
+
 import fs from "node:fs";
 import { argv, exit, stdin, stdout } from "node:process";
 import { decodeWire } from "@fraczak/k/backend-api.mjs";
@@ -27,6 +29,7 @@ function helpText() {
     "  input-wire-file  Optional binary wire input (default: stdin).",
     "",
     "Options:",
+    "  --vm mode         Select kVM (default) or mixedVM.",
     "  --lib file        Load one .klib or .k library before compiling.",
     "  --use spec        Use library alias in scope (repeatable).",
     "                    spec is 'name' or 'libname:localname'.",
@@ -49,6 +52,7 @@ function usage(stream = console.error) {
 
 async function main() {
   const args = argv.slice(2);
+  const vm = takeVMOption(args);
   if (args.includes("-h") || args.includes("--help")) {
     usage(console.log);
     return;
@@ -70,7 +74,8 @@ async function main() {
   const artifact = await compileProgramInput(programInput, {
     libraries,
     useSpecs,
-    inputEnvelopePattern
+    inputEnvelopePattern,
+    vm
   });
   stdout.write(await runWasmArtifact(artifact, inputBuffer));
 }

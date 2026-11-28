@@ -1,4 +1,6 @@
-# One K instruction set over packed and constructed values
+# mixedVM execution over packed and constructed values
+
+mixedVM is an explicitly selected execution mode alongside kVM and kTVM. kVM uses constructed values, mixedVM combines packed views with constructed nodes, and kTVM evaluates packed streams through channels. mixedVM shares the kVM instruction set and compiler lowering.
 
 A K register holds one immutable logical value. A value can be a **packed view** of a validated wire payload or a **constructed node** containing references to its children. A constructed product or variant may have children in either form. The same compiled relation can receive either form on successive calls. The caller, callee and source program need no representation annotation.
 
@@ -31,7 +33,7 @@ Verification must cover mixed output, equal and different output layouts, partia
 
 ## Backend behavior
 
-The native object and kVM drivers validate a wire frame into storage owned by
+The native object and kVM artifact drivers selected with mixedVM validate a wire frame into storage owned by
 the input runtime. A view records its schema node and exact bit range. Opening
 it caches one constructor whose children still point into that storage.
 Encoding with an equivalent labeled layout forwards its bits. Current LLVM
@@ -51,3 +53,30 @@ same relation with both input representations. The native check compares child
 pointers and counts forwarded bits. The Wasm check counts the view handles
 created during evaluation and compares output envelopes. Neither backend
 changes the quadratic number of spine visits in append-based reversal.
+
+## Selecting the VM
+
+The LLVM runner and executable builder and the Wasm runner and compiler accept
+`--vm kVM` and `--vm mixedVM`. The default is `kVM`.
+
+```sh
+k-llvm --vm mixedVM program.k < input.wire > output.wire
+k-llvm-build --vm mixedVM --input-pattern input-schema.json program.k -o program
+k-wasm --vm mixedVM program.k < input.wire > output.wire
+k-wasm-compile --vm mixedVM program.k program.wasm
+k-wasm-run program.wasm < input.wire > output.wire
+```
+
+The executable compilation APIs and Wasm artifact compilation APIs accept
+`{ vm: "mixedVM" }`. Omitting `vm` selects `kVM`. Wasm metadata records
+the mode so the artifact runner selects the matching value adapter. Native
+runner cache keys include the mode. kTVM uses its existing toolchain.
+
+mixedVM validates complete input payloads before evaluation, including discarded
+fields. Generic codec decoding retains lazy traversal. Callers can request a
+complete validation scan with `decodeWire(bytes, { validate: true })`.
+
+Both register modes currently share representation-aware runtime operations.
+Their boundary adapters determine whether input values enter execution as
+constructed nodes or packed views. Schema derivatives from the kTVM compiler
+remain a separate integration opportunity.

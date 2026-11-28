@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 
+import { takeVMOption } from "../../vm-mode.mjs";
+
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -38,6 +40,7 @@ function helpText() {
     "  input-wire-file  Optional binary wire input (default: stdin).",
     "",
     "Options:",
+    "  --vm mode         Select kVM (default) or mixedVM.",
     "  --lib file        Load one .klib or .k library before compiling.",
     "  --use spec        Use library alias in scope (repeatable).",
     "                    spec is 'name' or 'libname:localname'.",
@@ -132,6 +135,7 @@ function runNativeExecutable(exePath, inputBuffer) {
 
 async function main() {
   const rawArgs = argv.slice(2);
+  const vm = takeVMOption(rawArgs);
   if (rawArgs.includes("-h") || rawArgs.includes("--help")) {
     usage(console.log);
     return;
@@ -198,7 +202,8 @@ async function main() {
     const inputKey = JSON.stringify({
       programInput,
       libraries: libraries.map((lib) => Object.keys(lib.rels || {})),
-      useSpecs
+      useSpecs,
+      vm
     });
     const key = computeCacheKey({
       fingerprint,
@@ -216,7 +221,8 @@ async function main() {
         );
         compileKVMToExecutable(kvm, tmpPath, {
           inputPattern: inputEnvelopePattern,
-          clangOpt
+          clangOpt,
+          vm
         });
       } else {
         const object = await compileProgramInputToObject(programInput, {
@@ -227,7 +233,8 @@ async function main() {
         compileObjectToExecutable(object, tmpPath, {
           relation: relation || object.main,
           inputPattern: inputEnvelopePattern,
-          clangOpt
+          clangOpt,
+          vm
         });
       }
       fs.renameSync(tmpPath, exePath);
@@ -239,7 +246,8 @@ async function main() {
       const kvm = JSON.parse(fs.readFileSync(programInput.path, "utf8"));
       compileKVMToExecutable(kvm, exePath, {
         inputPattern: inputEnvelopePattern,
-        clangOpt
+        clangOpt,
+        vm
       });
     } else {
       const object = await compileProgramInputToObject(programInput, {
@@ -250,7 +258,8 @@ async function main() {
       compileObjectToExecutable(object, exePath, {
         relation: relation || object.main,
         inputPattern: inputEnvelopePattern,
-        clangOpt
+        clangOpt,
+        vm
       });
     }
   }

@@ -1,3 +1,4 @@
+import { validateVM } from "../../vm-mode.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -558,9 +559,11 @@ export function compileObjectToExecutable(
     relation = object.main,
     inputPattern = null,
     runtimeMode = "fast",
-    clangOpt = "-O3"
+    clangOpt = "-O3",
+    vm = "kVM"
   } = {}
 ) {
+  validateVM(vm);
   const { inputPattern: compiledInputPattern, outputPattern, llvm } =
     compileObjectToLLVM(object, {
       relation,
@@ -570,7 +573,7 @@ export function compileObjectToExecutable(
     });
   compileLLVMToExecutable(llvm, outputPath, {
     driver: stdioDriverSource({
-      mixedValues: true,
+      mixedValues: vm === "mixedVM",
       inputPattern: compiledInputPattern,
       outputPattern
     }),
@@ -582,8 +585,10 @@ export function compileKVMToExecutable(kvmInput, outputPath, {
   entry = null,
   inputPattern = null,
   runtimeMode = "fast",
-  clangOpt = "-O3"
+  clangOpt = "-O3",
+  vm = "kVM"
 } = {}) {
+  validateVM(vm);
   let kvm = kvmInput;
   if (kvm?.format === "k-vm") {
     if (kvm.layer === "KVM-P" && inputPattern) {
@@ -605,7 +610,7 @@ export function compileKVMToExecutable(kvmInput, outputPath, {
   });
   compileLLVMToExecutable(llvm, outputPath, {
     driver: stdioDriverSource({
-      mixedValues: true,
+      mixedValues: vm === "mixedVM",
       inputPattern: compiledInputPattern,
       outputPattern
     }),

@@ -981,7 +981,9 @@ function decodeWire(buffer, options = {}) {
   }
 
   const valBitOffset = reader.byteOffset * 8 + reader.bitOffset;
-  validatePackedPayload(reader, pattern, options.expectedPattern);
+  if (options.validate || options.expectedPattern) {
+    validatePackedPayload(reader, pattern, options.expectedPattern);
+  }
   const lazyRoot = decodeLazyNode(buffer, valBitOffset, pattern, 0);
   // Unit and bit leaves are shared by every decode. Keep their envelope on
   // a request-local value so a later request cannot change a retained result.
