@@ -326,7 +326,7 @@ async function prepareWasmRunner(testCase, relation, inputVal, state) {
 function llvmBackendFingerprint() {
   if (cachedLLVMBackendFingerprint != null) return cachedLLVMBackendFingerprint;
   const hash = sha256();
-  for (const relPath of ["src/llvm.mjs", "src/kvm2llvm.mjs", "src/executable.mjs", "runtime/krt.c", "runtime/krt.h", "runtime/packed-value.inc"]) {
+  for (const relPath of ["src/llvm.mjs", "src/kvm2llvm.mjs", "src/executable.mjs", "runtime/krt.c", "runtime/krt.h", "src/kvm-executable.mjs", "src/kvm-llvm.mjs"]) {
     hash.update(relPath);
     hash.update("\0");
     hash.update(fs.readFileSync(path.join(llvmRoot, relPath)));

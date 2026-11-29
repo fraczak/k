@@ -68,9 +68,9 @@ function usage(stream = console.error) {
   stream(helpText());
 }
 
-let cachedFingerprint = null;
-function getBackendFingerprint() {
-  if (cachedFingerprint != null) return cachedFingerprint;
+function getBackendFingerprint(vm) {
+  const mixed = vm === "mixedVM";
+  const backendRoot = mixed ? path.join(root, "../mixedvm/llvm") : root;
   const hash = crypto.createHash("sha256");
   for (const relPath of [
     "src/llvm.mjs",
@@ -78,9 +78,9 @@ function getBackendFingerprint() {
     "src/executable.mjs",
     "runtime/krt.c",
     "runtime/krt.h",
-    "runtime/packed-value.inc"
+    ...(mixed ? ["runtime/packed-value.inc"] : ["src/kvm-executable.mjs", "src/kvm-llvm.mjs"])
   ]) {
-    const full = path.join(root, relPath);
+    const full = path.join(backendRoot, relPath);
     if (fs.existsSync(full)) {
       hash.update(relPath);
       hash.update("\0");
@@ -88,8 +88,7 @@ function getBackendFingerprint() {
       hash.update("\0");
     }
   }
-  cachedFingerprint = hash.digest("hex").slice(0, 16);
-  return cachedFingerprint;
+  return hash.digest("hex").slice(0, 16);
 }
 
 function computeCacheKey({
@@ -198,7 +197,7 @@ async function main() {
 
   if (useCache) {
     fs.mkdirSync(cacheDir, { recursive: true });
-    const fingerprint = getBackendFingerprint();
+    const fingerprint = getBackendFingerprint(vm);
     const inputKey = JSON.stringify({
       programInput,
       libraries: libraries.map((lib) => Object.keys(lib.rels || {})),

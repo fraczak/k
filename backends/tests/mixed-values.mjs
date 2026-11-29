@@ -60,7 +60,10 @@ if (process.argv[2] === "llvm") {
     assert.notEqual(spawnSync(exe, [], { input: Buffer.concat([wire, Buffer.from([1])]) }).status, 0);
 
     const { llvm } = compileObjectToLLVM(object, { inputPattern: schema, vm: "mixedVM" });
-    const driver = fs.readFileSync(new URL("../llvm/tests/mixed-values-driver.c", import.meta.url), "utf8");
+    assert.match(llvm, /call ptr @k_value_outer/);
+    const constructed = compileObjectToLLVM(object, { inputPattern: schema }).llvm;
+    assert.doesNotMatch(constructed, /@k_value_outer/);
+    const driver = fs.readFileSync(new URL("../mixedvm/llvm/tests/mixed-values-driver.c", import.meta.url), "utf8");
     compileLLVMToExecutable(llvm, exe, { driver });
     const result = spawnSync(exe, [], { input: wire });
     assert.equal(result.status, 0, result.stderr.toString());
@@ -74,6 +77,8 @@ if (process.argv[2] === "llvm") {
   assert.equal(runner.metadata.vm, "mixedVM");
   const eagerRunner = await instantiateWasmArtifact(await compileWasmArtifactFromObject(object, { inputEnvelopePattern: schema }));
   assert.equal(eagerRunner.metadata.vm, "kVM");
+  assert.equal(eagerRunner.exports.view_access, undefined);
+  assert.ok(runner.exports.view_access instanceof WebAssembly.Table);
   const eagerResult = eagerRunner.execute(wire, { trace: true });
   assert.equal(eagerResult.trace.inputViewHandles, 0);
   assert.deepEqual(eagerResult.outputWire, expected);

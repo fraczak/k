@@ -1,6 +1,6 @@
 # mixedVM execution over packed and constructed values
 
-mixedVM is an explicitly selected execution mode alongside kVM and kTVM. kVM uses constructed values, mixedVM combines packed views with constructed nodes, and kTVM evaluates packed streams through channels. mixedVM shares the kVM instruction set and compiler lowering.
+mixedVM is an explicitly selected execution mode alongside kVM and kTVM. kVM uses constructed values, mixedVM combines packed views with constructed nodes, and kTVM evaluates packed streams through channels. Both register backends accept the same instruction format. Each implements its own lowering to LLVM and Wasm.
 
 A K register holds one immutable logical value. A value can be a **packed view** of a validated wire payload or a **constructed node** containing references to its children. A constructed product or variant may have children in either form. The same compiled relation can receive either form on successive calls. The caller, callee and source program need no representation annotation.
 
@@ -76,7 +76,19 @@ mixedVM validates complete input payloads before evaluation, including discarded
 fields. Generic codec decoding retains lazy traversal. Callers can request a
 complete validation scan with `decodeWire(bytes, { validate: true })`.
 
-Both register modes currently share representation-aware runtime operations.
-Their boundary adapters determine whether input values enter execution as
-constructed nodes or packed views. Schema derivatives from the kTVM compiler
-remain a separate integration opportunity.
+## Implementation boundaries
+
+| Target | kVM | mixedVM |
+|---|---|---|
+| LLVM compilation and linking | `backends/llvm/src/kvm-executable.mjs` | `backends/mixedvm/llvm/src/executable.mjs` |
+| Native runtime | `backends/llvm/runtime/` | `backends/mixedvm/llvm/runtime/` |
+| Wasm compilation and execution | `backends/wasm/src/kvm-wasm.mjs` | `backends/mixedvm/wasm/src/wasm.mjs` |
+| Wasm runtime | `backends/wasm/runtime.wat` | `backends/mixedvm/wasm/mixed-runtime.wat` |
+
+Each backend owns its target instruction emitters, allocation and execution code.
+The CLI and REPL select a backend through the existing public compilation APIs.
+Source parsing, object and instruction formats, schema specialization, wire codecs
+and the public Wasm out-of-memory error type are shared contracts. kTVM retains
+its own stream compiler and runtimes under `ktvm/`.
+
+Run `npm run test:mixedvm` to exercise mixedVM on both targets, compare its results with kVM and check the generated runtime interfaces.

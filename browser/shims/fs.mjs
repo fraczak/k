@@ -13,6 +13,7 @@ function cleanPath(p) {
   if (s.startsWith("file://")) s = s.replace(/^file:\/\//, "");
   const ktvmWasmIdx = s.lastIndexOf("ktvm/wasm/");
   if (ktvmWasmIdx !== -1) return s.slice(ktvmWasmIdx);
+  if (s.endsWith("/mixed-runtime.wat")) return "backends/mixedvm/wasm/mixed-runtime.wat";
   if (s.endsWith("runtime.wat")) return "backends/wasm/runtime.wat";
   const libIdx = s.lastIndexOf("lib/");
   if (libIdx !== -1) return s.slice(libIdx);

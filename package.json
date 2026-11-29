@@ -13,7 +13,8 @@
     "scripts": {
         "prepare": "jiwson -m es6 parser.jison -o parser.mjs && jiwson -m es6 valueParser.jison -o valueParser.mjs",
         "test": "node scripts/run-tests.mjs",
-        "test:backends": "node backends/llvm/scripts/run-tests.mjs && node backends/wasm/scripts/run-tests.mjs",
+        "test:backends": "npm run test:llvm && npm run test:wasm && npm run test:mixedvm",
+        "test:mixedvm": "node backends/tests/mixed-values.mjs llvm && node backends/tests/mixed-values.mjs wasm",
         "test:llvm": "node backends/llvm/scripts/run-tests.mjs",
         "test:wasm": "node backends/wasm/scripts/run-tests.mjs",
         "conformance": "node conformance/run.mjs",

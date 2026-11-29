@@ -73,6 +73,8 @@ const runtimeWatPath = path.join(projectRoot, "backends/wasm/runtime.wat");
 if (fs.existsSync(runtimeWatPath)) {
   vfsFiles["backends/wasm/runtime.wat"] = fs.readFileSync(runtimeWatPath, "utf8");
 }
+const mixedWat = "backends/mixedvm/wasm/mixed-runtime.wat";
+vfsFiles[mixedWat] = fs.readFileSync(path.join(projectRoot, mixedWat), "utf8");
 const ktvmRuntimeWatPath = path.join(projectRoot, "ktvm/wasm/runtime.wat");
 if (fs.existsSync(ktvmRuntimeWatPath)) {
   vfsFiles["ktvm/wasm/runtime.wat"] = fs.readFileSync(ktvmRuntimeWatPath, "utf8");

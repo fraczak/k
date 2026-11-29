@@ -23,7 +23,6 @@ if (process.argv.includes("-h") || process.argv.includes("--help")) {
 }
 
 const tests = [
-  ["mixed values", node, ["../tests/mixed-values.mjs", "wasm"]],
   ["tests/test-wasm.mjs", node, ["tests/test-wasm.mjs"]],
   ["tests/integration.sh", path.join(root, "tests/integration.sh"), []]
 ];

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { takeVMOption } from "../../vm-mode.mjs";
 import fs from "node:fs";
 import { argv, exit, stdin, stdout } from "node:process";
 import {
@@ -28,6 +29,7 @@ function helpText() {
     "  output.ll        Output LLVM IR path (default: stdout).",
     "",
     "Options:",
+    "  --vm mode          Select kVM (default) or mixedVM.",
     "  -o, --output path  Specify output file path explicitly.",
     "  --retype rel       Relation to compile (default: object main).",
     "  --lib file         Load one .klib or .k library before compiling.",
@@ -48,6 +50,7 @@ function usage(stream = console.error) {
 
 try {
   const args = argv.slice(2);
+  const vm = takeVMOption(args);
   if (args.includes("-h") || args.includes("--help")) {
     usage(console.log);
     exit(0);
@@ -91,6 +94,7 @@ try {
     const entry = relation || kvm.entry || kvm.relation || "__main__";
     const mainFunc = kvm.functions?.[entry];
     const artifact = compileLLVMArtifactFromKVM(kvm, {
+      vm,
       relation: entry,
       inputPattern: mainFunc?.inputPattern || kvm.inputPattern,
       outputPattern: mainFunc?.outputPattern || kvm.outputPattern
@@ -105,6 +109,7 @@ try {
 
     const targetRel = relation || object.main;
     const res = compileObjectToLLVM(object, {
+      vm,
       relation: targetRel,
       inputPattern: inputPatternForObjectRelation(object, targetRel)
     });

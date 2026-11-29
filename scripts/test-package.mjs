@@ -11,8 +11,8 @@ const manifest = JSON.parse(fs.readFileSync(path.join(packageDir, "package.json"
 assert.equal(manifest.name, expected.name);
 assert.equal(manifest.version, expected.version);
 for (const file of ["parser.mjs", "valueParser.mjs", "core.k", "LICENSE",
-  "backends/wasm/runtime.wat", "backends/wasm/src/value-views.mjs",
-  "backends/llvm/runtime/krt.c", "backends/llvm/runtime/packed-value.inc",
+  "backends/wasm/runtime.wat", "backends/mixedvm/wasm/src/value-views.mjs",
+  "backends/llvm/runtime/krt.c", "backends/mixedvm/llvm/runtime/packed-value.inc",
   "ktvm/wasm/runtime.wat", "ktvm/llvm/runtime.h"]) {
   assert.ok(fs.existsSync(path.join(packageDir, file)), file);
 }

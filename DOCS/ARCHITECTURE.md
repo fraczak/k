@@ -48,6 +48,7 @@ The execution representations have distinct roles:
 | --- | --- | --- |
 | KIR-P | `kir.mjs` | Portable export of object relations and pattern graphs |
 | kVM | `kvm.mjs` | Register instructions, polymorphic templates, and specialization |
+| mixedVM | `backends/mixedvm/` | Independent LLVM and Wasm backends for packed views and constructed values |
 | kTVM | `ktvm/` | Packed-wire transducer VM: bit-stream lowering, optimization, Wasm & LLVM backends |
 
 KIR-P envelope specialization (`retypeObjectRelation` and related functions)
@@ -57,6 +58,8 @@ Do not treat these as the same pass.
 
 The Wasm and LLVM backends lower kVM instructions through
 `backends/wasm/src/kvm2wasm.mjs` and `backends/llvm/src/kvm2llvm.mjs`.
+mixedVM consumes the same register instructions through its own emitters and runtimes
+in `backends/mixedvm/wasm/` and `backends/mixedvm/llvm/`.
 In parallel, `ktvm/wasm/` and `ktvm/llvm/` lower packed-wire kTVM modules
 directly to WebAssembly and LLVM IR over `BitDeque` bit-streams.
 `backend-api.mjs` exposes the shared compiler/backend API.
