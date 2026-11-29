@@ -994,7 +994,10 @@ async function instantiateWasmArtifact(wasmBuffer) {
         : writeValueToArena(exports, value, inputPattern, 0, arenaValues, tags, metadata.inputPattern);
       const t2 = process.hrtime.bigint();
       const [ptr, ok] = exports[metadata.entry](ptrIn);
-      if (ok !== 1) throw new Error("Wasm relation execution failed (returned false)");
+      if (ok !== 1) {
+        if (options.allowFailure) return undefined;
+        throw new Error("Wasm relation execution failed (returned false)");
+      }
       const t3 = process.hrtime.bigint();
       const output = readArenaValue(exports, wasmPtr(ptr), outputPattern, 0, metadata.outputPattern, arenaValues, tags, activeViews);
       const t4 = process.hrtime.bigint();

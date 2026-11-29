@@ -34,8 +34,8 @@ shows compilation and execution costs for the selected engine.
 | `:codec unload name` | Remove a codec |
 | `:codec list` / `:codecs` | List registered codecs |
 | `:input codec.mjs [text]` | Parse inline text, or prompt for the next input line |
-| `:engine [wasm\|ktvm\|js]` | Show or select the evaluation engine |
-| `:wasm` / `:ktvm` / `:js` | Engine shortcuts |
+| `:engine [wasm\|mixedvm\|ktvm\|js]` | Show or select the evaluation engine |
+| `:wasm` / `:mixedvm` / `:ktvm` / `:js` | Engine shortcuts |
 | `:limit [number\|none]` | Show or change the output limit (default: `none`) |
 | `:max-pat-length [number\|none]` | Show or change max inline pattern length in `:rel` (default: 45, alias `:maxPatLength`) |
 | `:klib file` | Export the current library |
@@ -112,6 +112,7 @@ See [writing codecs](CODECS.md) for the module contract.
 The terminal REPL provides:
 
 - `wasm` (default): compile and execute through the kVM WebAssembly backend;
+- `mixedvm` uses the Wasm backend with packed input views and constructed nodes.
 - `ktvm`: compile and execute through the packed-wire kTVM WebAssembly backend;
 - `js`: use the envelope-aware JavaScript reference evaluator.
 
@@ -119,11 +120,12 @@ Choose an engine or output limit at startup:
 
 ```sh
 node repl.mjs --engine=js
+node repl.mjs --engine=mixedvm
 node repl.mjs --engine=ktvm
 node repl.mjs --engine=wasm --limit=8192
 ```
 
-Shortcuts `--wasm`, `--ktvm`, and `--js` are equivalent to `--engine=...`.
+Shortcuts `--wasm`, `--mixedvm`, `--ktvm`, and `--js` are equivalent to `--engine=...`.
 
 Large values are rendered iteratively and truncated at the configured limit.
 Use `:limit none` to disable truncation.
@@ -146,7 +148,7 @@ See [file formats](FILE_FORMATS.md) for inspection, validation, and CLI executio
 ## Browser REPL
 
 `npm run build:repl-html` creates a self-contained `repl.html` with in-process
-WebAssembly (`wasm`), kTVM-Wasm (`ktvm`), and JavaScript (`js`) engines, bundled
+kVM-Wasm (`wasm`), mixedVM-Wasm (`mixedvm`), kTVM-Wasm (`ktvm`), and JavaScript (`js`) engines, bundled
 libraries/codecs, and a virtual filesystem. It is also
 [hosted online](https://fraczak.github.io/k/).
 
@@ -154,3 +156,5 @@ The browser adds an interactive engine-switcher badge, file loading, codec
 management, interactive input dialogs, and value-tree inspection. Uploaded and
 exported files use the virtual filesystem and browser downloads rather than the
 terminal's filesystem access.
+
+The Web REPL engine button cycles through kVM (Wasm), mixedVM (Wasm), kTVM (Wasm), and JS. Use `:engine mixedvm` or `:mixedvm` to select mixedVM directly. mixedVM passes the current value through the wire boundary so evaluation uses packed views.

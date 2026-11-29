@@ -34,7 +34,7 @@ assert(html.includes("<!DOCTYPE html>"), "repl.html must be valid HTML5");
 assert(html.includes("<style>"), "repl.html must contain inlined CSS styles");
 assert(html.includes('<script type="module">'), "repl.html must contain inlined module script");
 assert(!html.includes('<script src="http'), "repl.html must NOT contain external remote scripts");
-assert(html.includes("wasm-in-process"), "repl.html must mention wasm-in-process engine");
+assert(html.includes("kVM-wasm"), "repl.html must mention kVM-wasm engine");
 assert(html.includes("ktvm-wasm"), "repl.html must mention ktvm-wasm engine");
 assert(html.includes("nat.k"), "repl.html must embed standard examples");
 assert(html.includes("btn-codecs"), "repl.html must contain Codecs button");
@@ -686,15 +686,26 @@ if (chromiumBin) {
     assert.strictEqual(narrowNavbarCheck.hasTiming, false, "Help modal should not contain :timing");
     assert.strictEqual(narrowNavbarCheck.hasCodecDefine, false, "Help modal should not contain :codec define");
 
-    // 6. Test 3-way engine switching in browser (wasm -> ktvm -> js -> wasm) and kTVM execution
+    // Exercise the engine button and evaluate across VM boundaries.
     const engineCheck = await evaluateAsync(`(async () => {
       const badge = document.getElementById("engine-badge");
       const badgeTag = badge?.tagName;
       const initialEngine = window.kRepl.getEngine();
-      await window.kRepl.executeCommand(":engine ktvm");
+      await window.kRepl.executeCommand("{} | before");
+      badge.click();
+      await new Promise(r => setTimeout(r, 80));
+      const mixedEngine = window.kRepl.getEngine();
+      const mixedBadge = badge.textContent;
+      await window.kRepl.executeCommand("/before | after");
+      const mixedOutput = [...document.querySelectorAll(".entry-line")].at(-1).textContent;
+      badge.click();
+      await new Promise(r => setTimeout(r, 80));
       const ktvmEngine = window.kRepl.getEngine();
       const badgeKtvmText = badge?.textContent;
       const badgeKtvmClass = badge?.classList.contains("ktvm-mode");
+
+      await window.kRepl.executeCommand("/after | received");
+      const carriedOutput = [...document.querySelectorAll(".entry-line")].at(-1).textContent;
 
       // Execute K expressions on ktvm-wasm directly in the browser!
       await window.kRepl.executeCommand("{} | ok");
@@ -729,7 +740,7 @@ if (chromiumBin) {
       const badgeWasmText = badge?.textContent;
       return {
         badgeTag,
-        initialEngine,
+        initialEngine, mixedEngine, mixedBadge, mixedOutput, carriedOutput,
         ktvmEngine,
         jsEngine,
         clickedToJs,
@@ -746,6 +757,10 @@ if (chromiumBin) {
     })()`);
     assert.strictEqual(engineCheck.badgeTag, "BUTTON", "#engine-badge should be a native <button>");
     assert.strictEqual(engineCheck.initialEngine, "wasm");
+    assert.strictEqual(engineCheck.mixedEngine, "mixedvm");
+    assert.strictEqual(engineCheck.mixedBadge, "mixedVM-wasm");
+    assert.match(engineCheck.mixedOutput, /\{\}\|after/);
+    assert.match(engineCheck.carriedOutput, /\{\}\|received/);
     assert.strictEqual(engineCheck.ktvmEngine, "ktvm");
     assert.strictEqual(engineCheck.badgeKtvmText, "ktvm-wasm");
     assert.strictEqual(engineCheck.badgeKtvmClass, true, "#engine-badge should have .ktvm-mode class");
@@ -757,7 +772,7 @@ if (chromiumBin) {
     assert(engineCheck.ktvmFromJsOut.includes("{}"), `Expected {} after switching js -> ktvm on /ok, got: ${engineCheck.ktvmFromJsOut}`);
     assert.strictEqual(engineCheck.clickedToJs, "js");
     assert.strictEqual(engineCheck.clickedToWasm, "wasm");
-    assert.strictEqual(engineCheck.badgeWasmText, "wasm-in-process");
+    assert.strictEqual(engineCheck.badgeWasmText, "kVM-wasm");
     // 7. Test uploading a file (adds to VFS without auto-loading)
     const uploadCheck = await evaluateAsync(`(async () => {
       const codecCode = \`export default {

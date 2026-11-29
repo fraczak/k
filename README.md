@@ -161,7 +161,7 @@ dramatically less memory than heap-allocated execution.
   ```sh
   node repl.mjs --ktvm               # or type :ktvm inside the REPL
   ```
-  In `repl.html`, click the engine badge (`wasm-in-process → ktvm-wasm → js-in-process`) or run `:engine ktvm`.
+  In `repl.html`, click the engine badge (`kVM-wasm → mixedVM-wasm → ktvm-wasm → js-in-process`) or run `:engine ktvm`.
 - **Via the JavaScript API** (`ktvm/index.mjs`, also re-exported from
   `backend-api.mjs`):
   ```js

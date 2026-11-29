@@ -315,13 +315,15 @@ function updateEngineUI() {
   if (state.engine === "js") {
     badge.textContent = "js-in-process";
     badge.classList.add("js-mode");
+  } else if (state.engine === "mixedvm") {
+    badge.textContent = "mixedVM-wasm";
   } else if (state.engine === "ktvm") {
     badge.textContent = "ktvm-wasm";
     badge.classList.add("ktvm-mode");
   } else {
-    badge.textContent = "wasm-in-process";
+    badge.textContent = "kVM-wasm";
   }
-  badge.title = `Engine: ${state.engine} (click to switch wasm/ktvm/js)`;
+  badge.title = `Engine: ${state.engine} (click to switch kVM / mixedVM / kTVM / JS)`;
   badge.setAttribute("aria-label", `${badge.textContent} — switch evaluation engine`);
 }
 
@@ -986,12 +988,14 @@ export function initRepl() {
     }
   });
 
-  // Engine Badge toggle (wasm -> ktvm -> js -> wasm)
+  // Engine badge cycles through the available execution modes.
   const engineBadge = document.getElementById("engine-badge");
   if (engineBadge) {
     engineBadge.onclick = () => {
       let nextEngine;
       if (state.engine === "wasm") {
+        nextEngine = "mixedvm";
+      } else if (state.engine === "mixedvm") {
         nextEngine = "ktvm";
       } else if (state.engine === "ktvm") {
         nextEngine = "js";

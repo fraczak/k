@@ -12,6 +12,7 @@ import run, { constrainWithPattern, run_rel } from "./run.mjs";
 import { compileWasmArtifactFromObject, instantiateWasmArtifact } from "./backends/wasm/src/wasm.mjs";
 import { compileObjectToKTVMWasm, instantiateKTVMWasm } from "./ktvm/wasm/index.mjs";
 import { compareLabels, isClosedPlist } from "./ktvm/schema.mjs";
+import { decodeWire } from "./codecs/runtime/prefix-codec.mjs";
 import { encodeValueToEnvelopedWire } from "./ktvm/wire.mjs";
 import { exportPatternGraph } from "./codecs/runtime/codec.mjs";
 import { patternToPropertyList } from "./codecs/runtime/pattern-json.mjs";
@@ -64,13 +65,13 @@ import {
 } from "./repl-codecs.mjs";
 
 const NAME_RE = /^[a-zA-Z0-9_+-][a-zA-Z0-9_?!+-]*$/;
-const VALID_ENGINES = ["wasm", "ktvm", "js"];
+const VALID_ENGINES = ["wasm", "mixedvm", "ktvm", "js"];
 const VALID_ENGINES_TEXT = VALID_ENGINES.join(", ");
 const COMMAND_NAMES = [
   "help", "rel", "pattern", "pat", "patterns", "pats",
   "all-patterns", "all-pat",
   "codecs", "rels", "codec", "input", "reset", "klib", "ko", "load",
-  "engine", "wasm", "ktvm", "js", "limit",
+  "engine", "wasm", "mixedvm", "ktvm", "js", "limit",
   "max-pat-length", "maxPatLength",
   "quit", "exit"
 ];
@@ -1550,13 +1551,21 @@ async function executeExpressionWithWasm(annotated, state, lineOffset = 0) {
 
   const wasmCompileStart = performance.now();
   const wasmBytes = await compileWasmArtifactFromObject(obj, {
-    inputEnvelopePattern: inputValue?.pattern
+    inputEnvelopePattern: inputValue?.pattern,
+    vm: state.engine === "mixedvm" ? "mixedVM" : "kVM"
   });
   const runner = await instantiateWasmArtifact(wasmBytes);
   const wasmCompileMs = performance.now() - wasmCompileStart;
 
   const executeStart = performance.now();
-  const result = runner.executeValue(inputValue);
+  let result;
+  if (state.engine === "mixedvm") {
+    const inputWire = encodeValueToEnvelopedWire(inputValue, inputValue?.pattern);
+    const outputWire = runner.execute(inputWire, { allowFailure: true });
+    result = outputWire === undefined ? undefined : decodeWire(outputWire).value;
+  } else {
+    result = runner.executeValue(inputValue);
+  }
   const executeMs = performance.now() - executeStart;
 
   return { result, wasmCompileMs, executeMs };
@@ -1958,6 +1967,10 @@ async function evaluateCommand(line, state) {
       state.engine = "wasm";
       return ["engine set to wasm"];
     }
+    case "mixedvm": {
+      state.engine = "mixedvm";
+      return ["engine set to mixedvm"];
+    }
     case "ktvm": {
       state.engine = "ktvm";
       return ["engine set to ktvm"];
@@ -2050,7 +2063,7 @@ async function evaluateCommand(line, state) {
 
 function helpText() {
   return [
-    ":engine [wasm|ktvm|js] display or switch evaluation engine",
+    ":engine [wasm|mixedvm|ktvm|js] display or switch evaluation engine",
     ":rel name            show relation definition",
     ":rels                list relation aliases",
     ":pattern name        show named pattern definition (alias :pat)",
@@ -2089,8 +2102,9 @@ function cliUsage() {
   console.log("Usage: k-repl [options]");
   console.log("");
   console.log("Options:");
-  console.log("  --engine=<wasm|ktvm|js>  Select engine: wasm, ktvm, js");
+  console.log("  --engine=<wasm|mixedvm|ktvm|js>  Select engine: wasm, mixedvm, ktvm, js");
   console.log("                           (default: wasm).");
+  console.log("  --mixedvm                Shortcut for --engine=mixedvm.");
   console.log("  --ktvm                   Shortcut for --engine=ktvm.");
   console.log("  --wasm                   Shortcut for --engine=wasm.");
   console.log("  --js                     Shortcut for --engine=js.");
@@ -2203,6 +2217,8 @@ if (isMainEntrypoint()) {
       engine = "js";
     } else if (arg === "--wasm") {
       engine = "wasm";
+    } else if (arg === "--mixedvm") {
+      engine = "mixedvm";
     } else if (arg === "--ktvm") {
       engine = "ktvm";
     } else if (arg.startsWith("--engine=")) {

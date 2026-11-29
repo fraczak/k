@@ -546,12 +546,13 @@ assert.equal(timingState.engine, "js");
 // Verify invalid engine error
 await assert.rejects(
   () => evaluateInput(":engine invalid", timingState),
-  /Invalid engine 'invalid'\. Valid engines: wasm, ktvm, js/
+  /Invalid engine 'invalid'\. Valid engines: wasm, mixedvm, ktvm, js/
 );
 
 // Verify autocompletion for :engine
 completions = completeInput(":engine ", timingState)[0];
 assert(completions.includes(":engine wasm"));
+assert(completions.includes(":engine mixedvm"));
 assert(completions.includes(":engine ktvm"));
 assert(completions.includes(":engine js"));
 

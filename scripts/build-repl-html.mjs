@@ -1713,7 +1713,7 @@ const htmlContent = `<!DOCTYPE html>
       <div class="nav-left">
         <div class="brand">
           <span class="brand-name">k repl</span>
-          <button type="button" id="engine-badge" class="engine-badge" aria-label="wasm-in-process — switch evaluation engine" title="Click to switch engine (wasm/ktvm/js)">wasm-in-process</button>
+          <button type="button" id="engine-badge" class="engine-badge" aria-label="kVM-wasm — switch evaluation engine" title="Click to switch engine (kVM / mixedVM / kTVM / JS)">kVM-wasm</button>
         </div>
         <div class="status-indicator">
           <span id="status-dot" class="status-dot ready"></span>
@@ -1748,6 +1748,7 @@ const htmlContent = `<!DOCTYPE html>
               <option value="expr::rels">:rels (list relations)</option>
               <option value="expr::engine">:engine (show engine)</option>
               <option value="expr::engine wasm">:engine wasm</option>
+              <option value="expr::engine mixedvm">:engine mixedvm</option>
               <option value="expr::engine ktvm">:engine ktvm</option>
               <option value="expr::engine js">:engine js</option>
             </optgroup>
@@ -1962,7 +1963,7 @@ const htmlContent = `<!DOCTYPE html>
           <div class="help-section">
             <h4>REPL Commands</h4>
             <table class="help-table">
-              <tr><td><code>:engine [wasm|ktvm|js]</code></td><td>Display or switch evaluation engine (<code>wasm</code>, <code>ktvm</code>, or <code>js</code>; shortcuts: <code>:wasm</code>, <code>:ktvm</code>, <code>:js</code>)</td></tr>
+              <tr><td><code>:engine [wasm|mixedvm|ktvm|js]</code></td><td>Display or switch evaluation engine (<code>wasm</code> for kVM, <code>mixedvm</code>, <code>ktvm</code>, or <code>js</code>; shortcuts: <code>:wasm</code>, <code>:mixedvm</code>, <code>:ktvm</code>, <code>:js</code>)</td></tr>
               <tr><td><code>:load [--no-alias] &lt;file&gt;</code></td><td>Load a <code>.k</code> source or <code>.klib</code> library into current state (use <code>--no-alias</code> to import by hash only)</td></tr>
               <tr>
                 <td><code>:pattern &lt;name&gt;</code></td>
