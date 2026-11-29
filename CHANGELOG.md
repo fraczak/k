@@ -5,6 +5,17 @@ All notable changes to this project will be documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [9.1.0] — 2026-11-29 — Runtime Improvements and Published kTVM Paper
+
+- Reuse LLVM arena blocks after same-block rollback in kVM, reducing repeated allocation.
+- Forward validated wire for proven kVM WebAssembly identities and validate kTVM
+  WebAssembly input in its existing channel buffer.
+- Document the current kTVM implementation, schema derivatives, prime decomposition,
+  specialization paths, and backend trade-offs in the reviewed compiler paper.
+- Publish [kTVM: A Packed-Wire Execution Model and Compiler for K](https://zenodo.org/records/24653605)
+  and link the preprint, PDF, and LaTeX source from the README.
+- Add reproducible compiler performance baselines and update profiling tools and documentation.
+
 ## [9.0.0] — 2026-11-26 — kTVM Packed-Wire Transducer VM, Wasm & LLVM Backends, and PKIR Removal
 
 - **Breaking Changes (PKIR Removal)**:

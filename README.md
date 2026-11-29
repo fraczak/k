@@ -13,6 +13,12 @@ The [paper on Zenodo](https://zenodo.org/records/23652382) introduces the langua
 Its [LaTeX source](paper/k-paper.tex) and [PDF](paper/k-paper.pdf) are in this
 repository.
 
+The sequel, [kTVM: A Packed-Wire Execution Model and Compiler for K](https://zenodo.org/records/24653605)
+(DOI: [10.5281/zenodo.24653605](https://doi.org/10.5281/zenodo.24653605)),
+describes the packed-wire execution model and compiler. Its
+[LaTeX source](paper/k-transducer-compiler.tex) and
+[PDF](paper/k-transducer-compiler.pdf) are also in this repository.
+
 ## A small example
 
 This relation swaps two fields:
