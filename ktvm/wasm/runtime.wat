@@ -4340,7 +4340,6 @@
     (param $outPtr i32) (param $outCap i32) (param $frameHeader i32)
     (result i32)
     (local $rootSc i32)
-    (local $rawCh i32)
     (local $rootIn i32)
     (local $rootOut i32)
     (local $dpda i32)
@@ -4354,29 +4353,21 @@
     (local.set $rootIn (call $chan_alloc (local.get $rootSc) (global.get $DATA_IN_SCHEMA_ID)))
     (if (i32.ne (global.get $g_error_code) (i32.const 0)) (then (return (global.get $g_error_code))))
 
+    ;; Validate through the input channel cursor, then rewind over the same buffer.
+    (call $bd_load_bytes_at (local.get $rootIn) (local.get $inPtr) (local.get $inBitOff) (local.get $inBitLen))
+    (if (i32.ne (global.get $g_error_code) (i32.const 0)) (then (return (global.get $g_error_code))))
     (if (local.get $validatePad)
       (then
-        ;; Load raw bits + DPDA-copy exact payload + check trailing <8 zero pad bits!
-        (local.set $rawCh (call $chan_alloc (i32.const 0) (global.get $DATA_IN_SCHEMA_ID)))
-        (call $bd_load_bytes_at (local.get $rawCh) (local.get $inPtr) (local.get $inBitOff) (local.get $inBitLen))
-        (if (i32.ne (global.get $g_error_code) (i32.const 0)) (then (return (global.get $g_error_code))))
-        (local.set $dpda (call $dpda_alloc (i32.const 1) (global.get $DATA_IN_SCHEMA_ID) (i32.const 0)))
-        (local.set $res (call $dpda_step_skip_copy (local.get $rawCh) (local.get $rootIn) (local.get $dpda)))
+        (local.set $dpda (call $dpda_alloc (i32.const 0) (global.get $DATA_IN_SCHEMA_ID) (i32.const 0)))
+        (local.set $res (call $dpda_step_skip_copy (local.get $rootIn) (i32.const 0) (local.get $dpda)))
         (call $dpda_free (local.get $dpda))
         (if (i32.ne (local.get $res) (i32.const 0)) (then (return (i32.const -6))))
-        (local.set $rem (i32.load (i32.add (local.get $rawCh) (i32.const 44))))
+        (local.set $rem (i32.load (i32.add (local.get $rootIn) (i32.const 44))))
         (if (i32.ge_s (local.get $rem) (i32.const 8)) (then (return (i32.const -6))))
-        (if (i32.gt_s (local.get $rem) (i32.const 0))
-          (then
-            (if (i32.ne (call $bd_shift_bits (local.get $rawCh) (local.get $rem)) (i32.const 0))
-              (then (return (i32.const -6))))))
-        (call $bd_release (local.get $rawCh))
-      )
-      (else
-        (call $bd_load_bytes_at (local.get $rootIn) (local.get $inPtr) (local.get $inBitOff) (local.get $inBitLen))
-        (if (i32.ne (global.get $g_error_code) (i32.const 0)) (then (return (global.get $g_error_code))))
-      )
-    )
+        (if (i32.ne (call $bd_shift_bits (local.get $rootIn) (local.get $rem)) (i32.const 0))
+          (then (return (i32.const -6))))
+        (i32.store (i32.add (local.get $rootIn) (i32.const 40)) (i32.const 0))
+        (i32.store (i32.add (local.get $rootIn) (i32.const 44)) (i32.sub (local.get $inBitLen) (local.get $rem)))))
     (call $bd_close (local.get $rootIn))
 
     (local.set $rootOut (call $chan_alloc (i32.const 0) (global.get $DATA_OUT_SCHEMA_ID)))

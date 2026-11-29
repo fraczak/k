@@ -550,6 +550,71 @@ function encodeToWire(value, propertyList) {
   return writer.toBuffer();
 }
 
+// Match the exact canonical header and validate the packed payload without
+// constructing a K value. A different header needs the ordinary codec path.
+function makeWireValidator(propertyList) {
+  const pattern = canonicalizePattern(propertyListToPattern(propertyList));
+  const writer = new BitWriter();
+  encodeNode(writer, patternToKValue(patternToPropertyList(pattern)), CORE_PATTERN_PATTERN, 0);
+  const { byteLength, bitCount } = writer;
+  const header = writer.toBuffer();
+  const mask = (0xff << (8 - bitCount)) & 0xff;
+
+  return (buffer) => {
+    if (!Buffer.isBuffer(buffer) || buffer.length < header.length) return false;
+    for (let i = 0; i < byteLength; i++) {
+      if (buffer[i] !== header[i]) return false;
+    }
+    if (bitCount && (buffer[byteLength] & mask) !== header[byteLength]) return false;
+
+    const reader = new BitReader(buffer);
+    reader.byteOffset = byteLength;
+    reader.bitOffset = bitCount;
+    validatePackedPayload(reader, pattern);
+    return true;
+  };
+}
+
+function validatePackedPayload(reader, pattern) {
+  // An active node can recur only after the scan has consumed input.
+  const activeAt = new Float64Array(pattern.nodes.length).fill(-1);
+  const stack = [];
+  let id = 0;
+  for (;;) {
+    const node = pattern.nodes[id];
+    const position = reader.byteOffset * 8 + reader.bitOffset;
+    const previous = activeAt[id];
+    if (previous === position) throw new Error("Non-consuming recursive wire pattern");
+    activeAt[id] = position;
+    const frame = { id, previous, next: 0 };
+    stack.push(frame);
+    if (node.kind === NODE_KIND.CLOSED_UNION) {
+      const ordinal = reader.readBits(node.choiceBits ?? choiceWidth(node.edges.length));
+      if (!node.edges[ordinal]) throw new Error(`Invalid choice ${ordinal} at pattern node ${id}`);
+      frame.next = node.edges.length;
+      id = node.edges[ordinal].target;
+      continue;
+    }
+    if (node.kind !== NODE_KIND.CLOSED_PRODUCT) throw new Error("Expected a closed wire pattern");
+
+    while (stack.length > 0) {
+      const top = stack[stack.length - 1];
+      const edges = pattern.nodes[top.id].edges;
+      if (top.next < edges.length) {
+        id = edges[top.next++].target;
+        break;
+      }
+      activeAt[top.id] = top.previous;
+      stack.pop();
+    }
+    if (stack.length === 0) break;
+  }
+  if ((reader.buffer.length - reader.byteOffset) * 8 - reader.bitOffset >= 8) {
+    throw new Error("Extra trailing bytes after wire payload");
+  }
+  reader.assertZeroPadding();
+}
+
 function readBitsAt(buffer, bitOffset, width) {
   if (width === 0) return 0;
   if ((bitOffset + width - 1) >> 3 >= buffer.length) {
@@ -1005,7 +1070,8 @@ export {
   propertyListToPattern,
   patternToPropertyList,
   choiceWidth,
-  CORE_PATTERN_PROPERTY_LIST
+  CORE_PATTERN_PROPERTY_LIST,
+  makeWireValidator
 };
 export default {
   encodeToWire,

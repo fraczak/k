@@ -16,6 +16,7 @@ import {
   specializeKVM,
   specializeObjectRelations
 } from "@fraczak/k/backend-api.mjs";
+import { makeWireValidator } from "@fraczak/k/codecs/runtime/prefix-codec.mjs";
 import { intersectPropertyListPatterns } from "@fraczak/k/codecs/runtime/codec.mjs";
 import { propertyListToFilter } from "@fraczak/k/codecs/runtime/show-value.mjs";
 import { parse } from "@fraczak/k/index.mjs";
@@ -288,6 +289,7 @@ function compileModule(mainRelName, defs) {
   const queue = [mainRelName];
   const wats = [];
   const nameMap = cleanFunctionNameMap(Object.keys(defs.rels));
+  let entryBody;
 
   while (queue.length > 0) {
     const name = queue.shift();
@@ -300,6 +302,7 @@ function compileModule(mainRelName, defs) {
     }
 
     const kvmFunc = lowerToKVM(relDef, name);
+    if (name === mainRelName) entryBody = kvmFunc.body;
     kvmFunc.typePatternGraph = relDef.typePatternGraph;
     scanCalls(kvmFunc.body, compiled, queue);
 
@@ -312,6 +315,7 @@ function compileModule(mainRelName, defs) {
   return {
     wat: wats.join("\n\n"),
     relationNames: [...compiled],
+    entryBody,
     entryName: nameMap.get(mainRelName) || cleanName(mainRelName)
   };
 }
@@ -413,6 +417,27 @@ function isMonomorphicPattern(pattern) {
     pattern.every(([kind]) => kind === "closed-product" || kind === "closed-union");
 }
 
+function sameClosedPattern(inputPattern, outputPattern) {
+  return isMonomorphicPattern(inputPattern) &&
+    JSON.stringify(inputPattern) === JSON.stringify(outputPattern);
+}
+
+// Prove a straight-line return of the original input. Every guard must be
+// implied by the contract that will be checked at the wire boundary.
+function isWireIdentity(body, inputPattern, outputPattern) {
+  if (!sameClosedPattern(inputPattern, outputPattern) || !body?.length) return false;
+  const contract = JSON.stringify(inputPattern);
+  let input = "%in";
+  for (const inst of body.slice(0, -1)) {
+    if (inst.src !== input || !inst.dest) return false;
+    if (inst.op !== "id" &&
+        !(inst.op === "guard_pattern" && JSON.stringify(inst.pattern) === contract)) return false;
+    input = inst.dest;
+  }
+  const last = body[body.length - 1];
+  return last.op === "return" && last.src === input;
+}
+
 function classifyTyping(inputPattern, outputPattern, status = "unknown", mode = "generic") {
   const input = isMonomorphicPattern(inputPattern) ? "monomorphic" : "polymorphic";
   const output = isMonomorphicPattern(outputPattern) ? "monomorphic" : "polymorphic";
@@ -481,7 +506,7 @@ async function compileWasmArtifactFromDefs(
     throw new Error(`No main relation (${mainRelName}) defined in script`);
   }
 
-  const { wat: moduleWatBody, relationNames, entryName } = compileModule(
+  const { wat: moduleWatBody, relationNames, entryName, entryBody } = compileModule(
     mainRelName,
     defs
   );
@@ -497,6 +522,7 @@ async function compileWasmArtifactFromDefs(
     entry: entryName || cleanName(mainRelName),
     inputPattern,
     outputPattern,
+    ...(isWireIdentity(entryBody, inputPattern, outputPattern) && { wireIdentity: true }),
     typing: classifyTyping(
       inputPattern,
       outputPattern,
@@ -566,6 +592,7 @@ async function compileWasmArtifactFromKVM(kvmInput, options = {}) {
     relation,
     inputPattern: mainFunc.inputPattern,
     outputPattern: mainFunc.outputPattern,
+    ...(isWireIdentity(mainFunc.body, mainFunc.inputPattern, mainFunc.outputPattern) && { wireIdentity: true }),
     typing: classifyTyping(
       mainFunc.inputPattern,
       mainFunc.outputPattern,
@@ -957,9 +984,31 @@ async function instantiateWasmArtifact(wasmBuffer) {
   const tags = createTagRegistry(metadata.tags);
   const inputPattern = propertyListToPattern(metadata.inputPattern);
   const outputPattern = propertyListToPattern(metadata.outputPattern);
+  const validateIdentityWire = metadata.wireIdentity === true &&
+    sameClosedPattern(metadata.inputPattern, metadata.outputPattern)
+    ? makeWireValidator(metadata.outputPattern)
+    : null;
 
   function execute(inputBuffer, options = {}) {
     const t0 = process.hrtime.bigint();
+    if (validateIdentityWire?.(inputBuffer)) {
+      const validated = process.hrtime.bigint();
+      const outputWire = Buffer.from(inputBuffer);
+      if (!options.trace) return outputWire;
+      const done = process.hrtime.bigint();
+      return {
+        outputWire,
+        trace: {
+          decodeNs: Number(validated - t0),
+          flatInNs: 0,
+          evalNs: 0,
+          flatOutNs: 0,
+          encodeNs: Number(done - validated),
+          totalNs: Number(done - t0)
+        }
+      };
+    }
+
     const { pattern: valuePattern, value } = decodeWire(inputBuffer);
     if (!isMonomorphicPattern(metadata.inputPattern)) {
       validateInputEnvelope(metadata.inputPattern, valuePattern);

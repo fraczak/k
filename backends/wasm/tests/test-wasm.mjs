@@ -141,9 +141,14 @@ console.log("==> Running Compiler Scaffolding Tests (id, fail, return)");
   console.log("Compiler Scaffolding tests passed successfully!");
 }
 
-import { annotate, objectToKVMArtifact } from "@fraczak/k/backend-api.mjs";
+import { annotate, encodeToWire, objectToKVMArtifact } from "@fraczak/k/backend-api.mjs";
 import { compileObjectBuffer, decodeObject } from "@fraczak/k/object.mjs";
-import { compileWasmArtifactFromKVM, metadataFromModule } from "../src/wasm.mjs";
+import {
+  compileWasmArtifact,
+  compileWasmArtifactFromKVM,
+  instantiateWasmArtifact,
+  metadataFromModule
+} from "../src/wasm.mjs";
 import { getTagId } from "../src/kvm2wasm.mjs";
 
 console.log("==> Running Wrapped kVM Artifact Test");
@@ -160,6 +165,40 @@ console.log("==> Running Wrapped kVM Artifact Test");
   assert(!("instanceKey" in metadata));
   assert.deepEqual(metadata.inputPattern, artifact.inputPattern);
   assert.deepEqual(metadata.outputPattern, artifact.outputPattern);
+  assert.equal(metadata.wireIdentity, true);
+}
+
+console.log("==> Running Validated Wire Identity Tests");
+{
+  const source = "?<{} a, {} b, {} c> ()";
+  const runner = await instantiateWasmArtifact(await compileWasmArtifact(source));
+  assert.equal(runner.metadata.wireIdentity, true);
+  const value = Value.variant("b", Value.product({}));
+  const frame = encodeToWire(value, runner.metadata.inputPattern);
+  const mark = runner.exports.arena_mark();
+  const { outputWire, trace } = runner.execute(frame, { trace: true });
+  assert.deepEqual(outputWire, frame);
+  assert.equal(trace.flatInNs, 0);
+  assert.equal(trace.evalNs, 0);
+  assert.equal(trace.flatOutNs, 0);
+  assert.equal(runner.exports.arena_mark(), mark);
+  assert.equal(runner.executeValue(value).tag, "b");
+
+  const differentHeader = encodeToWire(value);
+  assert.notDeepEqual(differentHeader, frame);
+  assert.deepEqual(runner.execute(differentHeader), frame);
+  assert.throws(() => runner.execute(Buffer.concat([frame, Buffer.alloc(1)])), /trailing bytes/);
+
+  const invalidChoice = Buffer.from(frame);
+  const otherTag = encodeToWire(Value.variant("c", Value.product({})), runner.metadata.inputPattern);
+  for (let i = 0; i < frame.length; i++) invalidChoice[i] |= otherTag[i];
+  assert.throws(() => runner.execute(invalidChoice), /Invalid choice/);
+
+  const changesValue = await instantiateWasmArtifact(
+    await compileWasmArtifact("?<{} a, {} b, {} c> < /a |b, /b |c, /c |a >")
+  );
+  assert.equal(changesValue.metadata.wireIdentity, undefined);
+  assert.notDeepEqual(changesValue.execute(frame), frame);
 }
 
 console.log("==> Running Product Operations Integration Tests");

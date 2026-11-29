@@ -27,7 +27,6 @@ const K_RT_BLOCKS_OFFSET = 0;
 const K_RT_UNIT_CACHE_OFFSET = 8;
 const K_RT_BIT0_CACHE_OFFSET = 16;
 const K_RT_BIT1_CACHE_OFFSET = 24;
-const K_RT_HAS_REUSABLE_BLOCKS_OFFSET = 32;
 const K_ARENA_BLOCK_USED_OFFSET = 8;
 
 function alignArenaSize(size) {
@@ -303,7 +302,6 @@ function lowerRtRewind(ctx, mark) {
   storePtrAt(ctx, "%rt", K_RT_UNIT_CACHE_OFFSET, "null");
   storePtrAt(ctx, "%rt", K_RT_BIT0_CACHE_OFFSET, "null");
   storePtrAt(ctx, "%rt", K_RT_BIT1_CACHE_OFFSET, "null");
-  storeI32At(ctx, "%rt", K_RT_HAS_REUSABLE_BLOCKS_OFFSET, 0);
   ctx.lines.push(`  br label %${doneBlock}`);
 
   ctx.lines.push(`${slowBlock}:`);

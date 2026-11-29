@@ -294,6 +294,9 @@ await test("Wasm enforces maxSteps & maxBitDequeBytes quotas and rejects malform
   // Truncated payload rejected cleanly
   const truncated = bigWire.subarray(0, bigWire.length - 4);
   assert.throws(() => runner.executeWire(truncated), /Malformed k-wire/);
+  assert.throws(() => runner.executeWire(Buffer.concat([bigWire, Buffer.alloc(1)])), /Malformed k-wire/);
+  const expected = executeKTVMWire(artifact.ktvmModule, bigWire, { entry: artifact.entry, validate: false });
+  assert.deepEqual(Buffer.from(runner.executeWire(bigWire).wire), Buffer.from(expected.wire));
 });
 
 await test("Wasm spec: local mismatch rollback + upstream failure abort + after %tok sequential settlement", async () => {

@@ -228,6 +228,8 @@ assert.match(unionLLVM, /call %k_result @k_union_arm_1\(ptr %rt, ptr %input\)/);
 assert.match(unionLLVM, /load ptr, ptr %mark_block_slot\d+/);
 assert.match(unionLLVM, /%rewind_fast_ok\d+ = and i1 %rewind_has_mark\d+, %rewind_same_block\d+/);
 assert.match(unionLLVM, /call void @k_rt_rewind\(ptr %rt, %k_rt_mark %mark\d+\)/);
+// A fast rewind keeps older free blocks available for subsequent allocations.
+assert.doesNotMatch(unionLLVM, /getelementptr i8, ptr %rt, i64 32/);
 
 const nestedUnionObject = decodeObject(compileObjectBuffer("{ < /x |left, /y |right > z }", { source: "llvm-nested-union.k" }));
 const { llvm: nestedUnionLLVM } = compileObjectToLLVM(nestedUnionObject, {

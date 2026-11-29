@@ -74,6 +74,7 @@ A module contains the reachable functions, the arena runtime from
 | `abi` | `"arena-v1"` |
 | `entry` | Exported function called by the runner |
 | `inputPattern` / `outputPattern` | Patterns used by the arena adapters |
+| `wireIdentity` | Optional compiler proof that the entry returns its input under one closed contract |
 | `tags` | Statically known variant tags and their IDs |
 
 The entry ABI is `(input_pointer i32) -> (output_pointer i32, ok i32)`.
@@ -90,6 +91,10 @@ on the original relation graph. Use one-step compilation when an input-specific
 contract is needed.
 
 ## Limits and implementation
+
+The wire runner can forward the bytes for a proven identity after validating
+the complete payload and matching the canonical header. This path skips arena
+conversion. Frames with other headers go through the normal adapter.
 
 A `.wasm` file still needs a host that understands the arena ABI and metadata.
 The CLI host is Node.js; the browser REPL bundles its own in-process adapter.
