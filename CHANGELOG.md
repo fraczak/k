@@ -5,6 +5,13 @@ All notable changes to this project will be documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [9.1.1] — 2026-11-29 — LLVM Runtime and Wire Fixes
+
+- Keep retained values valid when the LLVM kVM tail-call compaction arena grows.
+- Report native kVM failures on stderr and give codec users a clear error when
+  stdin contains no k-wire data.
+- Fix k-wire bit reads at offsets of 2³¹ bits and above.
+
 ## [9.1.0] — 2026-11-29 — Runtime Improvements and Published kTVM Paper
 
 - Reuse LLVM arena blocks after same-block rollback in kVM, reducing repeated allocation.
