@@ -88,7 +88,10 @@ static void *rt_alloc(k_rt *rt, size_t size) {
     if (block == NULL) {
       size_t capacity = size > K_ARENA_BLOCK_SIZE ? size : K_ARENA_BLOCK_SIZE;
       block = malloc(sizeof(k_arena_block) + capacity);
-      if (block == NULL) abort();
+      if (block == NULL) {
+        fprintf(stderr, "kVM: could not allocate a %zu-byte arena block\n", capacity);
+        abort();
+      }
       block->next = rt->blocks;
       block->used = 0;
       block->capacity = capacity;
@@ -222,45 +225,13 @@ void k_rt_rewind(k_rt *rt, k_rt_checkpoint mark) {
   rt->has_reusable_blocks = has_reusable;
 }
 
-typedef struct {
-  size_t *offsets;
-  size_t count;
-  size_t capacity;
-} k_fixup_list;
-
-static void fixup_add(k_fixup_list *list, size_t offset) {
-  if (list->count == list->capacity) {
-    size_t new_cap = list->capacity == 0 ? 1024 : list->capacity * 2;
-    size_t *new_offsets = (size_t *)realloc(list->offsets, new_cap * sizeof(size_t));
-    if (new_offsets == NULL) abort();
-    list->offsets = new_offsets;
-    list->capacity = new_cap;
-  }
-  list->offsets[list->count++] = offset;
-}
-
 static int is_after_mark(k_rt *rt, const void *ptr, k_rt_checkpoint mark) {
   if (rt == NULL || ptr == NULL) return 0;
-  const unsigned char *p = (const unsigned char *)ptr;
-  k_arena_block *mb = (k_arena_block *)mark.block;
-  if (mb == NULL) {
-    for (k_arena_block *b = rt->blocks; b != NULL; b = b->next) {
-      if (p >= b->data && p < b->data + b->capacity) {
-        return 1;
-      }
-    }
-    return 0;
-  }
-  if (rt->blocks == mb) {
-    return (p >= mb->data + mark.used && p < mb->data + mb->capacity);
-  }
+  const uintptr_t p = (uintptr_t)ptr;
   for (k_arena_block *b = rt->blocks; b != NULL; b = b->next) {
-    if (b == mb) {
-      return (p >= b->data + mark.used && p < b->data + b->capacity);
-    }
-    if (p >= b->data && p < b->data + b->capacity) {
-      return 1;
-    }
+    const size_t start = b == mark.block ? mark.used : 0;
+    if (p >= (uintptr_t)(b->data + start) && p < (uintptr_t)(b->data + b->capacity)) return 1;
+    if (b == mark.block) break;
   }
   return 0;
 }
@@ -290,235 +261,65 @@ static size_t bytes_since_mark(k_rt *rt, k_rt_checkpoint mark) {
   return total;
 }
 
-static void *staging_alloc(unsigned char **staging_ptr, size_t *used, size_t *capacity, size_t size, k_fixup_list *fixups) {
-  size = align_size(size == 0 ? 1 : size);
-  if (*used + size > *capacity) {
-    size_t old_cap = *capacity;
-    size_t new_cap = (old_cap + size) * 2;
-    unsigned char *old_buf = *staging_ptr;
-    unsigned char *new_buf = (unsigned char *)realloc(old_buf, new_cap);
-    if (new_buf == NULL) abort();
-    if (new_buf != old_buf) {
-      ptrdiff_t realloc_diff = new_buf - old_buf;
-      for (size_t i = 0; i < fixups->count; i++) {
-        size_t off = fixups->offsets[i];
-        unsigned char **p = (unsigned char **)(new_buf + off);
-        *p += realloc_diff;
-      }
-    }
-    *staging_ptr = new_buf;
-    *capacity = new_cap;
-  }
-  void *p = *staging_ptr + *used;
-  *used += size;
-  return p;
-}
-
-static k_value *copy_value(k_rt *rt, k_value *root, unsigned char **staging_ptr, size_t *staging_used, size_t *staging_cap, k_fixup_list *fixups, k_rt_checkpoint mark) {
-  if (root == NULL || !is_after_mark(rt, root, mark)) {
-    return root;
-  }
-  if ((int)root->kind == K_VALUE_FORWARDED) {
-    return root->as.variant.payload;
-  }
+/* The staging arena grows by adding blocks. Forwarding pointers and
+ * addresses into already copied values remain valid as it grows. */
+static k_value *copy_value(k_rt *rt, k_value *root, k_rt *staging, k_rt_checkpoint mark) {
+  if (!is_after_mark(rt, root, mark)) return root;
+  if (root->kind == K_VALUE_FORWARDED) return root->as.variant.payload;
 
   if (root->kind == K_VALUE_VARIANT) {
-    k_value *first_staged = NULL;
-    k_value *prev_staged = NULL;
+    k_value *result = NULL;
+    k_value **link = &result;
     k_value *curr = root;
+    // Copy consecutive variants without using a C stack frame for every tag.
+    while (is_after_mark(rt, curr, mark) && curr->kind == K_VALUE_VARIANT) {
+      k_value *copy = rt_alloc(staging, sizeof(*copy));
+      *copy = *curr;
+      const char *tag = curr->as.variant.tag;
+      size_t length = curr->as.variant.tag_length;
+      if (is_after_mark(rt, tag, mark)) copy->as.variant.tag = rt_memdup_text(staging, tag, length);
 
-    while (curr != NULL) {
-      if (!is_after_mark(rt, curr, mark)) {
-        if (prev_staged != NULL) {
-          prev_staged->as.variant.payload = curr;
-        }
-        if (first_staged == NULL) {
-          first_staged = curr;
-        }
-        break;
+      size_t raw_size = 0;
+      if (tag != NULL) {
+        if (bytes_equal(tag, length, "Float64", 7)) raw_size = sizeof(double);
+        else if (bytes_equal(tag, length, "Int32", 5)) raw_size = sizeof(int32_t);
       }
-
-      if ((int)curr->kind == K_VALUE_FORWARDED) {
-        k_value *staged_target = curr->as.variant.payload;
-        if (prev_staged != NULL) {
-          prev_staged->as.variant.payload = staged_target;
-          fixup_add(fixups, (unsigned char *)&prev_staged->as.variant.payload - *staging_ptr);
+      k_value *payload = curr->as.variant.payload;
+      *link = copy;
+      curr->kind = K_VALUE_FORWARDED;
+      curr->as.variant.payload = copy;
+      if (raw_size) {
+        if (is_after_mark(rt, payload, mark)) {
+          void *raw = rt_alloc(staging, raw_size);
+          memcpy(raw, payload, raw_size);
+          copy->as.variant.payload = raw;
         }
-        if (first_staged == NULL) {
-          first_staged = staged_target;
-        }
-        break;
+        return result;
       }
-
-      if (curr->as.variant.tag != NULL) {
-        if (bytes_equal(curr->as.variant.tag, curr->as.variant.tag_length, "Float64", 7)) {
-          k_value *staged_v = (k_value *)staging_alloc(staging_ptr, staging_used, staging_cap, sizeof(k_value), fixups);
-          staged_v->kind = K_VALUE_VARIANT;
-          staged_v->rt = rt;
-          staged_v->as.variant.tag = curr->as.variant.tag;
-          staged_v->as.variant.tag_length = curr->as.variant.tag_length;
-          staged_v->as.variant.payload = NULL;
-
-          if (is_after_mark(rt, curr->as.variant.tag, mark)) {
-            char *staged_tag = (char *)staging_alloc(staging_ptr, staging_used, staging_cap, curr->as.variant.tag_length + 1, fixups);
-            memcpy(staged_tag, curr->as.variant.tag, curr->as.variant.tag_length);
-            staged_tag[curr->as.variant.tag_length] = 0;
-            staged_v->as.variant.tag = staged_tag;
-            fixup_add(fixups, (unsigned char *)&staged_v->as.variant.tag - *staging_ptr);
-          }
-
-          if (curr->as.variant.payload != NULL && is_after_mark(rt, curr->as.variant.payload, mark)) {
-            void *raw = staging_alloc(staging_ptr, staging_used, staging_cap, sizeof(double), fixups);
-            memcpy(raw, curr->as.variant.payload, sizeof(double));
-            staged_v->as.variant.payload = (k_value *)raw;
-            fixup_add(fixups, (unsigned char *)&staged_v->as.variant.payload - *staging_ptr);
-          } else {
-            staged_v->as.variant.payload = curr->as.variant.payload;
-          }
-
-          if (prev_staged != NULL) {
-            prev_staged->as.variant.payload = staged_v;
-            fixup_add(fixups, (unsigned char *)&prev_staged->as.variant.payload - *staging_ptr);
-          }
-          if (first_staged == NULL) {
-            first_staged = staged_v;
-          }
-          curr->kind = (k_value_kind)K_VALUE_FORWARDED;
-          curr->as.variant.payload = staged_v;
-          break;
-        }
-
-        if (bytes_equal(curr->as.variant.tag, curr->as.variant.tag_length, "Int32", 5)) {
-          k_value *staged_v = (k_value *)staging_alloc(staging_ptr, staging_used, staging_cap, sizeof(k_value), fixups);
-          staged_v->kind = K_VALUE_VARIANT;
-          staged_v->rt = rt;
-          staged_v->as.variant.tag = curr->as.variant.tag;
-          staged_v->as.variant.tag_length = curr->as.variant.tag_length;
-          staged_v->as.variant.payload = NULL;
-
-          if (is_after_mark(rt, curr->as.variant.tag, mark)) {
-            char *staged_tag = (char *)staging_alloc(staging_ptr, staging_used, staging_cap, curr->as.variant.tag_length + 1, fixups);
-            memcpy(staged_tag, curr->as.variant.tag, curr->as.variant.tag_length);
-            staged_tag[curr->as.variant.tag_length] = 0;
-            staged_v->as.variant.tag = staged_tag;
-            fixup_add(fixups, (unsigned char *)&staged_v->as.variant.tag - *staging_ptr);
-          }
-
-          if (curr->as.variant.payload != NULL && is_after_mark(rt, curr->as.variant.payload, mark)) {
-            void *raw = staging_alloc(staging_ptr, staging_used, staging_cap, sizeof(int32_t), fixups);
-            memcpy(raw, curr->as.variant.payload, sizeof(int32_t));
-            staged_v->as.variant.payload = (k_value *)raw;
-            fixup_add(fixups, (unsigned char *)&staged_v->as.variant.payload - *staging_ptr);
-          } else {
-            staged_v->as.variant.payload = curr->as.variant.payload;
-          }
-
-          if (prev_staged != NULL) {
-            prev_staged->as.variant.payload = staged_v;
-            fixup_add(fixups, (unsigned char *)&prev_staged->as.variant.payload - *staging_ptr);
-          }
-          if (first_staged == NULL) {
-            first_staged = staged_v;
-          }
-          curr->kind = (k_value_kind)K_VALUE_FORWARDED;
-          curr->as.variant.payload = staged_v;
-          break;
-        }
-      }
-
-      if (curr->kind != K_VALUE_VARIANT) {
-        k_value *staged_child = copy_value(rt, curr, staging_ptr, staging_used, staging_cap, fixups, mark);
-        if (prev_staged != NULL) {
-          prev_staged->as.variant.payload = staged_child;
-          if (staged_child != NULL && (unsigned char *)staged_child >= *staging_ptr && (unsigned char *)staged_child < *staging_ptr + *staging_used) {
-            fixup_add(fixups, (unsigned char *)&prev_staged->as.variant.payload - *staging_ptr);
-          }
-        }
-        if (first_staged == NULL) {
-          first_staged = staged_child;
-        }
-        break;
-      }
-
-      k_value *staged_v = (k_value *)staging_alloc(staging_ptr, staging_used, staging_cap, sizeof(k_value), fixups);
-      staged_v->kind = K_VALUE_VARIANT;
-      staged_v->rt = rt;
-      staged_v->as.variant.tag = curr->as.variant.tag;
-      staged_v->as.variant.tag_length = curr->as.variant.tag_length;
-      staged_v->as.variant.payload = NULL;
-
-      if (curr->as.variant.tag != NULL && is_after_mark(rt, curr->as.variant.tag, mark)) {
-        char *staged_tag = (char *)staging_alloc(staging_ptr, staging_used, staging_cap, curr->as.variant.tag_length + 1, fixups);
-        memcpy(staged_tag, curr->as.variant.tag, curr->as.variant.tag_length);
-        staged_tag[curr->as.variant.tag_length] = 0;
-        staged_v->as.variant.tag = staged_tag;
-        fixup_add(fixups, (unsigned char *)&staged_v->as.variant.tag - *staging_ptr);
-      }
-
-      if (prev_staged != NULL) {
-        prev_staged->as.variant.payload = staged_v;
-        fixup_add(fixups, (unsigned char *)&prev_staged->as.variant.payload - *staging_ptr);
-      }
-      if (first_staged == NULL) {
-        first_staged = staged_v;
-      }
-
-      k_value *next = curr->as.variant.payload;
-      curr->kind = (k_value_kind)K_VALUE_FORWARDED;
-      curr->as.variant.payload = staged_v;
-
-      prev_staged = staged_v;
-      curr = next;
+      curr = payload;
+      link = &copy->as.variant.payload;
     }
-
-    return first_staged;
+    *link = copy_value(rt, curr, staging, mark);
+    return result;
   }
 
-  size_t header_size = align_size(sizeof(k_value));
-  size_t fields_size = root->as.product.count * sizeof(k_field);
-  size_t total_size = header_size + fields_size;
-
-  k_value *staged_p = (k_value *)staging_alloc(staging_ptr, staging_used, staging_cap, total_size, fixups);
-  staged_p->kind = root->kind;
-  staged_p->rt = rt;
-  staged_p->as.product.count = root->as.product.count;
-  staged_p->as.product.capacity = root->as.product.count;
-
-  if (root->as.product.count > 0) {
-    k_field *staged_fields = (k_field *)((unsigned char *)staged_p + header_size);
-    staged_p->as.product.fields = staged_fields;
-    fixup_add(fixups, (unsigned char *)&staged_p->as.product.fields - *staging_ptr);
-
-    k_field *old_fields = root->as.product.fields;
-    size_t count = root->as.product.count;
-
-    root->kind = (k_value_kind)K_VALUE_FORWARDED;
-    root->as.variant.payload = staged_p;
-
-    for (size_t i = 0; i < count; i++) {
-      staged_fields[i].label_length = old_fields[i].label_length;
-      staged_fields[i].label = old_fields[i].label;
-      if (old_fields[i].label != NULL && is_after_mark(rt, old_fields[i].label, mark)) {
-        char *staged_label = (char *)staging_alloc(staging_ptr, staging_used, staging_cap, old_fields[i].label_length + 1, fixups);
-        memcpy(staged_label, old_fields[i].label, old_fields[i].label_length);
-        staged_label[old_fields[i].label_length] = 0;
-        staged_fields[i].label = staged_label;
-        fixup_add(fixups, (unsigned char *)&staged_fields[i].label - *staging_ptr);
-      }
-
-      k_value *child = copy_value(rt, old_fields[i].value, staging_ptr, staging_used, staging_cap, fixups, mark);
-      staged_fields[i].value = child;
-      if (child != NULL && (unsigned char *)child >= *staging_ptr && (unsigned char *)child < *staging_ptr + *staging_used) {
-        fixup_add(fixups, (unsigned char *)&staged_fields[i].value - *staging_ptr);
-      }
+  const size_t count = root->as.product.count;
+  const k_field *fields = root->as.product.fields;
+  k_value *copy = alloc_product_value(staging, count);
+  copy->rt = rt;
+  copy->kind = root->kind;
+  copy->as.product.count = count;
+  root->kind = K_VALUE_FORWARDED;
+  root->as.variant.payload = copy;
+  for (size_t i = 0; i < count; i++) {
+    k_field *field = &copy->as.product.fields[i];
+    *field = fields[i];
+    if (is_after_mark(rt, field->label, mark)) {
+      field->label = rt_memdup_text(staging, field->label, field->label_length);
     }
-  } else {
-    staged_p->as.product.fields = NULL;
-    root->kind = (k_value_kind)K_VALUE_FORWARDED;
-    root->as.variant.payload = staged_p;
+    field->value = copy_value(rt, field->value, staging, mark);
   }
-
-  return staged_p;
+  return copy;
 }
 
 static void rt_rewind_and_free(k_rt *rt, k_rt_checkpoint mark) {
@@ -567,46 +368,17 @@ k_value *k_rt_compact(k_rt *rt, k_value *root, k_rt_tail_mark *tm) {
     return root;
   }
 
-  size_t staging_cap = bytes + 65536;
-  unsigned char *staging = (unsigned char *)malloc(staging_cap);
-  if (staging == NULL) abort();
-  size_t staging_used = 0;
-
-  k_fixup_list fixups = {NULL, 0, 0};
-
-  k_value *staged_root = copy_value(rt, root, &staging, &staging_used, &staging_cap, &fixups, tm->base_mark);
+  k_rt staging = {0};
+  k_value *new_root = copy_value(rt, root, &staging, tm->base_mark);
 
   rt_rewind_and_free(rt, tm->base_mark);
 
-  if (staging_used == 0) {
-    free(staging);
-    if (fixups.offsets != NULL) free(fixups.offsets);
-    tm->last_mark = tm->base_mark;
-    return staged_root;
-  }
-
-  void *arena_dest = rt_alloc(rt, staging_used);
-  if (arena_dest == NULL) abort();
-
-  ptrdiff_t diff = (unsigned char *)arena_dest - staging;
-
-  for (size_t i = 0; i < fixups.count; i++) {
-    size_t off = fixups.offsets[i];
-    unsigned char **p = (unsigned char **)(staging + off);
-    *p += diff;
-  }
-
-  memcpy(arena_dest, staging, staging_used);
-
-  k_value *new_root = (staged_root != NULL && (unsigned char *)staged_root >= staging && (unsigned char *)staged_root < staging + staging_used)
-    ? (k_value *)((unsigned char *)staged_root + diff)
-    : staged_root;
-
-  free(staging);
-  if (fixups.offsets != NULL) free(fixups.offsets);
-
+  // Keep the copied values at their existing addresses after adopting the blocks.
+  k_arena_block **old_head = &staging.blocks;
+  while (*old_head != NULL) old_head = &(*old_head)->next;
+  *old_head = rt->blocks;
+  rt->blocks = staging.blocks;
   tm->last_mark = k_rt_mark(rt);
-
   return new_root;
 }
 

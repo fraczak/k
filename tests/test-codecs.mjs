@@ -13,6 +13,7 @@ import * as Utf8Codec from "../codecs/utf8.mjs";
 import * as Utf16Codec from "../codecs/utf16.mjs";
 import * as IeeeCodec from "../codecs/ieee.mjs";
 import * as UnitCodec from "../codecs/unit.mjs";
+import { readBitsAt } from "../codecs/runtime/prefix-codec.mjs";
 import {
   valueToK,
   valueWithEnvelopeToK
@@ -212,6 +213,13 @@ console.log("6. Verifying pattern derivation via k type system (patternFromFilte
 console.log("7. Verifying lazy prefix-free wire decoding...");
 {
   assert.equal(typeof SDK.decodeWireLazy, "function");
+
+  // Exercise large bit offsets without allocating a 256 MiB buffer.
+  const byte = 2 ** 28;
+  const sparseWire = { length: byte + 2, [byte]: 0b10000001, [byte + 1]: 0b10000000 };
+  assert.equal(readBitsAt(sparseWire, byte * 8, 1), 1);
+  assert.equal(readBitsAt(sparseWire, byte * 8 + 7, 3), 0b110);
+  assert.throws(() => readBitsAt(sparseWire, sparseWire.length * 8, 1), /Unexpected end of bitstream/);
 
   // Lazy decoding should instantiate root in sub-millisecond time
   const sampleStr = "a".repeat(20000);

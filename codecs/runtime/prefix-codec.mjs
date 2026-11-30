@@ -617,16 +617,16 @@ function validatePackedPayload(reader, pattern) {
 
 function readBitsAt(buffer, bitOffset, width) {
   if (width === 0) return 0;
-  if ((bitOffset + width - 1) >> 3 >= buffer.length) {
+  if (Math.floor((bitOffset + width - 1) / 8) >= buffer.length) {
     throw new Error("Unexpected end of bitstream");
   }
   if (width === 1) {
-    return (buffer[bitOffset >> 3] >> (7 - (bitOffset & 7))) & 1;
+    return (buffer[Math.floor(bitOffset / 8)] >> (7 - (bitOffset & 7))) & 1;
   }
   let v = 0;
   for (let i = 0; i < width; i++) {
     const pos = bitOffset + i;
-    v = (v << 1) | ((buffer[pos >> 3] >> (7 - (pos & 7))) & 1);
+    v = (v << 1) | ((buffer[Math.floor(pos / 8)] >> (7 - (pos & 7))) & 1);
   }
   return v;
 }

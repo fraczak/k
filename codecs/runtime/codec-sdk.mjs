@@ -84,6 +84,7 @@ function runCodecCLI(metaUrl, codec) {
       stdout.write(wire);
     } else {
       const buf = await readAll(stdin);
+      if (buf.length === 0) throw new Error("No k-wire input received on stdin");
       const { value } = decodeWire(buf);
       const output = codec.print(value);
       if (Buffer.isBuffer(output) || codec.addNewline === false) {

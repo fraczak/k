@@ -97,6 +97,10 @@ k_result k_main(k_rt *rt, k_value *input);
 Unsupported operations must produce diagnostics rather than silently change
 semantics. Backend coverage and artifact formats remain experimental.
 
+Native executables report failures on stderr. Use `set -o pipefail` in Bash
+to preserve a failing pipeline status when the executable is followed by a
+codec.
+
 ## Verification and profiling
 
 From the repository root:

@@ -9,6 +9,9 @@ command -v clang >/dev/null || {
   exit 1
 }
 
+clang -Iruntime runtime/krt.c tests/compaction-driver.c -o "$TMP_DIR/compaction"
+"$TMP_DIR/compaction"
+
 node ../../objects/compile.mjs '()' "$TMP_DIR/id.ko"
 node ./bin/k-llvm-compile.mjs "$TMP_DIR/id.ko" "$TMP_DIR/id.ll"
 grep -q '@k_llvm_metadata' "$TMP_DIR/id.ll"
@@ -128,6 +131,21 @@ printf '987654321' \
   | "$TMP_DIR/square-exe" \
   | node ../../codecs/int.mjs --print \
   | grep -qx '975461057789971041'
+
+input_pattern='[["closed-union",[["a",1],["b",1]]],["closed-product",[]]]'
+printf '"b"\n' | node ../../codecs/k-parse.mjs --input-type '?<{} a, {} b>' > "$TMP_DIR/b.wire"
+node ./bin/k-llvm-build.mjs --input-pattern "$input_pattern" -o "$TMP_DIR/require-a" '/a'
+if "$TMP_DIR/require-a" < "$TMP_DIR/b.wire" > "$TMP_DIR/failed.wire" 2> "$TMP_DIR/failed.err"; then
+  exit 1
+else
+  test "$?" -eq 3
+fi
+test ! -s "$TMP_DIR/failed.wire"
+grep -Fq 'kVM: evaluation failed' "$TMP_DIR/failed.err"
+if node ../../codecs/int.mjs --print < "$TMP_DIR/failed.wire" 2> "$TMP_DIR/failed.err"; then
+  exit 1
+fi
+grep -Fq 'No k-wire input received on stdin' "$TMP_DIR/failed.err"
 
 printf '{"x":"left","y":"right"}' \
   | node ../../codecs/k-parse.mjs \
