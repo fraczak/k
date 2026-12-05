@@ -4,7 +4,7 @@
 import fs from "node:fs";
 import { argv, stdin, stdout } from "node:process";
 import k from "./index.mjs";
-import { resolveReplEngine } from "./repl-engines.mjs";
+import { resolveEngine } from "./repl-engines.mjs";
 import {
   decodeWire,
   encodeToWire
@@ -97,7 +97,7 @@ function parseArguments(args) {
       engine = "uvm-wasm";
     } else if (flag === "--engine" || flag.startsWith("--engine=")) {
       const name = flag === "--engine" ? args.shift() ?? "" : flag.slice("--engine=".length);
-      engine = resolveReplEngine(name, ENGINES);
+      engine = resolveEngine(name, ENGINES);
     } else {
       args.unshift(flag);
       break;

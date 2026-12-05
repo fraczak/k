@@ -3,8 +3,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { createRequire } from "node:module";
+import { gzipSync } from "node:zlib";
 import * as esbuild from "esbuild";
 import { DEFAULT_REPL_ENGINE, REPL_ENGINES } from "../repl-engines.mjs";
+import { tarContents } from "browsercc";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -15,8 +18,8 @@ function printHelp() {
   console.log(`Usage: node scripts/build-repl-html.mjs [options]
 
 Builds the standalone, self-contained K web REPL (repl.html).
-Bundles browser shims, virtual file system (core.k, lib, Examples, Wasm),
-and UI components into a single zero-dependency HTML file.
+Bundles the virtual file system, REPL UI, and WebAssembly toolchains
+into one HTML file that runs offline.
 
 Options:
   --worktree-only
@@ -194,6 +197,7 @@ const buildResult = await esbuild.build({
   platform: "browser",
   target: ["es2022"],
   plugins: [nodeShimsPlugin],
+  loader: { ".h": "text" },
   define: {
     "global": "globalThis",
     "process.env.NODE_ENV": '"production"'
@@ -210,6 +214,35 @@ if (buildResult.errors.length > 0) {
 const bundledJs = buildResult.outputFiles[0].text;
 console.log(`   Bundled JavaScript size: ${(bundledJs.length / 1024).toFixed(1)} KB`);
 
+// Embed the Clang/LLD worker and freestanding headers for offline UVM compilation.
+const compilerDist = path.dirname(createRequire(import.meta.url).resolve("browsercc"));
+const compilerWorker = await esbuild.build({
+  entryPoints: [path.join(projectRoot, "browser/uvm-compiler-worker.mjs")],
+  bundle: true,
+  format: "iife",
+  platform: "browser",
+  define: { "import.meta.url": "self.location.href" },
+  external: ["module"], // Emscripten's Node-only branch
+  write: false
+});
+const headers = {};
+const headerArchive = fs.readFileSync(path.join(compilerDist, "sysroot.tar"));
+for (const { name, content } of tarContents(headerArchive)) {
+  const header = name.match(/^lib\/clang\/\d+\/include\/(stddef\.h|stdint\.h|__stddef_\w+\.h)$/);
+  if (header) headers[`/include/${header[1]}`] = Buffer.from(content).toString("utf8");
+}
+const toolchain = JSON.stringify({
+  workerSource: compilerWorker.outputFiles[0].text,
+  headers,
+  clang: gzipSync(fs.readFileSync(path.join(compilerDist, "clang.wasm"))).toString("base64"),
+  lld: gzipSync(fs.readFileSync(path.join(compilerDist, "lld.wasm"))).toString("base64")
+}).replaceAll("<", "\\u003c");
+const compilerNotices = [
+  fs.readFileSync(path.join(compilerDist, "../LICENSE"), "utf8"),
+  fs.readFileSync(path.join(projectRoot, "browser/licenses/LLVM.txt"), "utf8"),
+  fs.readFileSync(path.join(projectRoot, "browser/licenses/Emscripten.txt"), "utf8")
+].join("\n").replaceAll("<", "&lt;");
+
 // 4. Read or generate HTML Template
 console.log("3. Generating self-contained HTML...");
 
@@ -219,7 +252,6 @@ const htmlContent = `<!DOCTYPE html>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>k interactive repl</title>
-  <meta name="k-uvm-compiler" content="">
   <style>
     :root {
       --bg-base: #0d1117;
@@ -1754,8 +1786,8 @@ const htmlContent = `<!DOCTYPE html>
               <option value="expr:{{}|_|0|1|0|1 nat x, {}|_|1|0|1 nat y} times">{10 x, 5 y} times (Karatsuba)</option>
               <option value="expr::rels">:rels (list relations)</option>
               <option value="expr::engine">:engine (show engine)</option>
-              ${Object.keys(REPL_ENGINES).filter((engine) => engine !== "uvm-native").map((engine) =>
-                `<option value="expr::engine ${engine}"${engine === "uvm-wasm" ? ' id="uvm-engine-option" hidden' : ""}>:engine ${engine}</option>`
+              ${Object.keys(REPL_ENGINES).map((engine) =>
+                `<option value="expr::engine ${engine}">:engine ${engine}</option>`
               ).join("\n")}
             </optgroup>
             <optgroup label="Codecs &amp; Format Adapters">
@@ -1970,8 +2002,8 @@ const htmlContent = `<!DOCTYPE html>
             <h4>REPL Commands</h4>
             <table class="help-table">
               <tr><td><code>:engine [name]</code></td><td>Show or switch the evaluation engine. The badge cycles through available engines.</td></tr>
-              ${Object.entries(REPL_ENGINES).filter(([engine]) => engine !== "uvm-native").map(([engine, description]) =>
-                `<tr><td><code>${engine}</code></td><td>${description}${engine === "uvm-wasm" ? ". Available with <code>npm run serve:repl-html</code>." : ""}</td></tr>`
+              ${Object.entries(REPL_ENGINES).map(([engine, description]) =>
+                `<tr><td><code>${engine}</code></td><td>${description}</td></tr>`
               ).join("\n")}
               <tr><td><code>:load [--no-alias] &lt;file&gt;</code></td><td>Load a <code>.k</code> source or <code>.klib</code> library into current state (use <code>--no-alias</code> to import by hash only)</td></tr>
               <tr>
@@ -2074,6 +2106,8 @@ const htmlContent = `<!DOCTYPE html>
     </div>
   </div>
 
+  <script type="application/json" id="uvm-toolchain">${toolchain}</script>
+  <script type="text/plain" id="uvm-toolchain-notices">${compilerNotices}</script>
   <script type="module">
 ${bundledJs}
   </script>

@@ -10,6 +10,14 @@ export const STAT_EXPORTS = [
   ["live_rc_objects", "liveRcObjects"]
 ];
 
+export const UVM_WASM_LINKER_FLAGS = [
+  "--no-entry",
+  "--export-memory",
+  "-z", "stack-size=1048576",
+  ...["prepare", "run", "output", "output_size", ...STAT_EXPORTS.map(([name]) => name)]
+    .map((name) => `--export=uvm_${name}`)
+];
+
 export function decodeExecutionOutcome(status, wire, stats) {
   if (status === 0) return { status: "OK", wire, stats };
   if (status === 1) return { status: "FAILED", wire: null, stats };

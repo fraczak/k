@@ -113,13 +113,11 @@ See [writing codecs](CODECS.md) for the module contract.
 | --- | --- |
 | `kvm-wasm` (default) | kVM compiled to WebAssembly |
 | `ktvm-wasm` | Packed-wire kTVM compiled to WebAssembly |
-| `uvm-wasm` | UVM C11 compiled to WebAssembly with Clang and `wasm-ld` |
-| `uvm-native` | UVM C11 compiled to a native executable with Clang |
+| `uvm-wasm` | UVM C11 compiled to WebAssembly |
 | `js-interpreter` | Envelope-aware JavaScript reference evaluator |
 
 ```sh
 node repl.mjs --engine=uvm-wasm
-node repl.mjs --engine=uvm-native
 node repl.mjs --engine=kvm-wasm --limit=8192
 ```
 
@@ -127,11 +125,10 @@ The shortcuts `--wasm`, `--ktvm`, `--uvm`, and `--js` select
 `kvm-wasm`, `ktvm-wasm`, `uvm-wasm`, and `js-interpreter`, respectively.
 The corresponding short names also work with `:engine` and `--engine`.
 
-The standalone browser REPL offers `kvm-wasm`, `ktvm-wasm`, and
-`js-interpreter`. From the source checkout, run `npm run serve:repl-html`
-and open the loopback URL it prints to enable `uvm-wasm`. The local
-server compiles the relation for its closed input schema. The browser
-runs the resulting WebAssembly module on the current input.
+The terminal uses Clang and `wasm-ld` for `uvm-wasm`. To use it in
+the browser, run `npm run build:repl-html` and open `repl.html`.
+The page embeds the compiler and linker, loads them on first use of
+`uvm-wasm`, and runs entirely offline.
 
 Large values are rendered iteratively and truncated at the configured limit.
 Use `:limit none` to disable truncation.

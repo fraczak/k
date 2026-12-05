@@ -23,8 +23,7 @@ import { Value, isProduct, isVariant, withPattern } from "../Value.mjs";
 import { encodeLibrary } from "../object.mjs";
 import { setVfsFile, getVfsFile, getAllVfsFiles } from "./shims/fs.mjs";
 import { createOutputEntryElement } from "./tree-view.mjs";
-import { REPL_ENGINES } from "../repl-engines.mjs";
-import { localUVMCompiler } from "./uvm-compiler.mjs";
+import { REPL_ENGINES, REPL_ENGINE_NAMES } from "../repl-engines.mjs";
 
 // Make Value and helpers globally available in browser console
 if (typeof window !== "undefined") {
@@ -38,10 +37,7 @@ if (typeof window !== "undefined") {
 }
 
 // Global REPL state
-const engines = Object.keys(REPL_ENGINES).filter((engine) =>
-  engine !== "uvm-native" && (engine !== "uvm-wasm" || localUVMCompiler)
-);
-const state = createState({ engines });
+const state = createState();
 let completer = createCompleter(state);
 let isEvaluating = false;
 
@@ -984,13 +980,10 @@ export function initRepl() {
     }
   });
 
-  const uvmOption = document.getElementById("uvm-engine-option");
-  if (uvmOption) uvmOption.hidden = !localUVMCompiler;
-
   const engineBadge = document.getElementById("engine-badge");
   if (engineBadge) {
     engineBadge.onclick = () => {
-      const nextEngine = engines[(engines.indexOf(state.engine) + 1) % engines.length];
+      const nextEngine = REPL_ENGINE_NAMES[(REPL_ENGINE_NAMES.indexOf(state.engine) + 1) % REPL_ENGINE_NAMES.length];
       executeCommand(`:engine ${nextEngine}`);
     };
   }

@@ -545,8 +545,8 @@ assert.equal(timingState.engine, "js-interpreter");
 
 // Verify invalid engine error
 await assert.rejects(
-  () => evaluateInput(":engine invalid", timingState),
-  /Invalid engine 'invalid'\. Valid engines: kvm-wasm, ktvm-wasm, uvm-wasm, uvm-native, js-interpreter/
+  () => evaluateInput(":engine uvm-native", timingState),
+  /Invalid engine 'uvm-native'\. Valid engines: kvm-wasm, ktvm-wasm, uvm-wasm, js-interpreter/
 );
 
 // Verify autocompletion for :engine
@@ -555,7 +555,7 @@ assert(completions.includes(":engine kvm-wasm"));
 assert(completions.includes(":engine ktvm-wasm"));
 assert(completions.includes(":engine js-interpreter"));
 assert(completions.includes(":engine uvm-wasm"));
-assert(completions.includes(":engine uvm-native"));
+assert(!completions.includes(":engine uvm-native"));
 
 // Verify evaluating expressions in JS engine
 const jsState = createState({ engine: "js-interpreter" });
@@ -609,7 +609,8 @@ assert.match(output[0], /int\.mjs:\s*3/);
 assert.match(output[1], /\(ktvm-wasm\)/);
 
 // UVM accepts values from the JS evaluator and uses the session library and codecs.
-for (const engine of ["uvm-wasm", "uvm-native"]) {
+{
+  const engine = "uvm-wasm";
   const state = createState({ engine: "js" });
   await evaluateInput("{} | ok", state);
   assert.equal((await evaluateInput(`:engine ${engine}`, state))[0], `engine set to ${engine}`);

@@ -14,100 +14,16 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
-import { compileObjectBuffer, decodeObject } from "../object.mjs";
-import { patternToPropertyList } from "../backend-api.mjs";
-import { compileObjectToKTVM, optimizeKTVM, splitWireHeaderOnly } from "../ktvm/index.mjs";
 import { PersistentExecutable } from "../harness/persistent.mjs";
-import { compileMonoModuleToUVMC } from "./codegen-c.mjs";
-import { decodeExecutionOutcome, instantiateUVMWasm, STAT_EXPORTS } from "./wasm.mjs";
+import { generateUVMC } from "./compile-c.mjs";
+import { decodeExecutionOutcome, instantiateUVMWasm, STAT_EXPORTS, UVM_WASM_LINKER_FLAGS } from "./wasm.mjs";
+
+export { generateUVMC, normalizeInputPlist, normalizeKObject } from "./compile-c.mjs";
 
 const execFileAsync = promisify(execFile);
 const runtimeDir = fileURLToPath(new URL("./runtime", import.meta.url));
 
 const SERVER_HEADER_BYTES = (1 + STAT_EXPORTS.length) * 4;
-
-export function normalizeInputPlist(inputPattern) {
-  if (!inputPattern) {
-    throw new TypeError("UVM requires a concrete closed input pattern or property-list");
-  }
-  if (
-    Array.isArray(inputPattern) &&
-    inputPattern.length > 0 &&
-    Array.isArray(inputPattern[0]) &&
-    typeof inputPattern[0][0] === "string"
-  ) {
-    return inputPattern;
-  }
-  return patternToPropertyList(inputPattern);
-}
-
-export function normalizeKObject(sourceOrObject) {
-  if (typeof sourceOrObject === "string") {
-    return decodeObject(compileObjectBuffer(sourceOrObject));
-  }
-  if (Buffer.isBuffer(sourceOrObject)) {
-    return decodeObject(sourceOrObject);
-  }
-  if (sourceOrObject && sourceOrObject.format === "k-object") {
-    return sourceOrObject;
-  }
-  throw new TypeError("UVM expected K source string, .ko Buffer, or decoded k-object");
-}
-
-export function generateUVMC(
-  sourceOrObject,
-  inputPattern,
-  {
-    relation = null,
-    inputWire = null,
-    fuse = true,
-    tables = true,
-    budgetBytes = undefined,
-    validate = true,
-    verifyTables = true
-  } = {}
-) {
-  const kObj = normalizeKObject(sourceOrObject);
-  const inPlist = normalizeInputPlist(inputPattern);
-  const entryRel = relation || kObj.main || "__main__";
-
-  const lowered = compileObjectToKTVM(kObj, entryRel, inPlist, { validate });
-  let opt;
-  try {
-    opt = optimizeKTVM(lowered.module, {
-      simplify: true,
-      fuse,
-      tables,
-      unfold: false,
-      ...(budgetBytes !== undefined ? { budgetBytes } : {}),
-      verifyTables,
-      validate
-    });
-  } catch {
-    opt = optimizeKTVM(lowered.module, {
-      simplify: true,
-      fuse: false,
-      tables: false,
-      unfold: false,
-      verifyTables: false,
-      validate
-    });
-  }
-
-  const acceptedInputPlists = [inPlist];
-  if (inputWire) {
-    try {
-      acceptedInputPlists.push(splitWireHeaderOnly(inputWire).headerPlist);
-    } catch { /* ignore malformed fixture hint */ }
-  }
-
-  return compileMonoModuleToUVMC(opt.module, {
-    entry: lowered.entry,
-    validate,
-    verifyTables: false, // already verified by optimizeKTVM above
-    acceptedInputPlists
-  });
-}
 
 async function compileCWithClang(
   cSource,
@@ -123,24 +39,9 @@ async function compileCWithClang(
   const srcFile = join(scratchDir, "uvm_program.c");
   await writeFile(srcFile, cSource);
 
-  const wasmExports = [
-    "prepare",
-    "run",
-    "output",
-    "output_size",
-    ...STAT_EXPORTS.map(([fn]) => fn)
-  ];
-
   const targetFlags = target === "wasm"
-    ? [
-      "--target=wasm32",
-      "-ffreestanding",
-      "-nostdlib",
-      "-Wl,--no-entry",
-      "-Wl,--export-memory",
-      "-Wl,-z,stack-size=1048576",
-      ...wasmExports.map((name) => `-Wl,--export=uvm_${name}`)
-    ]
+    ? ["--target=wasm32", "-ffreestanding", "-nostdlib",
+       ...UVM_WASM_LINKER_FLAGS.map((flag) => `-Wl,${flag}`)]
     : [join(runtimeDir, driver)];
 
   const optFlags = clangOpt.split(/\s+/).filter(Boolean);

@@ -1,18 +1,42 @@
-import { serializeAnnotated } from "../object.mjs";
-import { instantiateUVMWasm } from "../uvm/wasm.mjs";
+import runtimeHeader from "../uvm/runtime/uvm_runtime.h";
+import { generateUVMC } from "../uvm/compile-c.mjs";
+import { instantiateUVMWasm, UVM_WASM_LINKER_FLAGS } from "../uvm/wasm.mjs";
 
-export const localUVMCompiler = document.querySelector('meta[name="k-uvm-compiler"]')?.content;
+let worker;
+let nextId = 0;
+const pending = new Map();
+
+function startCompilerWorker() {
+  const { workerSource, ...toolchain } = JSON.parse(
+    document.getElementById("uvm-toolchain").textContent
+  );
+  const url = URL.createObjectURL(new Blob([workerSource], { type: "text/javascript" }));
+  // A classic blob worker also starts when the REPL is opened from file://.
+  worker = new Worker(url);
+  worker.addEventListener("message", ({ data: { id, bytes, error } }) => {
+    URL.revokeObjectURL(url);
+    const request = pending.get(id);
+    pending.delete(id);
+    if (error) request.reject(new Error(error));
+    else request.resolve(bytes);
+  });
+  worker.addEventListener("error", ({ message }) => {
+    URL.revokeObjectURL(url);
+    worker.terminate();
+    worker = undefined;
+    for (const { reject } of pending.values()) reject(new Error(message || "UVM compiler worker could not start."));
+    pending.clear();
+  });
+  return toolchain;
+}
 
 export async function compileUVMTarget(object, inputPattern) {
-  if (!localUVMCompiler) {
-    throw new Error("Open the page served by npm run serve:repl-html to use uvm-wasm.");
-  }
-  const { rels } = serializeAnnotated(object);
-  const response = await fetch(localUVMCompiler, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ object: { ...object, rels }, inputPattern })
+  const { cSource } = generateUVMC(object, inputPattern, { runtimeHeader });
+  const toolchain = worker ? undefined : startCompilerWorker();
+  const wasmBytes = await new Promise((resolve, reject) => {
+    const id = nextId++;
+    pending.set(id, { resolve, reject });
+    worker.postMessage({ id, cSource, toolchain, linkerFlags: UVM_WASM_LINKER_FLAGS });
   });
-  if (!response.ok) throw new Error(await response.text());
-  return instantiateUVMWasm(await response.arrayBuffer());
+  return instantiateUVMWasm(wasmBytes);
 }

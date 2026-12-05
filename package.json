@@ -29,7 +29,6 @@
         "deps:graph": "node scripts/generate-dependency-graph.mjs",
         "compare": "node harness/cli.mjs",
         "build:repl-html": "node scripts/build-repl-html.mjs",
-        "serve:repl-html": "npm run build:repl-html -- --worktree-only && node scripts/serve-repl-html.mjs",
         "prepublishOnly": "npm test",
         "test:package": "node scripts/test-package.mjs"
     },
@@ -70,6 +69,7 @@
         "wabt": "^1.0.39"
     },
     "devDependencies": {
+        "browsercc": "0.1.1",
         "esbuild": "^0.28.2",
         "jiwson": "^0.1.2"
     },

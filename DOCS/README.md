@@ -10,6 +10,7 @@ or [try the browser REPL](https://fraczak.github.io/k/).
 | [Patterns and relations](PATTERNS.md) | Core syntax, filters, named patterns, scope, and canonical identity |
 | [REPL](REPL.md) | Session state, loading, codecs, engines, and exports |
 | [File formats and tools](FILE_FORMATS.md) | Source, objects, libraries, kVM, and CLI workflows |
+| [Standalone binaries](STANDALONE.md) | Build and run native and Wasm artifacts for kVM, kTVM, and UVM |
 | [Textual values](TEXTUAL_VALUES.md) | Boundary notation and singleton product/variant ambiguity |
 | [Writing codecs](CODECS.md) | Codec module contract and a complete example |
 | [Wire format](../codecs/WIRE_FORMAT.md) | Pattern framing and binary payload encoding |

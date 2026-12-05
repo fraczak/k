@@ -47,7 +47,7 @@ function hydrateRelation(rel) {
   };
 }
 
-export function serializeAnnotated(annotated) {
+function serializeAnnotated(annotated) {
   const typeDerivations = buildRelTypeDerivations(annotated.rels, annotated.compileStats);
   return {
     rels: Object.fromEntries(
