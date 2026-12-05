@@ -1,0 +1,427 @@
+#!/usr/bin/env node
+
+/**
+ * Comprehensive Verification Suite for UVM (`tests/test-uvm.mjs`).
+ *
+ * Covers both `wasm` and `llvm` targets across:
+ *   1. 64-bit `UVal` boundaries (`TAG_IMM` at 0/1/55/56/57 bits, `TAG_SPAN`,
+ *      `TAGGED_TUPLE` match/demux & standalone match, `TAG_PACKED` headroom/sharing)
+ *   2. Exact Perceus RC leak checks (`liveRcObjects === 0` on OK, FAILED, and `spec` rollbacks)
+ *   3. Malformed `k-wire` rejection & non-canonical equivalent header acceptance
+ *   4. Deep non-tail recursion (`append`-based `reverse` at N = 10,000 on both Wasm and LLVM!)
+ *   5. Shared `conformance/` fixtures, `Examples/poly.k`, `lib/integer.k`, `lib/djson.k`,
+ *      and standalone `stdio` executable exit codes.
+ */
+
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
+
+import { Value } from "../Value.mjs";
+import { parseValue } from "../valueIO.mjs";
+import { compileLibrary, loadLibrary, compileObjectBuffer, decodeObject } from "../object.mjs";
+import { relationPatternPropertyList } from "../kir.mjs";
+import { encodeToWire, decodeWire, readBitsAt } from "../codecs/runtime/prefix-codec.mjs";
+import { parseModule, compileSchemaExprToPlist, splitWireHeaderOnly } from "../ktvm/index.mjs";
+import { encodeHeaderBitsForPlist } from "../ktvm/wasm/lower-wasm.mjs";
+import { useSpecsFor } from "./helpers/cli.mjs";
+import { createPolySuite } from "../harness/suites/poly.mjs";
+import { makeWorkloads } from "../harness/experiments/workloads.mjs";
+import { compileUVMTarget, compileUVMExecutable } from "../uvm/index.mjs";
+
+const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const UNIT = Value.product({});
+
+function assertSameKValue(actualWire, expectedVal, msg) {
+  const decoded = decodeWire(actualWire).value;
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(decoded.toJSON())),
+    JSON.parse(JSON.stringify(expectedVal.toJSON())),
+    msg
+  );
+}
+
+function makeFixedTupleSourceAndVal(nBits) {
+  const fieldsSchema = [];
+  const valObj = {};
+  const swapBody = [];
+  for (let i = 0; i < nBits; i++) {
+    const lbl = `f${String(i).padStart(2, "0")}`;
+    fieldsSchema.push(`< {} 0, {} 1 > ${lbl}`);
+    valObj[lbl] = Value.variant(i % 2 === 0 ? "1" : "0", UNIT);
+    const srcLbl = `f${String((i + 1) % nBits).padStart(2, "0")}`;
+    swapBody.push(`.${srcLbl} ${lbl}`);
+  }
+  const patSrc = `{ ${fieldsSchema.join(", ")} }`;
+  const prog = `${nBits === 0 ? "()" : `?${patSrc} { ${swapBody.join(", ")} } ?${patSrc}`}\n`;
+  const mod = parseModule(`ktvm 0.1 mono; schema $b = union { 0: unit, 1: unit }; schema $p = ${
+    nBits === 0
+      ? "unit"
+      : `product { ${Array.from({ length: nBits }, (_, i) => `f${String(i).padStart(2, "0")}: $b`).join(", ")} }`
+  };`);
+  const plist = compileSchemaExprToPlist(mod.schemas[1].expr, mod.schemas);
+
+  const expObj = {};
+  for (let i = 0; i < nBits; i++) {
+    const lbl = `f${String(i).padStart(2, "0")}`;
+    expObj[lbl] = Value.variant((i + 1) % nBits % 2 === 0 ? "1" : "0", UNIT);
+  }
+  return { prog, plist, inputVal: Value.product(valObj), expectedVal: Value.product(expObj) };
+}
+
+async function testImmediateBoundaries() {
+  console.log("  [1/6] Testing UVal TAG_IMM boundaries (0, 1, 55, 56, 57 bits)...");
+  for (const target of ["wasm", "llvm"]) {
+    for (const nBits of [0, 1, 55, 56, 57]) {
+      const { prog, plist, inputVal, expectedVal } = makeFixedTupleSourceAndVal(nBits);
+      const runner = await compileUVMTarget(prog, plist, { target });
+      try {
+        const res = await runner.execute(encodeToWire(inputVal, plist));
+        assert.equal(res.status, "OK", `${target} ${nBits}b status`);
+        assert.equal(res.stats.liveRcObjects, 0, `${target} ${nBits}b RC leak`);
+        if (nBits <= 56) {
+          assert.equal(res.stats.heapAllocs, 0, `${target} ${nBits}b should stay unboxed TAG_IMM (0 heapAllocs)`);
+        } else {
+          assert.ok(res.stats.heapAllocs >= 1, `${target} 57b should allocate a STRUCT tuple`);
+        }
+        assertSameKValue(res.wire, expectedVal, `${target} ${nBits}b value`);
+      } finally {
+        await runner.close();
+      }
+    }
+  }
+}
+
+async function testPerceusRcAndTaggedTuples() {
+  console.log("  [2/6] Testing Perceus RC cleanup on partial failure, spec rollbacks & TAGGED_TUPLE sharing...");
+  const mod = parseModule(`ktvm 0.1 mono;
+    schema $bits = union { 0: $bits, 1: $bits, _: unit };
+    schema $list = union { cons: product { car: $bits, cdr: $list }, nil: unit };`);
+  const bitsPlist = compileSchemaExprToPlist(mod.schemas[0].expr, mod.schemas);
+  const listPlist = compileSchemaExprToPlist(mod.schemas[1].expr, mod.schemas);
+
+  const makeBits = (len) => {
+    let v = Value.variant("_", UNIT);
+    for (let i = 0; i < len; i++) v = Value.variant(i & 1 ? "1" : "0", v);
+    return v;
+  };
+  const tailList = Value.variant("cons", Value.product({
+    car: makeBits(90),
+    cdr: Value.variant("nil", UNIT)
+  }));
+  const bigList = Value.variant("cons", Value.product({
+    car: makeBits(80), // > 56 wire bits -> TAG_PACKED!
+    cdr: tailList
+  }));
+
+  // Program that allocates deep heap tuples + shared wrapped variants in failing branches,
+  // tests standalone `/cons` match (without immediate demux) on both rc==1 and rc>1,
+  // and exercises multi-branch speculative rollback!
+  const prog = `
+    B[] = < {} _, B 0, B 1 > = B;
+    L[] = < {} nil, { B[] car, L cdr } cons > = L;
+    build_junk = ?L[] /cons { { .car |0 car, .cdr cdr } |cons x, { .car |1 car, .cdr cdr } |cons y } .x /cons .cdr;
+    main = ?L[] <
+      -- Branch 0: allocates heap structures, then fails late dynamically!
+      { build_junk kept, /cons .cdr /cons .cdr /cons never_matches } .kept,
+      -- Branch 1: wraps large packed bits (> 56b) multiple times, builds cons, then fails dynamically!
+      { { /cons .car |0 |1 |0 car, {} |nil cdr } |cons p, /cons .cdr /nil fail_here } .p,
+      -- Branch 2: shares fused variant-tuple (rc > 1) across standalone /cons match!
+      /cons { .car |1 car, .cdr cdr } |cons { () u1, () u2 } { .u1 /cons p1, .u2 /cons p2 } .p1 |cons
+    > ?L[];
+    main
+  `;
+
+  // Also test total failure (all branches fail dynamically -> status === "FAILED" & liveRcObjects === 0)
+  const failProg = `
+    B[] = < {} _, B 0, B 1 > = B;
+    L[] = < {} nil, { B[] car, L cdr } cons > = L;
+    ?L[] <
+      { { () x, () y } .x junk, /cons .cdr /nil dead } .junk,
+      /nil |nil
+    > ?L[]
+  `;
+
+  for (const target of ["wasm", "llvm"]) {
+    const runner = await compileUVMTarget(prog, listPlist, { target });
+    try {
+      const res = await runner.execute(encodeToWire(bigList, listPlist));
+      assert.equal(res.status, "OK", `${target} spec rollback OK`);
+      assert.equal(res.stats.liveRcObjects, 0, `${target} spec rollback liveRcObjects === 0`);
+      const expected = Value.variant("cons", Value.product({
+        car: Value.variant("1", makeBits(80)),
+        cdr: tailList
+      }));
+      assertSameKValue(res.wire, expected, `${target} spec rollback output`);
+    } finally {
+      await runner.close();
+    }
+
+    const failRunner = await compileUVMTarget(failProg, listPlist, { target });
+    try {
+      const res = await failRunner.execute(encodeToWire(bigList, listPlist));
+      assert.equal(res.status, "FAILED", `${target} total failure status`);
+      assert.equal(res.stats.liveRcObjects, 0, `${target} total failure liveRcObjects === 0`);
+    } finally {
+      await failRunner.close();
+    }
+  }
+  void bitsPlist;
+}
+
+async function testMalformedWireAndHeaderEquivalence() {
+  console.log("  [3/6] Testing malformed k-wire rejection & non-canonical header bisimulation...");
+  const mod = parseModule(`ktvm 0.1 mono;
+    schema $t = union { a: unit, b: unit, c: unit };
+    schema $p = product { kept: $t, ignored: $t };`);
+  const plist = compileSchemaExprToPlist(mod.schemas[1].expr, mod.schemas);
+  const prog = `?{ < {} a, {} b, {} c > kept, < {} a, {} b, {} c > ignored } .kept\n`;
+
+  const validInput = Value.product({
+    kept: Value.variant("a", UNIT),
+    ignored: Value.variant("b", UNIT)
+  });
+  const validWire = encodeToWire(validInput, plist);
+
+  // Build an unminimized / duplicated-state closed property-list graph that is bisimilar to `plist`!
+  const nonCanonicalPlist = [
+    ["closed-product", [["ignored", 2], ["kept", 1]]],
+    ["closed-union", [["a", 3], ["b", 4], ["c", 3]]],
+    ["closed-union", [["a", 4], ["b", 3], ["c", 4]]],
+    ["closed-product", []],
+    ["closed-product", []]
+  ];
+  const { headerBitLen: canonHdrBitLen } = splitWireHeaderOnly(validWire);
+  const nonCanonHdr = encodeHeaderBitsForPlist(nonCanonicalPlist);
+  const payloadBits = 4; // 2-bit `ignored` + 2-bit `kept`
+  const totalNonCanonBits = nonCanonHdr.bitLen + payloadBits;
+  const nonCanonWire = Buffer.alloc((totalNonCanonBits + 7) >> 3);
+  const setBit = (buf, bitIdx, v) => {
+    if (v) buf[bitIdx >> 3] |= (0x80 >>> (bitIdx & 7));
+  };
+  for (let i = 0; i < nonCanonHdr.bitLen; i++) {
+    setBit(nonCanonWire, i, readBitsAt(nonCanonHdr.bytes, i, 1));
+  }
+  for (let i = 0; i < payloadBits; i++) {
+    setBit(nonCanonWire, nonCanonHdr.bitLen + i, readBitsAt(validWire, canonHdrBitLen + i, 1));
+  }
+  assert.notDeepEqual(nonCanonWire, validWire, "non-canonical header wire should have distinct header bytes");
+  assertSameKValue(nonCanonWire, validInput, "JS decodeWire accepts nonCanonWire");
+
+  for (const target of ["wasm", "llvm"]) {
+    // Do NOT pass `inputWire: nonCanonWire` so the C general bisimulation verifier is exercised!
+    const runner = await compileUVMTarget(prog, plist, { target });
+    try {
+      // 1. Non-canonical bisimilar header succeeds!
+      const okRes = await runner.execute(nonCanonWire);
+      assert.equal(okRes.status, "OK", `${target} non-canonical bisimilar header`);
+      assertSameKValue(okRes.wire, Value.variant("a", UNIT), `${target} non-canonical result`);
+
+      // 2. Empty buffer -> TypeError
+      await assert.rejects(async () => runner.execute(Buffer.alloc(0)), TypeError, `${target} empty buffer`);
+
+      // 3. Truncated buffer -> TypeError
+      await assert.rejects(
+        async () => runner.execute(validWire.subarray(0, validWire.length - 1)),
+        TypeError,
+        `${target} truncated wire`
+      );
+
+      // 4. Non-zero trailing padding bit -> TypeError
+      const badPad = Buffer.from(validWire);
+      badPad[badPad.length - 1] |= 1;
+      await assert.rejects(async () => runner.execute(badPad), TypeError, `${target} non-zero pad bit`);
+
+      // 5. Invalid choice ordinal `0b11` (= 3 >= 3 arms!) inside IGNORED field -> TypeError!
+      // Lexicographically, `ignored` is field 0 (first 2 payload bits) and `kept` is field 1!
+      const badIgnored = Buffer.from(validWire);
+      const ignBit = canonHdrBitLen; // `ignored` field's 2-bit ordinal
+      badIgnored[ignBit >> 3] |= (0x80 >>> (ignBit & 7));
+      badIgnored[(ignBit + 1) >> 3] |= (0x80 >>> ((ignBit + 1) & 7));
+      await assert.rejects(
+        async () => runner.execute(badIgnored),
+        TypeError,
+        `${target} invalid ordinal in ignored field`
+      );
+    } finally {
+      await runner.close();
+    }
+  }
+}
+
+async function testDeepNonTailAppend10k() {
+  console.log("  [4/6] Testing non-tail append-based reverse at N = 10,000 on BOTH Wasm & LLVM...");
+  const appendProgram = `
+    append = ?{ X x, L list } <
+      { .list /nil _if, { .x car, {}|nil cdr } |cons then } .then,
+      { .list/cons.car car, { .x x, .list/cons.cdr ?L list } append cdr } |cons,
+      { .x car, {}|nil cdr } |cons
+    > ?L;
+    reverse = ?L < { /cons.car x, /cons.cdr ?L reverse list } append, () >;
+    reverse
+  `;
+  const mod = parseModule(`ktvm 0.1 mono;
+    schema $e = union { a: unit, b: unit };
+    schema $list = union { cons: product { car: $e, cdr: $list }, nil: unit };`);
+  const listPlist = compileSchemaExprToPlist(mod.schemas[1].expr, mod.schemas);
+
+  const N = 10000;
+  let inList = Value.variant("nil", UNIT);
+  const tags = [];
+  for (let i = 0; i < N; i++) {
+    const t = (i * 7 + 3) % 2 === 0 ? "a" : "b";
+    tags.push(t);
+  }
+  for (let i = N - 1; i >= 0; i--) {
+    inList = Value.variant("cons", Value.product({ car: Value.variant(tags[i], UNIT), cdr: inList }));
+  }
+  let expList = Value.variant("nil", UNIT);
+  for (let i = 0; i < N; i++) {
+    expList = Value.variant("cons", Value.product({ car: Value.variant(tags[i], UNIT), cdr: expList }));
+  }
+
+  const inWire = encodeToWire(inList, listPlist);
+  const expWire = encodeToWire(expList, listPlist);
+
+  for (const target of ["wasm", "llvm"]) {
+    const runner = await compileUVMTarget(appendProgram, listPlist, { target });
+    try {
+      assert.equal(runner.compiledStats.modes.SELF_TMC, 1, "append should compile as SELF_TMC");
+      assert.equal(runner.compiledStats.modes.CONT_STACK, 1, "reverse should compile as CONT_STACK");
+      const t0 = performance.now();
+      const res = await runner.execute(inWire);
+      const elapsed = (performance.now() - t0).toFixed(1);
+      assert.equal(res.status, "OK", `${target} append-reverse N=10000 status`);
+      assert.equal(res.stats.liveRcObjects, 0, `${target} append-reverse N=10000 liveRcObjects === 0`);
+      assert.ok(res.stats.heapReuses > 40000000, `${target} Perceus LIFO slot reuse active (${res.stats.heapReuses})`);
+      assert.deepEqual(res.wire, expWire, `${target} append-reverse N=10000 exact wire match`);
+      console.log(`    -> ${target} N=10,000 non-tail append-reverse completed in ${elapsed} ms (reuses=${res.stats.heapReuses})`);
+    } finally {
+      await runner.close();
+    }
+  }
+}
+
+async function testConformanceAndSuites() {
+  console.log("  [5/6] Testing shared conformance/ fixtures, poly suite, integer & djson workloads...");
+  const confDir = path.join(rootDir, "conformance");
+  const dirs = fs.readdirSync(confDir, { withFileTypes: true })
+    .filter((d) => d.isDirectory() && fs.existsSync(path.join(confDir, d.name, "case.json")))
+    .map((d) => path.join(confDir, d.name))
+    .sort();
+
+  for (const dir of dirs) {
+    const spec = JSON.parse(fs.readFileSync(path.join(dir, "case.json"), "utf8"));
+    const program = fs.readFileSync(path.join(dir, spec.program || "program.k"), "utf8");
+    const input = parseValue(fs.readFileSync(path.join(dir, spec.input || "input.kv"), "utf8"));
+    const expected = parseValue(fs.readFileSync(path.join(dir, spec.expected || "expected.kv"), "utf8"));
+    const inWire = encodeToWire(input);
+    const inPlist = decodeWire(inWire).pattern;
+
+    for (const target of ["wasm", "llvm"]) {
+      const runner = await compileUVMTarget(program, inPlist, { target, inputWire: inWire });
+      try {
+        const res = await runner.execute(inWire);
+        assert.equal(res.status, "OK", `conformance/${path.basename(dir)}/${target}`);
+        assert.equal(res.stats.liveRcObjects, 0);
+        assertSameKValue(res.wire, expected, `conformance/${path.basename(dir)}/${target}`);
+      } finally {
+        await runner.close();
+      }
+    }
+  }
+
+  const poly = await createPolySuite({ listLength: 100 });
+  try {
+    for (const tc of poly.cases) {
+      for (const target of ["wasm", "llvm"]) {
+        const runner = await compileUVMTarget(tc.object, tc.inputPattern, {
+          target,
+          relation: tc.relHash || tc.relName,
+          inputWire: tc.inputWire
+        });
+        try {
+          const res = await runner.execute(tc.inputWire);
+          assert.equal(res.status, "OK", `poly/${tc.op}/${target}`);
+          assert.equal(res.stats.liveRcObjects, 0, `poly/${tc.op}/${target} RC`);
+          assertSameKValue(res.wire, tc.expectedVal, `poly/${tc.op}/${target}`);
+        } finally {
+          await runner.close();
+        }
+      }
+    }
+  } finally {
+    await poly.close();
+  }
+
+  for (const w of makeWorkloads()) {
+    for (const target of ["wasm", "llvm"]) {
+      const runner = await compileUVMTarget(w.lib, w.schema, { relation: w.entry, target });
+      try {
+        for (const c of w.cases) {
+          const res = await runner.execute(encodeToWire(c.input, w.schema));
+          assert.equal(res.status, "OK", `workload/${w.name}/${c.size}/${target}`);
+          assert.equal(res.stats.liveRcObjects, 0);
+          assertSameKValue(res.wire, c.expected, `workload/${w.name}/${c.size}/${target}`);
+        }
+        if (w.failure) {
+          const fres = await runner.execute(encodeToWire(w.failure, w.schema));
+          assert.equal(fres.status, "FAILED", `workload/${w.name}/failure/${target}`);
+          assert.equal(fres.stats.liveRcObjects, 0);
+        }
+      } finally {
+        await runner.close();
+      }
+    }
+  }
+}
+
+async function testStandaloneExecutableCli() {
+  console.log("  [6/6] Testing standalone stdio executable exit codes (0=OK, 1=FAILED, 2=MALFORMED)...");
+  const scratch = await mkdtemp(path.join(tmpdir(), "k-uvm-cli-"));
+  try {
+    const exe = path.join(scratch, "only_a");
+    const mod = parseModule(`ktvm 0.1 mono; schema $u = union { a: unit, b: unit };`);
+    const plist = compileSchemaExprToPlist(mod.schemas[0].expr, mod.schemas);
+    await compileUVMExecutable("?< {} a, {} b > /a |b ?< {} a, {} b >\n", plist, exe);
+
+    const okRun = spawnSync(exe, [], { input: encodeToWire(Value.variant("a", UNIT), plist) });
+    assert.equal(okRun.status, 0);
+    assertSameKValue(okRun.stdout, Value.variant("b", UNIT), "stdio OK output");
+
+    const failRun = spawnSync(exe, [], { input: encodeToWire(Value.variant("b", UNIT), plist) });
+    assert.equal(failRun.status, 1, "K partial failure should exit with 1");
+
+    const badRun = spawnSync(exe, [], { input: Buffer.from([0xff, 0x00]) });
+    assert.equal(badRun.status, 2, "Malformed wire should exit with 2");
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
+
+async function main() {
+  console.log("Running UVM test suite...");
+  await testImmediateBoundaries();
+  await testPerceusRcAndTaggedTuples();
+  await testMalformedWireAndHeaderEquivalence();
+  await testDeepNonTailAppend10k();
+  await testConformanceAndSuites();
+  await testStandaloneExecutableCli();
+  console.log("All UVM tests passed!");
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+
+void compileLibrary;
+void loadLibrary;
+void compileObjectBuffer;
+void decodeObject;
+void relationPatternPropertyList;
+void useSpecsFor;

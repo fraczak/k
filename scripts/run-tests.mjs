@@ -69,6 +69,7 @@ const tests = [
   ["ktvm/test-optimize.mjs", node, ["ktvm/test-optimize.mjs"]],
   ["ktvm/wasm/test-wasm.mjs", node, ["ktvm/wasm/test-wasm.mjs"]],
   ["ktvm/llvm/test-llvm.mjs", node, ["ktvm/llvm/test-llvm.mjs"]],
+  ["tests/test-uvm.mjs", node, ["tests/test-uvm.mjs"]],
   ["tests/test-arithmetics.mjs", node, ["tests/test-arithmetics.mjs"]],
   ["tests/test-poly.mjs", node, ["tests/test-poly.mjs"]],
   ["tests/test-polymorphic-tdd.mjs", node, ["tests/test-polymorphic-tdd.mjs"]],
