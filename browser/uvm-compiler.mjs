@@ -30,8 +30,8 @@ function startCompilerWorker() {
   return toolchain;
 }
 
-export async function compileUVMTarget(object, inputPattern) {
-  const { cSource } = generateUVMC(object, inputPattern, { runtimeHeader });
+export async function compileUVMTarget(object, inputPattern, options) {
+  const { cSource } = generateUVMC(object, inputPattern, { ...options, runtimeHeader });
   const toolchain = worker ? undefined : startCompilerWorker();
   const wasmBytes = await new Promise((resolve, reject) => {
     const id = nextId++;

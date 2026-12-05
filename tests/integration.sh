@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# This script is used to run the k.mjs interpreter with various test cases.
+# Exercise the command-line compiler and runtime paths.
 
 echo "Running './tests/integration.sh' ..."
 
@@ -56,7 +56,7 @@ done
 printf '42' | ./codecs/int.mjs --parse | "$TMP_DIR/program-native" |
   ./codecs/int.mjs --print | grep -qx '43'
 printf '"a"' | node ./codecs/k-parse.mjs --input-type '?< {} a, {} b >' > "$TMP_DIR/a.wire"
-if ./k.mjs --engine=uvm-wasm '/b' "$TMP_DIR/a.wire" > "$TMP_DIR/failed.wire" 2> "$TMP_DIR/failed.err"; then
+if ./k.mjs '/b' "$TMP_DIR/a.wire" > "$TMP_DIR/failed.wire" 2> "$TMP_DIR/failed.err"; then
   echo "expected failed UVM relation to exit nonzero" >&2
   exit 1
 fi

@@ -11,16 +11,18 @@ import { annotate, parse } from "./index.mjs";
 import run, { constrainWithPattern, run_rel } from "./run.mjs";
 import { compileWasmArtifactFromObject, instantiateWasmArtifact } from "./backends/wasm/src/wasm.mjs";
 import { compileObjectToKTVMWasm, instantiateKTVMWasm } from "./ktvm/wasm/index.mjs";
+import { KTVMSchemaError } from "./ktvm/ast.mjs";
+import { relationPatternPropertyList, specializeObjectRelations } from "./kir.mjs";
 import { compareLabels, isClosedPlist } from "./ktvm/schema.mjs";
 import { decodeEnvelopedWireToValue, encodeValueToEnvelopedWire } from "./ktvm/wire.mjs";
 import {
   DEFAULT_REPL_ENGINE, REPL_ENGINES, REPL_ENGINE_ALIASES, REPL_ENGINE_NAMES,
-  resolveEngine
+  UVM_FRONTEND_OPTIONS, resolveEngine
 } from "./repl-engines.mjs";
 import { exportPatternGraph } from "./codecs/runtime/codec.mjs";
 import { patternToPropertyList } from "./codecs/runtime/pattern-json.mjs";
 import codes from "./codes.mjs";
-import { Value, isProduct, isVariant } from "./Value.mjs";
+import { Value, isProduct, isVariant, withPattern } from "./Value.mjs";
 import { patternFromFilter } from "./codecs/runtime/pattern-k.mjs";
 if (typeof globalThis !== "undefined") {
   globalThis.Value = Value;
@@ -1641,13 +1643,28 @@ async function executeExpressionWithUVM(annotated, state) {
 
   const backendCompileStart = performance.now();
   const { compileUVMTarget } = await import("./uvm/index.mjs");
-  const runner = await compileUVMTarget(obj, inputPlist, { target: "wasm" });
+  let runner;
+  try {
+    runner = await compileUVMTarget(obj, inputPlist, { target: "wasm", ...UVM_FRONTEND_OPTIONS });
+  } catch (error) {
+    if (!(error instanceof KTVMSchemaError) || isClosedPlist(inputValue.pattern)) throw error;
+    const backendCompileMs = performance.now() - backendCompileStart;
+    return { ...executeExpressionWithJs(annotated, state), backendCompileMs, engine: "js-interpreter" };
+  }
   const backendCompileMs = performance.now() - backendCompileStart;
 
   try {
     const executeStart = performance.now();
     const exec = await runner.execute(inputWire);
-    const result = exec.status === "OK" ? decodeEnvelopedWireToValue(exec.wire).value : undefined;
+    let result;
+    if (exec.status === "OK") {
+      result = decodeEnvelopedWireToValue(exec.wire).value;
+      if (!isClosedPlist(relationPatternPropertyList(mainRel, 1))) {
+        // The packed output can be narrower than the envelope carried by the session.
+        const specialized = specializeObjectRelations(obj, "__main__", inputValue.pattern);
+        result = withPattern(result, relationPatternPropertyList(specialized.rels.__main__, 1));
+      }
+    }
     return { result, backendCompileMs, executeMs: performance.now() - executeStart };
   } finally {
     await runner.close();
@@ -1715,6 +1732,7 @@ async function runSnippet(input, state, options = {}) {
   const backendCompileMs = execRes.backendCompileMs || 0;
   const compileMs = snippetCompileMs + backendCompileMs;
   const executeMs = execRes.executeMs;
+  const executionEngine = execRes.engine ?? state.engine;
   state.lastTiming = {
     compileMs,
     executeMs,
@@ -1722,12 +1740,12 @@ async function runSnippet(input, state, options = {}) {
     snippetCompileMs,
     backendCompileMs,
     wasmCompileMs: state.engine.endsWith("-wasm") ? backendCompileMs : 0,
-    engine: state.engine
+    engine: executionEngine
   };
 
   const committed = commitResult(state, execRes.result, snippet);
   if (state.showTiming) {
-    committed.push(`/* comp: ${formatDuration(compileMs)}, exec: ${formatDuration(executeMs)} (${state.engine}) */`);
+    committed.push(`/* comp: ${formatDuration(compileMs)}, exec: ${formatDuration(executeMs)} (${executionEngine}) */`);
   }
   return committed;
 }

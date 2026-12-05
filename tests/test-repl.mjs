@@ -502,19 +502,19 @@ assert.ok(
 // Verify timing reporting is always on and reflects active engine
 const timingState = createState();
 assert.equal(timingState.showTiming, true);
-assert.equal(timingState.engine, "kvm-wasm");
+assert.equal(timingState.engine, "uvm-wasm");
 
 output = await evaluateInput("()", timingState);
 assert.equal(output[0], "{} ?{}");
-assert.match(output[1], /\/\* comp: .*, exec: .* \(kvm-wasm\) \*\//);
+assert.match(output[1], /\/\* comp: .*, exec: .* \(uvm-wasm\) \*\//);
 assert.ok(timingState.lastTiming);
-assert.equal(timingState.lastTiming.engine, "kvm-wasm");
+assert.equal(timingState.lastTiming.engine, "uvm-wasm");
 assert.ok(typeof timingState.lastTiming.compileMs === "number");
 assert.ok(typeof timingState.lastTiming.executeMs === "number");
 
 // Verify :engine command and switching between wasm and js engines
 output = await evaluateInput(":engine", timingState);
-assert.equal(output[0], "Current engine: kvm-wasm");
+assert.equal(output[0], "Current engine: uvm-wasm");
 
 output = await evaluateInput(":engine js-interpreter", timingState);
 assert.equal(output[0], "engine set to js-interpreter");

@@ -43,6 +43,10 @@ The processes exchange `k-wire`, a binary schema and payload.
 [Getting started](DOCS/GETTING_STARTED.md) covers recursive relations,
 libraries, and codecs.
 
+The `k` command and both REPLs default to `uvm-wasm`. The `k` command
+uses the JavaScript interpreter for open wire schemas when no engine is
+specified. Use `--engine=js-interpreter` to select it explicitly.
+
 To build the offline browser REPL, run `npm run build:repl-html` and
 open `repl.html`. The [REPL guide](DOCS/REPL.md) lists the terminal and
 browser engines, including `uvm-wasm`.

@@ -111,9 +111,9 @@ See [writing codecs](CODECS.md) for the module contract.
 
 | Engine | Execution |
 | --- | --- |
-| `kvm-wasm` (default) | kVM compiled to WebAssembly |
+| `kvm-wasm` | kVM compiled to WebAssembly |
 | `ktvm-wasm` | Packed-wire kTVM compiled to WebAssembly |
-| `uvm-wasm` | UVM C11 compiled to WebAssembly |
+| `uvm-wasm` (default) | UVM C11 compiled to WebAssembly |
 | `js-interpreter` | Envelope-aware JavaScript reference evaluator |
 
 ```sh
@@ -130,6 +130,10 @@ platform. To use it in the browser, run
 `npm run build:repl-html` and open `repl.html`.
 The page embeds the compiler and linker, loads them on first use of
 `uvm-wasm`, and runs entirely offline.
+If UVM cannot specialize an open input envelope, the REPL evaluates the
+expression with the JavaScript interpreter and reports that engine in the timing.
+The `k` command and both REPLs use UVM without optional kernel fusion and table
+synthesis because the fused path can fail on valid IEEE arithmetic inputs.
 
 Large values are rendered iteratively and truncated at the configured limit.
 Use `:limit none` to disable truncation.
@@ -152,10 +156,9 @@ See [file formats](FILE_FORMATS.md) for inspection, validation, and CLI executio
 
 ## Browser REPL
 
-`npm run build:repl-html` creates a self-contained `repl.html` with in-process
-WebAssembly (`wasm`), kTVM-Wasm (`ktvm`), and JavaScript (`js`) engines, bundled
-libraries/codecs, and a virtual filesystem. It is also
-[hosted online](https://fraczak.github.io/k/).
+`npm run build:repl-html` creates a self-contained `repl.html` with the four
+engines listed above, bundled libraries and codecs, and a virtual filesystem.
+It is also [hosted online](https://fraczak.github.io/k/).
 
 The browser adds an interactive engine-switcher badge, file loading, codec
 management, interactive input dialogs, and value-tree inspection. Uploaded and

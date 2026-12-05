@@ -4,7 +4,9 @@
 import fs from "node:fs";
 import { argv, stdin, stdout } from "node:process";
 import k from "./index.mjs";
-import { resolveEngine } from "./repl-engines.mjs";
+import { DEFAULT_REPL_ENGINE, UVM_FRONTEND_OPTIONS, resolveEngine } from "./repl-engines.mjs";
+import { isClosedPlist } from "./ktvm/schema.mjs";
+import { splitWireHeaderOnly } from "./ktvm/wire.mjs";
 import {
   decodeWire,
   encodeToWire
@@ -37,7 +39,7 @@ function helpText() {
     "  --lib file       Load one .klib or .k library before compiling.",
     "  --use spec       Use library alias in scope (repeatable).",
     "                   spec is 'name' or 'libname:localname'.",
-    "  --engine name    js-interpreter (default), uvm-wasm, or uvm-native.",
+    `  --engine name    ${DEFAULT_REPL_ENGINE} (default), uvm-native, or js-interpreter.`,
     "  --uvm            Shortcut for --engine=uvm-wasm.",
     "  -h, --help       Show this help.",
     "",
@@ -77,7 +79,7 @@ function readProgram(argument) {
 function parseArguments(args) {
   const libraries = [];
   const useSpecs = [];
-  let engine = "js-interpreter";
+  let engine = null;
   while (args[0]?.startsWith("--")) {
     const flag = args.shift();
     if (flag === "--lib") {
@@ -113,14 +115,20 @@ function parseArguments(args) {
   return { program: readProgram(argument), inputPath, engine, libraries, useSpecs };
 }
 
-async function executeUVM(object, inputWire, target) {
+function executeInterpreter(executable, inputWire) {
+  const result = executable(decodeWire(inputWire).value);
+  if (result === undefined) {
+    throw new Error("k expression evaluated to undefined; cannot encode undefined output value");
+  }
+  return encodeToWire(result, result.pattern);
+}
+
+async function executeUVM(object, inputWire, inputPattern, target) {
   const { compileUVMTarget } = await import("./uvm/index.mjs");
-  const { splitWireHeaderOnly } = await import("./ktvm/wire.mjs");
-  const { plist } = splitWireHeaderOnly(inputWire);
-  const runner = await compileUVMTarget(object, plist, { target });
+  const runner = await compileUVMTarget(object, inputPattern, { target, ...UVM_FRONTEND_OPTIONS });
   try {
     const result = await runner.execute(inputWire);
-    if (result.status === "FAILED") throw new Error("k expression failed in UVM");
+    if (result.status === "FAILED") throw new Error("k expression failed in UVM (undefined result)");
     return result.wire;
   } finally {
     await runner.close();
@@ -133,11 +141,13 @@ async function main(args) {
     return;
   }
 
-  let engine, inputPath, executable;
+  let engine, explicitEngine, inputPath, executable;
   try {
     const options = parseArguments(args);
     const { program, libraries, useSpecs } = options;
-    ({ engine, inputPath } = options);
+    ({ inputPath } = options);
+    engine = options.engine ?? DEFAULT_REPL_ENGINE;
+    explicitEngine = options.engine != null;
     if (engine === "js-interpreter") {
       executable = typeof program === "string"
         ? k.compile(program, { libraries, useSpecs })
@@ -159,15 +169,15 @@ async function main(args) {
   for await (const chunk of inputStream) chunks.push(chunk);
   const inputWire = Buffer.concat(chunks);
   if (engine === "js-interpreter") {
-    const { value } = decodeWire(inputWire);
-    const result = executable(value);
-    if (result === undefined) {
-      throw new Error("k expression evaluated to undefined; cannot encode undefined output value");
-    }
-    stdout.write(encodeToWire(result, result.pattern));
+    stdout.write(executeInterpreter(executable, inputWire));
   } else {
-    const target = engine === "uvm-native" ? "llvm" : "wasm";
-    stdout.write(await executeUVM(executable, inputWire, target));
+    const { plist } = splitWireHeaderOnly(inputWire);
+    if (!explicitEngine && !isClosedPlist(plist)) {
+      stdout.write(executeInterpreter(objectToFunction(executable), inputWire));
+    } else {
+      const target = engine === "uvm-native" ? "llvm" : "wasm";
+      stdout.write(await executeUVM(executable, inputWire, plist, target));
+    }
   }
 }
 

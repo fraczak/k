@@ -752,7 +752,7 @@ if (chromiumBin) {
       };
     })()`);
     assert.strictEqual(engineCheck.badgeTag, "BUTTON", "#engine-badge should be a native <button>");
-    assert.strictEqual(engineCheck.initialEngine, "kvm-wasm");
+    assert.strictEqual(engineCheck.initialEngine, "uvm-wasm");
     assert.strictEqual(engineCheck.ktvmEngine, "ktvm-wasm");
     assert.strictEqual(engineCheck.badgeKtvmText, "ktvm-wasm");
     assert.strictEqual(engineCheck.badgeKtvmClass, true, "#engine-badge should have .ktvm-mode class");
