@@ -22,8 +22,11 @@ client. The source parser and runtime can run without a browser.
 The backend and editor suites are separate commands; `npm test` does not run
 every suite in this table. The paper command is also available as a focused check.
 
-The main runner executes suites sequentially, prints durations, and stops at
-the first failure. Browser tests build `repl.html` and perform headless
+The main runner starts the longest suites early and runs up to four suites in
+separate processes, limited by available CPU parallelism. It reports each suite's
+output and duration together and stops starting new suites after a failure.
+Use `npm test -- --jobs 1` to run serially with live output, or pass a different
+job count to suit your machine. Browser tests build `repl.html` and perform headless
 verification if Chromium is found. Without Chromium, that browser execution
 portion is skipped. LLVM execution checks require Clang; individual optional
 checks report skips when their toolchain is unavailable.
