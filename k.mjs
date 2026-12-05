@@ -128,7 +128,6 @@ async function executeUVM(object, inputWire, inputPattern, target) {
   const runner = await compileUVMTarget(object, inputPattern, { target, ...UVM_FRONTEND_OPTIONS });
   try {
     const result = await runner.execute(inputWire);
-    if (result.status === "FAILED") throw new Error("k expression failed in UVM (undefined result)");
     return result.wire;
   } finally {
     await runner.close();
@@ -176,7 +175,14 @@ async function main(args) {
       stdout.write(executeInterpreter(objectToFunction(executable), inputWire));
     } else {
       const target = engine === "uvm-native" ? "llvm" : "wasm";
-      stdout.write(await executeUVM(executable, inputWire, plist, target));
+      const wire = await executeUVM(executable, inputWire, plist, target);
+      if (wire !== null) {
+        stdout.write(wire);
+      } else if (!explicitEngine) {
+        stdout.write(executeInterpreter(objectToFunction(executable), inputWire));
+      } else {
+        throw new Error("k expression failed in UVM (undefined result)");
+      }
     }
   }
 }

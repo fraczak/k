@@ -44,8 +44,9 @@ The processes exchange `k-wire`, a binary schema and payload.
 libraries, and codecs.
 
 The `k` command and both REPLs default to `uvm-wasm`. The `k` command
-uses the JavaScript interpreter for open wire schemas when no engine is
-specified. Use `--engine=js-interpreter` to select it explicitly.
+uses the JavaScript interpreter for open wire schemas or to confirm UVM
+failure when no engine is specified. Use `--engine=js-interpreter` to
+select it explicitly.
 
 To build the offline browser REPL, run `npm run build:repl-html` and
 open `repl.html`. The [REPL guide](DOCS/REPL.md) lists the terminal and

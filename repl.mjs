@@ -1656,6 +1656,16 @@ async function executeExpressionWithUVM(annotated, state) {
   try {
     const executeStart = performance.now();
     const exec = await runner.execute(inputWire);
+    if (exec.status === "FAILED") {
+      const uvmExecuteMs = performance.now() - executeStart;
+      const fallback = await executeExpressionWithKVMWasm(annotated, state);
+      return {
+        result: fallback.result,
+        backendCompileMs: backendCompileMs + fallback.backendCompileMs,
+        executeMs: uvmExecuteMs + fallback.executeMs,
+        engine: "kvm-wasm"
+      };
+    }
     let result;
     if (exec.status === "OK") {
       result = decodeEnvelopedWireToValue(exec.wire).value;

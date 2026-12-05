@@ -61,7 +61,7 @@ if ./k.mjs '/b' "$TMP_DIR/a.wire" > "$TMP_DIR/failed.wire" 2> "$TMP_DIR/failed.e
   exit 1
 fi
 test ! -s "$TMP_DIR/failed.wire"
-grep -q 'k expression failed in UVM' "$TMP_DIR/failed.err"
+grep -q 'k expression evaluated to undefined' "$TMP_DIR/failed.err"
 node ./codecs/unit.mjs --parse | ./kvm.mjs "$TMP_DIR/export.ko" | node ./codecs/unit.mjs --print | grep -qx '{}'
 if ./k.mjs --lib "$TMP_DIR/export.klib" --lib "$TMP_DIR/export.klib" '()' > "$TMP_DIR/two-lib.out" 2> "$TMP_DIR/two-lib.err"; then
   echo "expected repeated --lib to fail" >&2

@@ -132,6 +132,8 @@ The page embeds the compiler and linker, loads them on first use of
 `uvm-wasm`, and runs entirely offline.
 If UVM cannot specialize an open input envelope, the REPL evaluates the
 expression with the JavaScript interpreter and reports that engine in the timing.
+If compiled UVM returns failure, the REPL retries with kVM Wasm to distinguish
+an undefined relation from a failure of UVM's concrete specialization.
 The `k` command and both REPLs use UVM without optional kernel fusion and table
 synthesis because the fused path can fail on valid IEEE arithmetic inputs.
 
