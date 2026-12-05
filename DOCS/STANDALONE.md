@@ -56,5 +56,6 @@ node uvm/bin/uvm-compile.mjs --target=wasm \
   --input-pattern '[["closed-product",[]]]' '{} |ok' -o "$out/uvm.wasm"
 ```
 
-The native builds use Clang. UVM also uses Clang and `wasm-ld` for Wasm.
+The native builds use Clang. UVM Wasm uses the bundled WebAssembly compiler
+on every platform.
 kVM and kTVM use WABT for their Wasm builds.

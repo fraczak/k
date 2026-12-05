@@ -125,8 +125,9 @@ The shortcuts `--wasm`, `--ktvm`, `--uvm`, and `--js` select
 `kvm-wasm`, `ktvm-wasm`, `uvm-wasm`, and `js-interpreter`, respectively.
 The corresponding short names also work with `:engine` and `--engine`.
 
-The terminal uses Clang and `wasm-ld` for `uvm-wasm`. To use it in
-the browser, run `npm run build:repl-html` and open `repl.html`.
+The terminal uses the bundled WebAssembly compiler for `uvm-wasm` on every
+platform. To use it in the browser, run
+`npm run build:repl-html` and open `repl.html`.
 The page embeds the compiler and linker, loads them on first use of
 `uvm-wasm`, and runs entirely offline.
 

@@ -69,10 +69,10 @@
         "k-vm": "kvm.mjs"
     },
     "dependencies": {
+        "browsercc": "0.1.1",
         "wabt": "^1.0.39"
     },
     "devDependencies": {
-        "browsercc": "0.1.1",
         "esbuild": "^0.28.2",
         "jiwson": "^0.1.2"
     },

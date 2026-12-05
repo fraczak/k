@@ -16,6 +16,7 @@ import { promisify } from "node:util";
 
 import { PersistentExecutable } from "../harness/persistent.mjs";
 import { generateUVMC } from "./compile-c.mjs";
+import { compileWithBundledToolchain } from "./wasm-toolchain.mjs";
 import { decodeExecutionOutcome, instantiateUVMWasm, STAT_EXPORTS, UVM_WASM_LINKER_FLAGS } from "./wasm.mjs";
 
 export { generateUVMC, normalizeInputPlist, normalizeKObject } from "./compile-c.mjs";
@@ -36,13 +37,15 @@ async function compileCWithClang(
     driver = "server.c"
   }
 ) {
+  if (target === "wasm") {
+    await compileWithBundledToolchain(cSource, outputPath, UVM_WASM_LINKER_FLAGS);
+    return;
+  }
+
   const srcFile = join(scratchDir, "uvm_program.c");
   await writeFile(srcFile, cSource);
 
-  const targetFlags = target === "wasm"
-    ? ["--target=wasm32", "-ffreestanding", "-nostdlib",
-       ...UVM_WASM_LINKER_FLAGS.map((flag) => `-Wl,${flag}`)]
-    : [join(runtimeDir, driver)];
+  const targetFlags = [join(runtimeDir, driver)];
 
   const optFlags = clangOpt.split(/\s+/).filter(Boolean);
   const args = [

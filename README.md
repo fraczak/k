@@ -69,8 +69,8 @@ node codecs/unit.mjs --parse |
 ```
 
 It prints `"ok"`. kTVM and UVM specialize to a closed input schema,
-such as the `?{}` contract above. Native builds use Clang, and building
-UVM Wasm from the terminal also uses `wasm-ld`. The
+such as the `?{}` contract above. Native builds use Clang. UVM Wasm uses
+the bundled WebAssembly compiler on every platform. The
 [standalone guide](DOCS/STANDALONE.md) shows how to build and run all six
 engine and target combinations.
 
