@@ -8,7 +8,7 @@
  */
 
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -26,39 +26,31 @@ const runtimeDir = fileURLToPath(new URL("./runtime", import.meta.url));
 
 const SERVER_HEADER_BYTES = (1 + STAT_EXPORTS.length) * 4;
 
-async function compileCWithClang(
+async function compileNativeC(
   cSource,
   scratchDir,
   outputPath,
   {
-    target,
     clang = process.env.CLANG || process.env.CC || "clang",
     clangOpt = "-O3",
     driver = "server.c"
   }
 ) {
-  if (target === "wasm") {
-    await compileWithBundledToolchain(cSource, outputPath, UVM_WASM_LINKER_FLAGS);
-    return;
-  }
-
   const srcFile = join(scratchDir, "uvm_program.c");
   await writeFile(srcFile, cSource);
-
-  const targetFlags = [join(runtimeDir, driver)];
 
   const optFlags = clangOpt.split(/\s+/).filter(Boolean);
   const args = [
     "-std=c11", "-Wall", "-Wextra",
     "-Wno-unused-label", "-Wno-unused-function", "-Wno-unused-variable",
     "-Wno-unused-but-set-variable", ...optFlags, "-I", runtimeDir, srcFile,
-    ...targetFlags, "-o", outputPath
+    join(runtimeDir, driver), "-o", outputPath
   ];
   try {
     await execFileAsync(clang, args, { maxBuffer: 16 * 1024 * 1024 });
   } catch (error) {
     if (!error.stderr) throw error;
-    throw new Error(`UVM ${target} compilation failed (exit ${error.code}):\n${error.stderr}`, { cause: error });
+    throw new Error(`UVM native compilation failed (exit ${error.code}):\n${error.stderr}`, { cause: error });
   }
 }
 
@@ -75,8 +67,7 @@ export async function compileUVMExecutable(
   const generated = generateUVMC(sourceOrObject, inputPattern, options);
   const scratch = await mkdtemp(join(tmpdir(), "k-uvm-exe-"));
   try {
-    await compileCWithClang(generated.cSource, scratch, outputPath, {
-      target: "llvm",
+    await compileNativeC(generated.cSource, scratch, outputPath, {
       clang,
       clangOpt,
       driver: "stdio.c"
@@ -90,19 +81,11 @@ export async function compileUVMExecutable(
 export async function compileUVMWasm(
   sourceOrObject,
   inputPattern,
-  { clang, clangOpt, ...options } = {}
+  { clangOpt = "-O3", ...options } = {}
 ) {
   const generated = generateUVMC(sourceOrObject, inputPattern, options);
-  const scratch = await mkdtemp(join(tmpdir(), "k-uvm-wasm-"));
-  try {
-    const outputPath = join(scratch, "uvm.wasm");
-    await compileCWithClang(generated.cSource, scratch, outputPath, {
-      target: "wasm", clang, clangOpt
-    });
-    return { wasmBytes: await readFile(outputPath), compiledStats: generated.stats };
-  } finally {
-    await rm(scratch, { recursive: true, force: true });
-  }
+  const wasmBytes = await compileWithBundledToolchain(generated.cSource, UVM_WASM_LINKER_FLAGS, clangOpt);
+  return { wasmBytes, compiledStats: generated.stats };
 }
 
 export async function compileUVMTarget(
@@ -120,7 +103,7 @@ export async function compileUVMTarget(
   }
   if (target === "wasm") {
     const { wasmBytes, compiledStats } = await compileUVMWasm(sourceOrObject, inputPattern, {
-      clang, clangOpt, ...options
+      clangOpt, ...options
     });
     return { compiledStats, ...await instantiateUVMWasm(wasmBytes) };
   }
@@ -130,8 +113,7 @@ export async function compileUVMTarget(
 
   try {
     const outPath = join(scratch, "uvm_server");
-    await compileCWithClang(generated.cSource, scratch, outPath, {
-      target,
+    await compileNativeC(generated.cSource, scratch, outPath, {
       clang,
       clangOpt,
       driver: "server.c"

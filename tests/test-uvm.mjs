@@ -32,7 +32,7 @@ import { encodeHeaderBitsForPlist } from "../ktvm/wasm/lower-wasm.mjs";
 import { useSpecsFor } from "./helpers/cli.mjs";
 import { createPolySuite } from "../harness/suites/poly.mjs";
 import { makeWorkloads } from "../harness/experiments/workloads.mjs";
-import { compileUVMTarget, compileUVMExecutable } from "../uvm/index.mjs";
+import { compileUVMTarget, compileUVMExecutable, compileUVMWasm } from "../uvm/index.mjs";
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const UNIT = Value.product({});
@@ -489,6 +489,18 @@ async function testStandaloneExecutableCli() {
 
 async function main() {
   console.log("Running UVM test suite...");
+  const wasmProgram = "?{} {} |ok";
+  const unitSchema = [["closed-product", []]];
+  const { wasmBytes } = await compileUVMWasm(wasmProgram, unitSchema, {
+    clang: "unavailable-host-clang",
+    clangOpt: "-O0"
+  });
+  assert.ok(WebAssembly.validate(wasmBytes), "UVM Wasm builds without host Clang");
+  const priorExitCode = process.exitCode;
+  await assert.rejects(compileUVMWasm(wasmProgram, unitSchema, {
+    clangOpt: "--invalid-option"
+  }), /unknown argument/);
+  assert.equal(process.exitCode, priorExitCode, "bundled compiler failure leaves host exit status alone");
   await testImmediateBoundaries();
   await testPerceusRcAndTaggedTuples();
   await testMalformedWireAndHeaderEquivalence();

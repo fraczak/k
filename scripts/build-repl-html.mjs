@@ -7,7 +7,7 @@ import { createRequire } from "node:module";
 import { gzipSync } from "node:zlib";
 import * as esbuild from "esbuild";
 import { DEFAULT_REPL_ENGINE, REPL_ENGINES } from "../repl-engines.mjs";
-import { tarContents } from "browsercc";
+import { compilerHeaders } from "../uvm/bundled-wasm.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -225,12 +225,8 @@ const compilerWorker = await esbuild.build({
   external: ["module"], // Emscripten's Node-only branch
   write: false
 });
-const headers = {};
 const headerArchive = fs.readFileSync(path.join(compilerDist, "sysroot.tar"));
-for (const { name, content } of tarContents(headerArchive)) {
-  const header = name.match(/^lib\/clang\/\d+\/include\/(stddef\.h|stdint\.h|__stddef_\w+\.h)$/);
-  if (header) headers[`/include/${header[1]}`] = Buffer.from(content).toString("utf8");
-}
+const headers = compilerHeaders(headerArchive);
 const toolchain = JSON.stringify({
   workerSource: compilerWorker.outputFiles[0].text,
   headers,
