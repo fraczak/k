@@ -87,13 +87,13 @@ See [patterns and canonical identity](PATTERNS.md).
 ## Codecs
 
 ```text
+:load lib/integer.k
 :codec load codecs/int.mjs
 :input int.mjs 42
 inc
 ```
 
-Load `lib/integer.k` before using `inc`.
-The codec supplies the integer value; the library supplies the relation.
+The codec supplies the integer value, and the library supplies `inc`.
 
 Codecs export `parse` and `print`. Input uses the codec explicitly selected
 with `:input`. When the text is omitted, the next line is parsed as external
@@ -139,13 +139,14 @@ and canonical references.
 ## Export
 
 ```text
+:load lib/integer.k
 :klib session.klib
 :ko increment.ko inc
 ```
 
-The second command requires `inc` in the active session. Libraries store
-definitions and aliases with `main: null`. Executable objects have a main
-relation and a `KOBJ\n` container header.
+The library supplies `inc`. Libraries store definitions and aliases with
+`main: null`. Executable objects have a main relation and a `KOBJ\n`
+container header.
 See [file formats](FILE_FORMATS.md) for inspection, validation, and CLI execution.
 
 ## Browser REPL

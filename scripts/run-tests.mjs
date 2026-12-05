@@ -39,6 +39,7 @@ const tests = [
   ],
   ...derivationTests,
   ["tests/test-paper-examples.mjs", node, ["tests/test-paper-examples.mjs"]],
+  ["tests/test-doc-examples.mjs", node, ["tests/test-doc-examples.mjs"]],
   ["tests/test-hash-fuzz.mjs", node, ["tests/test-hash-fuzz.mjs"]],
   ["tests/test-hash-normalization.mjs", node, ["tests/test-hash-normalization.mjs"]],
   ["tests/test-structural-values.mjs", node, ["tests/test-structural-values.mjs"]],

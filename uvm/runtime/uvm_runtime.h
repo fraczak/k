@@ -23,7 +23,7 @@ void *memcpy(void *dst, const void *src, size_t n) {
   uint8_t *d = (uint8_t *)dst;
   const uint8_t *s = (const uint8_t *)src;
   while (n >= 8) {
-    *(uint64_t *)d = *(const uint64_t *)s;
+    __builtin_memcpy(d, s, 8);
     d += 8;
     s += 8;
     n -= 8;
@@ -37,7 +37,7 @@ void *memset(void *dst, int c, size_t n) {
   uint8_t b = (uint8_t)c;
   uint64_t w = (uint64_t)b * 0x0101010101010101ULL;
   while (n >= 8) {
-    *(uint64_t *)d = w;
+    __builtin_memcpy(d, &w, 8);
     d += 8;
     n -= 8;
   }
@@ -81,6 +81,7 @@ typedef uint64_t UVal;
 #define UTAG_PACKED   2ULL
 #define UTAG_IMM      3ULL
 #define UVAL_UNIT     3ULL /* TAG_IMM, len = 0 */
+#define UVM_SPAN_MAX_BIT 0x7FFFFFFFu
 
 #define UOBJ_TUPLE        0xFFFFu
 #define UOBJ_PACKED_SLICE 0xFFFEu
@@ -169,8 +170,8 @@ extern const int32_t UVM_IN_SCHEMA_ID;
 extern const int32_t UVM_OUT_SCHEMA_ID;
 extern const UWireBlob UVM_TAG_WIRES[];
 extern const int32_t UVM_NUM_TAGS;
-extern const UWireBlob UVM_IN_HEADERS[];
-extern const int32_t UVM_NUM_IN_HEADERS;
+extern const uint8_t UVM_IN_HDR_BYTES[];
+extern const int32_t UVM_IN_HDR_BITS;
 extern const uint8_t UVM_OUT_HDR_BYTES[];
 extern const int32_t UVM_OUT_HDR_BITS;
 
@@ -553,7 +554,7 @@ static inline uint32_t uvm_span_start(UVal v) {
 }
 
 static inline uint32_t uvm_span_end(UVal v) {
-  return (uint32_t)((v >> 2) & 0x7FFFFFFFu);
+  return (uint32_t)((v >> 2) & UVM_SPAN_MAX_BIT);
 }
 
 static inline UVal uvm_make_imm(uint64_t bits_msb, uint32_t len) {
@@ -765,20 +766,18 @@ typedef struct {
   uint8_t parent_split;
 } UScanFrame;
 
-/* General k-wire header verifier: checks headerpreset memcmp first, then general Moore bisimulation! */
+/* Only the compiled schema's header can bypass the structural comparison. */
 static int32_t uvm_verify_input_header(UVMRuntime *rt) {
   uint32_t in_bits = rt->input_bytes * 8u;
-  for (int32_t i = 0; i < UVM_NUM_IN_HEADERS; i++) {
-    uint32_t hb = (uint32_t)UVM_IN_HEADERS[i].bit_len;
-    if (in_bits < hb) continue;
+  uint32_t hb = (uint32_t)UVM_IN_HDR_BITS;
+  if (in_bits >= hb) {
     uint32_t full_bytes = hb >> 3;
-    if (full_bytes > 0u && memcmp(rt->input, UVM_IN_HEADERS[i].bytes, full_bytes) != 0) continue;
     uint32_t rem = hb & 7u;
-    if (rem > 0u) {
-      uint8_t mask = (uint8_t)(0xFFu << (8u - rem));
-      if ((rt->input[full_bytes] & mask) != (UVM_IN_HEADERS[i].bytes[full_bytes] & mask)) continue;
+    uint8_t mask = (uint8_t)(0xFFu << (8u - rem));
+    if (memcmp(rt->input, UVM_IN_HDR_BYTES, full_bytes) == 0 &&
+        (rem == 0u || (rt->input[full_bytes] & mask) == (UVM_IN_HDR_BYTES[full_bytes] & mask))) {
+      return (int32_t)hb;
     }
-    return (int32_t)hb;
   }
 
   /* General fallback: parse `pattern[]` wire header and verify bisimulation with `UVM_IN_SCHEMA_ID`! */
@@ -800,8 +799,9 @@ static int32_t uvm_verify_input_header(UVMRuntime *rt) {
     uint32_t kord = uvm_peek_u32(rt->input, pos, 3u);
     pos += 3u;
     /* core.k pattern node union tags: 0=any, 1=closed-product, 2=closed-union, 3=open-product, 4=open-union */
-    if (kord != 1u && kord != 2u) return -1;
-    uint8_t nkind = (kord == 2u) ? 1u : 0u;
+    if (kord < 1u || kord > 4u) return -1;
+    /* Open wire witnesses have the same layout when their listed edges match. */
+    uint8_t nkind = (kord == 2u || kord == 4u) ? 1u : 0u;
     int32_t e_off = (int32_t)edges_len;
     int32_t e_cnt = 0;
 
@@ -2080,7 +2080,8 @@ static UVal uvm_eval_entry(UVMRuntime *rt, UVal root_in);
 
 uint8_t *uvm_prepare(uint32_t size) {
   UVMRuntime *rt = &G_RT;
-  if (size >= (UINT32_MAX - 64u) / 8u) return NULL;
+  /* Every absolute input bit offset must fit in a span endpoint. */
+  if (size > UVM_SPAN_MAX_BIT / 8u) return NULL;
 
   /* Reset object arena & pools ONLY on first init or cleanly reset scratch arena!
    * Wait: after a clean Perceus run (`live_rc_objects == 0`), all RC chunks and

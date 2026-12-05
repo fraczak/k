@@ -8,13 +8,15 @@ client. The source parser and runtime can run without a browser.
 
 | Command | Coverage |
 | --- | --- |
-| `npm test` | Registered runtime, patterns, paper examples, codecs, hashes, objects, REPL, browser, kVM, kTVM, library, and shell suites |
+| `npm test` | Registered runtime, patterns, paper and documentation examples, codecs, hashes, objects, REPL, browser, kVM, kTVM, library, and shell suites |
 | `npm run conformance` | Shared source/object/KIR-P fixtures |
 | `npm run test:wasm` | Wasm runtime/lowering and backend shell integration |
 | `npm run test:llvm` | LLVM runtime/lowering, field-layout regression, shell integration, and shared fixtures |
 | `npm run test:backends` | Both backend suites |
 | `npm --prefix k-vscode test` | Editor grammar and expression-background tests |
 | `node tests/test-paper-examples.mjs` | Publication examples, including canonical hashes and the half adder |
+| `node tests/test-doc-examples.mjs` | Checked README, REPL, compiler, kTVM, and codec examples |
+| `lean formal/UVM.lean` | Abstract control lowering and the fixed-width UVM value layout |
 | `npm run test:package -- /path/to/installed/@fraczak/k` | Packed installation, API, command help, codec pipeline, objects, Wasm, and kTVM |
 
 The backend and editor suites are separate commands; `npm test` does not run

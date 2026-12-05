@@ -22,6 +22,7 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 
 import { Value } from "../Value.mjs";
+import k from "../index.mjs";
 import { parseValue } from "../valueIO.mjs";
 import { compileLibrary, loadLibrary, compileObjectBuffer, decodeObject } from "../object.mjs";
 import { relationPatternPropertyList } from "../kir.mjs";
@@ -80,6 +81,9 @@ async function testImmediateBoundaries() {
       const { prog, plist, inputVal, expectedVal } = makeFixedTupleSourceAndVal(nBits);
       const runner = await compileUVMTarget(prog, plist, { target });
       try {
+        if (target === "wasm" && nBits === 0) {
+          assert.equal(runner.exports.uvm_prepare(0x10000000), 0, "oversized input must be rejected before allocation");
+        }
         const res = await runner.execute(encodeToWire(inputVal, plist));
         assert.equal(res.status, "OK", `${target} ${nBits}b status`);
         assert.equal(res.stats.liveRcObjects, 0, `${target} ${nBits}b RC leak`);
@@ -213,13 +217,23 @@ async function testMalformedWireAndHeaderEquivalence() {
   assertSameKValue(nonCanonWire, validInput, "JS decodeWire accepts nonCanonWire");
 
   for (const target of ["wasm", "llvm"]) {
-    // Do NOT pass `inputWire: nonCanonWire` so the C general bisimulation verifier is exercised!
     const runner = await compileUVMTarget(prog, plist, { target });
     try {
       // 1. Non-canonical bisimilar header succeeds!
       const okRes = await runner.execute(nonCanonWire);
       assert.equal(okRes.status, "OK", `${target} non-canonical bisimilar header`);
       assertSameKValue(okRes.wire, Value.variant("a", UNIT), `${target} non-canonical result`);
+
+      const otherSchema = [
+        ["closed-product", [["changed", 1], ["ignored", 1]]],
+        ["closed-union", [["a", 2], ["b", 2], ["c", 2]]],
+        ["closed-product", []]
+      ];
+      const otherWire = encodeToWire(Value.product({
+        changed: validInput.product.kept, ignored: validInput.product.ignored
+      }), otherSchema);
+      await assert.rejects(async () => runner.execute(otherWire), TypeError,
+        `${target} incompatible header with the same payload width`);
 
       // 2. Empty buffer -> TypeError
       await assert.rejects(async () => runner.execute(Buffer.alloc(0)), TypeError, `${target} empty buffer`);
@@ -323,7 +337,7 @@ async function testConformanceAndSuites() {
     const inPlist = decodeWire(inWire).pattern;
 
     for (const target of ["wasm", "llvm"]) {
-      const runner = await compileUVMTarget(program, inPlist, { target, inputWire: inWire });
+      const runner = await compileUVMTarget(program, inPlist, { target });
       try {
         const res = await runner.execute(inWire);
         assert.equal(res.status, "OK", `conformance/${path.basename(dir)}/${target}`);
@@ -341,8 +355,7 @@ async function testConformanceAndSuites() {
       for (const target of ["wasm", "llvm"]) {
         const runner = await compileUVMTarget(tc.object, tc.inputPattern, {
           target,
-          relation: tc.relHash || tc.relName,
-          inputWire: tc.inputWire
+          relation: tc.relHash || tc.relName
         });
         try {
           const res = await runner.execute(tc.inputWire);
@@ -380,6 +393,77 @@ async function testConformanceAndSuites() {
   }
 }
 
+async function testWireLabelOrder() {
+  const bmp = "\uE000";
+  const astral = "😀";
+  const inputSchema = [
+    ["closed-union", [[bmp, 1], [astral, 1]]],
+    ["closed-product", []]
+  ];
+  const program = `?< {} "${bmp}", {} "${astral}" > ()`;
+  for (const target of ["wasm", "llvm"]) {
+    const runner = await compileUVMTarget(program, inputSchema, { target });
+    try {
+      for (const tag of [bmp, astral]) {
+        const wire = encodeToWire(Value.variant(tag, UNIT), inputSchema);
+        const result = await runner.execute(wire);
+        assert.equal(result.status, "OK", `${target} UTF-8 label order`);
+        assert.deepEqual(result.wire, wire, `${target} UTF-8 tag ${JSON.stringify(tag)}`);
+      }
+    } finally {
+      await runner.close();
+    }
+  }
+}
+
+async function testExhaustiveOrderedChoice() {
+  console.log("  Checking every input of a finite schema against the K evaluator...");
+  const inputSchema = [
+    ["closed-product", [["x", 1], ["y", 1]]],
+    ["closed-union", [["f", 2], ["t", 2]]],
+    ["closed-product", []]
+  ];
+  const outputSchema = [
+    ["closed-union", [["left", 1], ["other", 1], ["right", 1]]],
+    ["closed-product", []]
+  ];
+  const program = `
+    B[] = < {} f, {} t >;
+    ?{ B[] x, B[] y } <
+      { .x /t |left result, .y /f gate } .result,
+      .x /t |right,
+      .y /t |other
+    > ?< {} left, {} other, {} right >
+  `;
+  const reference = k.compile(program);
+  const cases = [];
+  for (const x of ["f", "t"]) {
+    for (const y of ["f", "t"]) {
+      const input = Value.product({ x: Value.variant(x, UNIT), y: Value.variant(y, UNIT) });
+      const wire = encodeToWire(input, inputSchema);
+      const result = reference(decodeWire(wire).value);
+      cases.push({ wire, result, label: `${x},${y}` });
+    }
+  }
+  assert.deepEqual(cases.map(({ result }) => result?.tag), [undefined, "other", "left", "right"]);
+
+  for (const target of ["wasm", "llvm"]) {
+    const runner = await compileUVMTarget(program, inputSchema, { target });
+    try {
+      for (const { wire, result, label } of cases) {
+        const actual = await runner.execute(wire);
+        assert.equal(actual.status, result ? "OK" : "FAILED", `${target} ${label}`);
+        if (result) {
+          assert.deepEqual(actual.wire, encodeToWire(result, outputSchema), `${target} ${label} wire`);
+        }
+        assert.equal(actual.stats.liveRcObjects, 0, `${target} ${label} live references`);
+      }
+    } finally {
+      await runner.close();
+    }
+  }
+}
+
 async function testStandaloneExecutableCli() {
   console.log("  [6/6] Testing standalone stdio executable exit codes (0=OK, 1=FAILED, 2=MALFORMED)...");
   const scratch = await mkdtemp(path.join(tmpdir(), "k-uvm-cli-"));
@@ -410,6 +494,8 @@ async function main() {
   await testMalformedWireAndHeaderEquivalence();
   await testDeepNonTailAppend10k();
   await testConformanceAndSuites();
+  await testWireLabelOrder();
+  await testExhaustiveOrderedChoice();
   await testStandaloneExecutableCli();
   console.log("All UVM tests passed!");
 }

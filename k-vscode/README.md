@@ -64,8 +64,7 @@ unions).
 
 ```bash
 cd k-vscode
-npm install
-npx vsce package --no-dependencies  # produces k-language-<version>.vsix
+npx --yes @vscode/vsce package --no-dependencies
 ```
 
 Then in VS Code: **Extensions → ⋯ → Install from VSIX…** and select the generated file.

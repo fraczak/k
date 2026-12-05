@@ -86,7 +86,7 @@ export function encodeTagWireBits(tagStr) {
   return { bytes, bitLen };
 }
 
-export function analyzeSchemas(mod, { entry = null, acceptedInputPlists = [] } = {}) {
+export function analyzeSchemas(mod, { entry = null } = {}) {
   const entryName = entry || mod.entry;
   const procMap = new Map((mod.procs || []).map((p) => [p.name, p]));
   const kernelMap = new Map((mod.kernels || []).map((k) => [k.name, k]));
@@ -397,20 +397,6 @@ export function analyzeSchemas(mod, { entry = null, acceptedInputPlists = [] } =
   // Pre-encode input/output headers
   const inHeader = encodePatternHeaderBits(inPlist);
   const outHeader = encodePatternHeaderBits(outPlist);
-  const headerPresets = [inHeader];
-  const seenHdrHex = new Set([Buffer.from(inHeader.bytes).toString("hex") + ":" + inHeader.bitLen]);
-  for (const extraPl of acceptedInputPlists || []) {
-    if (!extraPl) continue;
-    try {
-      const h = encodePatternHeaderBits(extraPl);
-      const hk = Buffer.from(h.bytes).toString("hex") + ":" + h.bitLen;
-      if (!seenHdrHex.has(hk)) {
-        seenHdrHex.add(hk);
-        headerPresets.push(h);
-      }
-    } catch { /* ignore */ }
-  }
-
   return {
     entryName,
     entryTarget,
@@ -420,7 +406,6 @@ export function analyzeSchemas(mod, { entry = null, acceptedInputPlists = [] } =
     outSchemaId,
     inHeader,
     outHeader,
-    headerPresets,
     tagStrings,
     tagToId,
     internTag,

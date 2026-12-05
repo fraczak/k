@@ -9,12 +9,14 @@
  * `k-wire` envelopes using K's `intersectPropertyListPatterns`.
  */
 
+import { Buffer } from "node:buffer";
 import { intersectPropertyListPatterns } from "../codecs/runtime/codec.mjs";
 import { choiceWidth } from "../codecs/runtime/prefix-codec.mjs";
 import { KTVMSchemaError, S } from "./ast.mjs";
 
 export function compareLabels(a, b) {
-  return a < b ? -1 : a > b ? 1 : 0;
+  // Packed field and tag positions follow the wire codec's UTF-8 order.
+  return Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
 }
 
 export function isClosedSchemaKind(kind) {

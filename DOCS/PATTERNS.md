@@ -68,14 +68,15 @@ available tags. A variant payload still selects one tag.
 Repeated variables express equality of schema constraints:
 
 ```k
-?{ X first, X second }
+{ {} first, {} second } ?{ X first, X second }
 ```
 
-The two fields must have compatible shared schema constraints; their payloads
-need not be equal. Anonymous wildcards do not impose that sharing:
+The two fields must have compatible schemas and can hold different values.
+Anonymous wildcards allow independent schemas. This example gives the second
+field a union schema.
 
 ```k
-?{ (...) first, (...) second }
+{ {} first, {} |hello second } ?{ (...) first, (...) second }
 ```
 
 Pattern variables in a relation have relation-definition scope.
@@ -91,10 +92,10 @@ pair[A, B] = { A first, B second };
 list[X] = < {} nil, { X car, Y cdr } cons > = Y;
 ```
 
-A filter applies a template:
+After entering those definitions, use the template in a filter.
 
 ```k
-?pair[bit[], bits[]]
+{ {} |0 first, {} |_|1 second } ?pair[bit[], bits[]]
 ```
 
 Template applications can be nested inside patterns, including arguments such
@@ -151,7 +152,7 @@ closed_same_pair[] = { T first, T second };
 any_pair[] = { (...) first, (...) second };
 ```
 
-All four use the skeleton:
+The canonical printer displays the same skeleton for all four definitions.
 
 ```k
 @KqTBNkznjWWwync2Mm94XjCez63neJBJtgYcJJEE5kEm[X0, X1] = {

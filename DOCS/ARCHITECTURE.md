@@ -48,21 +48,25 @@ The execution representations have distinct roles:
 | --- | --- | --- |
 | KIR-P | `kir.mjs` | Portable export of object relations and pattern graphs |
 | kVM | `kvm.mjs` | Register instructions, polymorphic templates, and specialization |
-| kTVM | `ktvm/` | Packed-wire transducer VM: bit-stream lowering, optimization, Wasm & LLVM backends |
+| kTVM | `ktvm/` | Packed-wire transducers with WebAssembly and native C targets |
+| UVM | `uvm/` | Tagged runtime values and synchronous kernels with a shared C11 emitter |
 
-KIR-P envelope specialization (`retypeObjectRelation` and related functions)
-can rerun contract derivation. kVM template specialization (`specializeKVM`)
-works on already lowered templates and their principal contracts.
-Do not treat these as the same pass.
+KIR-P envelope specialization can rerun contract derivation. The
+`specializeKVM` pass works on already lowered kVM templates and their
+principal contracts.
 
-The Wasm and LLVM backends lower kVM instructions through
-`backends/wasm/src/kvm2wasm.mjs` and `backends/llvm/src/kvm2llvm.mjs`.
-In parallel, `ktvm/wasm/` and `ktvm/llvm/` lower packed-wire kTVM modules
-directly to WebAssembly and LLVM IR over `BitDeque` bit-streams.
-`backend-api.mjs` exposes the shared compiler/backend API.
+The kVM target emitters are `backends/wasm/src/kvm2wasm.mjs` and
+`backends/llvm/src/kvm2llvm.mjs`. kTVM emits WAT from `ktvm/wasm/` and
+C from `ktvm/llvm/`. UVM specializes through the kTVM front end,
+analyzes schema layouts in `uvm/schema-analyze.mjs`, and plans
+control flow and ownership in `uvm/plan-procs.mjs`. Its C emitter
+produces one translation unit for both targets, with Clang emitting
+the native executable or the freestanding Wasm module.
 
+The [standalone guide](STANDALONE.md) covers the three compiler CLIs.
 See the [KIR-P](KIR_V1.md), [kVM](KVM_EXECUTION_MODEL.md), and
-[kTVM](KTVM_SPEC.md) references for their contracts.
+[kTVM](KTVM_SPEC.md) references for their contracts, and
+[compiler verification](SEMANTICS.md) for the scope of the proofs and tests.
 
 ## Codecs and user interfaces
 
@@ -74,7 +78,7 @@ See the [KIR-P](KIR_V1.md), [kVM](KVM_EXECUTION_MODEL.md), and
 - `repl.mjs` manages sessions; `repl-codecs.mjs` handles codec loading/rendering.
 - `browser/repl-browser.mjs` implements the browser UI.
 - `scripts/build-repl-html.mjs` bundles browser shims, VFS libraries, codecs,
-  and Wasm / kTVM-Wasm resources into one HTML file.
+  kVM and kTVM runtime resources, and the UVM compiler worker into one HTML file.
 
 `core.k` defines the fixed `pattern[]` schema used to decode a stream's leading
 pattern value. This does not automatically import the library into user scope.

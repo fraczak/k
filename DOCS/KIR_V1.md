@@ -154,18 +154,12 @@ Rules:
 Use `k-inspect-object --kir` to print the current KIR-P export:
 
 ```sh
-k-compile program.k program.ko
-k-inspect-object --kir program.ko
+out=$(mktemp -d)
+node objects/compile.mjs '?{} {} |ok' "$out/program.ko"
+node objects/inspect.mjs --kir "$out/program.ko"
 ```
 
-Inside a checkout:
-
-```sh
-./objects/compile.mjs '()' /tmp/id.ko
-./objects/inspect.mjs --kir /tmp/id.ko
-```
-
-This command decodes the current object format, hydrates relation pattern
+The inspector decodes the current object format, hydrates relation pattern
 graphs through the normal object loader, and emits the current KIR-P
 textual encoding.
 
@@ -186,6 +180,7 @@ k source -> .ko / .klib -> KIR-P -> kVM template
                                       -> specialized kVM -> interpreter / Wasm / LLVM
                                  -> kTVM-P / kTVM (packed-wire)
                                       -> interpreter / Wasm / LLVM
+                                      -> UVM C11 -> Wasm / LLVM
 ```
 
 KIR-P envelope specialization is also available as a separate derivation pass,
@@ -195,8 +190,8 @@ kVM template. See [compiler architecture](ARCHITECTURE.md).
 ## Envelope Specialization
 
 The API `retypeObjectRelation(object, relationName, inputPattern)` exports
-envelope-specialized KIR-P. The pass re-runs contract derivation as
-if the entry program were:
+envelope-specialized KIR-P. The pass re-runs contract derivation with a
+filter before the entry relation. Its schematic form is:
 
 ```k
 ?inputPattern relationName

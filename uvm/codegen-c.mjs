@@ -243,7 +243,6 @@ export function compileMonoModuleToUVMC(
     entry = null,
     validate = true,
     verifyTables = true,
-    acceptedInputPlists = [],
     runtimeHeader
   } = {}
 ) {
@@ -254,7 +253,7 @@ export function compileMonoModuleToUVMC(
     validateModule(mod, { verifyTables });
   }
 
-  const schemaInfo = analyzeSchemas(mod, { entry, acceptedInputPlists });
+  const schemaInfo = analyzeSchemas(mod, { entry });
   const { schemaNodes, tagStrings, internTag, internSchemaExpr } = schemaInfo;
   const procPlan = planProcs(mod, schemaInfo);
   const { procs, procByName } = procPlan;
@@ -321,14 +320,8 @@ export function compileMonoModuleToUVMC(
   dataDecls.push(`const UWireBlob UVM_TAG_WIRES[] = {\n${tagRows.join(",\n")}\n};`);
   dataDecls.push(`const int32_t UVM_NUM_TAGS = ${tagStrings.length};`);
 
-  const hdrRows = [];
-  for (let i = 0; i < schemaInfo.headerPresets.length; i++) {
-    const hp = schemaInfo.headerPresets[i];
-    dataDecls.push(`static const uint8_t UVM_IN_HDR_${i}[] = ${formatByteArrayWithGuard(hp.bytes)};`);
-    hdrRows.push(`  { UVM_IN_HDR_${i}, ${hp.bitLen} }`);
-  }
-  dataDecls.push(`const UWireBlob UVM_IN_HEADERS[] = {\n${hdrRows.join(",\n")}\n};`);
-  dataDecls.push(`const int32_t UVM_NUM_IN_HEADERS = ${schemaInfo.headerPresets.length};`);
+  dataDecls.push(`const int32_t UVM_IN_HDR_BITS = ${schemaInfo.inHeader.bitLen};`);
+  dataDecls.push(`const uint8_t UVM_IN_HDR_BYTES[] = ${formatByteArrayWithGuard(schemaInfo.inHeader.bytes)};`);
   dataDecls.push(`const uint8_t UVM_OUT_HDR_BYTES[] = ${formatByteArrayWithGuard(schemaInfo.outHeader.bytes)};`);
   dataDecls.push(`const int32_t UVM_OUT_HDR_BITS = ${schemaInfo.outHeader.bitLen};`);
 

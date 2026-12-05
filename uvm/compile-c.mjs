@@ -2,7 +2,6 @@ import { compileObjectBuffer, decodeObject } from "../object.mjs";
 import { patternToPropertyList } from "../codecs/runtime/pattern-json.mjs";
 import { compileObjectToKTVM } from "../ktvm/lower-kir.mjs";
 import { optimizeKTVM } from "../ktvm/optimize/index.mjs";
-import { splitWireHeaderOnly } from "../ktvm/wire.mjs";
 import { compileMonoModuleToUVMC } from "./codegen-c.mjs";
 
 export function normalizeInputPlist(inputPattern) {
@@ -38,7 +37,6 @@ export function generateUVMC(
   inputPattern,
   {
     relation = null,
-    inputWire = null,
     fuse = true,
     tables = true,
     budgetBytes = undefined,
@@ -74,18 +72,10 @@ export function generateUVMC(
     });
   }
 
-  const acceptedInputPlists = [inPlist];
-  if (inputWire) {
-    try {
-      acceptedInputPlists.push(splitWireHeaderOnly(inputWire).headerPlist);
-    } catch { /* ignore malformed fixture hint */ }
-  }
-
   return compileMonoModuleToUVMC(opt.module, {
     entry: lowered.entry,
     validate,
     verifyTables: false, // already verified by optimizeKTVM above
-    acceptedInputPlists,
     runtimeHeader
   });
 }

@@ -353,24 +353,31 @@ A `kTVM` module may declare three kinds of immutable tables (`table &name ...`):
 ### 6.2 Verification & MWTR Optimization Contract
 
 Every `table` declaration may carry optional metadata:
-- `verified_against: @kernel_name` — asserts that the table is **bisimulation-equivalent** to the reference un-chunked `kernel` CFG over all valid `k-wire` inputs. In production compilation, static bisimulation verification is **enabled by default** (with an explicit opt-out flag for oversized tables), catching optimizer defects before code generation.
+- `verified_against: @kernel_name` — names the reference kernel for
+  the table. With verification enabled, the validator symbolically
+  compares eligible entries up to its configured verification limit.
+  This check concerns the table and its kernel.
 - `mwtr: { rho: <float>, bytes: <int>, budget_class: "L1" | "L2" | ... }` — records the worst-case asymptotic bits-per-lookup ratio $\rho^*$ computed by max-plus policy-improvement cycle-ratio computation (Cochet-Terrasson et al., 1998; [speed-eval.pdf](speed-eval.pdf)) over the table's strongly connected transition graph (with cycle weight = bits shifted, cycle time = lookups, accounting for amortized stack pops in `stack_table`), together with its static byte footprint. Default global budget is **`64 KB` (L1-resident)**, configurable via CLI/API, with graceful fallback to un-chunked `kernel` CFG on wide alphabets (`ascii[]`/`unicode[]` in `lib/djson.k`).
 
 ---
 
-## 7. Formal Soundness Properties
+## 7. Operational Guarantees and Correctness Goals
 
-A valid `kTVM` module (Section 8) executed under Section 5 satisfies four structural guarantees:
+The abstract machine relies on the structural properties below. The validator
+checks the static conditions in Section 8.
 
 1. **SPSC Linearity & Dual-Schema Soundness:** Every channel has at most one producer and at most one consumer at all times, and every operational step preserves $\mathcal{I}(c)$ (Section 3.2). No producer ever writes invalid tag ordinals or clobbers an already-prepended consumer schema.
 2. **Dynamic DAG Acyclicity & Deadlock Freedom:**
    - Every `proc` body is statically acyclic (checked by validator); recursion only extends the network forward through fresh `spawn` nodes.
    - Every `after %tok` constraint connects only data-independent siblings within the same `proc` expansion (no channel path may exist from the `after` target's outputs back to the `after` predecessor's inputs).
-   - Because `BitDeque` buffers grow dynamically (no bounded-buffer write blocking on `tee` or `mux`), no cyclic wait can form between any set of active nodes. Every live network snapshot is a finite DAG, so the pull scheduler is **provably deadlock-free**.
+   - Because `BitDeque` buffers grow dynamically (no bounded-buffer write blocking on `tee` or `mux`), no cyclic wait can form between any set of active nodes. Under the abstract machine’s finite acyclic wait graph and unblocked writes, a ready dependency can make progress. Recursive expansion can continue indefinitely.
 3. **Exact K Partiality & Branch-Order Fidelity:**
    - Every unread input channel must be explicitly attached to a `drain` node linked to a `barrier` gating sibling outputs (checked by validator). Thus discarded computations cannot fail silently.
    - `spec` evaluates branches sequentially in source order, aborts immediately on upstream input failure without rolling back, and never falls through past a diverging earlier branch.
-4. **Bit-Exact `k-wire` Equivalence:** For any closed `k-wire` input $(S_{\text{in}}, b_{\text{in}})$ compatible with `@entry`, `kTVM` produces $(S_{\text{out}}, b_{\text{out}})$ (or `FAILED`, or diverges) identically to K's reference operational semantics under `prefix-codec.mjs`.
+4. **Compiler correctness goal:** For a compatible closed input, the generated
+   program should agree with the K evaluator on the result and partial failure.
+   Conformance tests compare selected executions across engines. See
+   [compiler verification](SEMANTICS.md) for the remaining proof obligations.
 
 ---
 
@@ -541,7 +548,7 @@ _reverse = ?{ list[X] xs, list[X] acc } <
 >;
 ```
 
-**Stage 1 — Polymorphic `kTVM-P` Module (`reverse.ktvmp`):**
+**Stage 1 — Polymorphic `kTVM-P` module (`reverse.ktvmp`)**
 ```ktvm
 ktvm 0.1 poly entry @reverse;
 
@@ -583,10 +590,10 @@ proc @_reverse[$X](%xs: $list[$X], %acc: $list[$X]) -> (%out: $list[$X]) {
 }
 ```
 
-**Stage 2 — Boundary Specialization when an enveloped `list[int[]]` arrives (`reverse_int.ktvm`):**
+**Stage 2 — Boundary specialization for an enveloped `list[int[]]`**
 Suppose the input envelope supplies `S_in = $list[$int]`. Boundary refinement checks compatibility against `$list[$X]`, binds `$X := $int`, derives `S_out = $list[$int]`, and notices:
 - `cons` is accessed (`demux`/`mux`), so `cons` splits into `(%car: $int, %cdr: $list[$int])`.
-- `$int` itself is **never** projected or matched inside `@reverse`, so `%car` stays a **single opaque `BitDeque`** of schema `$int`, and `demux` copies `car` with a compiled concrete `dpda_copy($int)` while `mux` tail-splices `%acc` in $O(1)$ (`0` bits of `%acc` copied per element)!
+- `$int` itself is **never** projected or matched inside `@reverse`, so `%car` stays a **single opaque `BitDeque`** of schema `$int`, and `demux` copies its payload according to the concrete `$int` schema. A tail splice can transfer a buffer when the other buffer is empty. When both contain bits, the implementation can move bits and grow the backing store.
 - Tag bit-widths resolve statically: `cons = 0b0` (1 bit), `nil = 0b1` (1 bit).
 
 ```ktvm
@@ -614,7 +621,7 @@ proc @_reverse__int(%xs: $list_int, %acc: $list_int) -> (%out: $list_int) total 
       barrier %b;
       match /nil %xs -> %u;
       drain %u : unit -> %b;
-      gate %b, %acc -> %out;         // O(1) splice of reversed %acc
+      gate %b, %acc -> %out;         // forwards the reversed accumulator
     }
     case (/cons): {
       chan %cell    : product { car: $int, cdr: $list_int };
@@ -625,145 +632,35 @@ proc @_reverse__int(%xs: $list_int, %acc: $list_int) -> (%out: $list_int) total 
       match /cons %xs -> %cell;
       demux %cell : product { car: $int, cdr: $list_int } -> (car: %car, cdr: %cdr);
       mux (car: %car, cdr: %acc) -> %newcell : product { car: $int, cdr: $list_int };
-      wrap |cons %newcell -> %newacc; // O(1) unshift of (0b0 + car) onto %acc
+      wrap |cons %newcell -> %newacc; // prepends the cons ordinal
       spawn @_reverse__int(%cdr, %newacc) -> (%out);
     }
   }
 }
 ```
 
-### 10.2 Guarded Streaming TMC Kernel + Bit-Chunk Table: `_lsb_add` (`ktvm/fixtures/integer-streaming.k`)
+The reference VM runs both complete modules on the same closed wire
+schema. The [documentation test](../tests/test-doc-examples.mjs) runs
+them on `[1,2,3]` and checks `[3,2,1]`.
 
-Demonstrates in-register carry promotion (`reg c : enum(2)`), forward streaming `push_bits`, cooperative `yield`, $O(1)$ zero-copy tail splicing on `carry == 0`, and accelerated `chunk_table` dispatch with short-tail fallback to the exact bit-level CFG:
+### 10.2 Generated bit-chunk table for `lsb_add`
 
-```ktvm
-ktvm 0.1 mono entry @lsb_add;
+Run the optimizer suite from the repository root.
 
-schema $bits = union { 0: $bits, 1: $bits, _: unit };
-// Canonical tag codes: 0 -> 0b00, 1 -> 0b01, _ -> 0b10 (0b11 invalid)
-
-proc @lsb_add(%x: $bits, %y: $bits) -> (%out: $bits) total {
-  exec @_lsb_add_kernel(%x, %y) -> (%out);
-}
-
-kernel @_lsb_add_kernel(%x: $bits, %y: $bits) -> (%out: $bits) total tmc {
-  reg c : enum(2) = 0;
-
-  entry:
-    yield %out, 64;
-    table_step &tab_lsb_add, c, (%x, %y), (%out) -> exits {
-      short: slow_step,
-      0:     exit_zero_done,
-      1:     exit_carry_done,
-      2:     exit_splice_y,
-      3:     exit_splice_x,
-      fail:  err
-    };
-
-  slow_step:
-    %tx = peek_bits %x, @0, 2 else err;
-    %ty = peek_bits %y, @0, 2 else err;
-    switch_bits %tx {
-      case 0b10: goto x_end;
-      case 0b00: goto x_0;
-      case 0b01: goto x_1;
-      default:   goto err;
-    }
-
-  x_end:
-    switch_bits %ty {
-      case 0b10: goto both_end;
-      case 0b00: goto x_end_y_nz;
-      case 0b01: goto x_end_y_nz;
-      default:   goto err;
-    }
-
-  both_end:
-    shift_tag %x, 2 -> unit;
-    shift_tag %y, 2 -> unit;
-    drain_guard %x : unit;
-    drain_guard %y : unit;
-    switch_reg c {
-      case 0: goto exit_zero_done;
-      case 1: goto exit_carry_done;
-    }
-
-  x_end_y_nz:
-    switch_reg c {
-      case 0: goto x_end_splice_y;
-      case 1: goto x_end_prop_carry;
-    }
-
-  x_end_splice_y:
-    shift_tag %x, 2 -> unit;
-    drain_guard %x : unit;
-    goto exit_splice_y;
-
-  x_end_prop_carry:
-    // y_bit + carry=1: 0+1 -> emit 1, c=0; 1+1 -> emit 0, c=1
-    shift_tag %y, 2 -> $bits;
-    switch_bits %ty {
-      case 0b00: goto emit_1_c0;
-      case 0b01: goto emit_0_c1;
-      default:   goto err;
-    }
-
-  // (x_0, x_1 symmetric full-adder states omitted for brevity;
-  //  each shifts consumed tags, pushes sum tag to %out, updates c, goto entry)
-  x_0:
-    goto err;
-  x_1:
-    goto err;
-
-  emit_1_c0:
-    push_bits %out, 0b01, 2;
-    set_reg c, 0;
-    goto entry;
-
-  emit_0_c1:
-    push_bits %out, 0b00, 2;
-    set_reg c, 1;
-    goto entry;
-
-  exit_zero_done:
-    push_bits %out, 0b10, 2;         // emit '_'
-    close %out;
-    retire;
-
-  exit_carry_done:
-    push_bits %out, 0b01, 2;         // emit '1'
-    push_bits %out, 0b10, 2;         // emit '_'
-    close %out;
-    retire;
-
-  exit_splice_y:
-    splice %y -> %out;               // O(1) zero-copy tail splice!
-    retire;
-
-  exit_splice_x:
-    splice %x -> %out;               // O(1) zero-copy tail splice!
-    retire;
-
-  err:
-    fail;
-}
-
-table &tab_lsb_add chunk_table {
-  states: 2;
-  inputs: [
-    { port: 0, raw_bits: 8, eff_bits: 8, compress: none },
-    { port: 1, raw_bits: 8, eff_bits: 8, compress: none }
-  ];
-  outputs: [ { port: 0, mode: push, max_emit_bits: 10 } ];
-  verified_against: @_lsb_add_kernel;
-  mwtr: { rho: 16.0, bytes: 196608, budget_class: "L2" };
-  packed_base64 "AAA=";              // placeholder in spec example
-}
+```sh
+node ktvm/test-optimize.mjs
 ```
 
-### 10.3 Virtual-Stack Kernel: Online `_lsb_trim` (`ktvm/fixtures/integer-streaming.k`)
+The `lsb_add` test lowers [the integer fixture](../ktvm/fixtures/integer-streaming.k),
+generates a populated carry table, round-trips its textual module, and
+checks the optimized result against the original. It also checks
+register promotion and table lookups.
 
-Demonstrates a first-class kernel-local LIFO bit-stack (`stack z : bits`) accelerating single-pass trailing-zero trimming without an external `BitDeque` channel:
+### 10.3 Virtual-stack excerpt for `_lsb_trim`
+
+This excerpt illustrates the kernel-local LIFO bit stack. The complete
+kernel and table are generated from [the integer fixture](../ktvm/fixtures/integer-streaming.k)
+and exercised by [the optimizer tests](../ktvm/test-optimize.mjs).
 
 ```ktvm
 kernel @_lsb_trim_kernel(%in: $bits) -> (%out: $bits) total tmc {
@@ -831,9 +728,12 @@ kernel @_lsb_trim_kernel(%in: $bits) -> (%out: $bits) total tmc {
 }
 ```
 
-### 10.4 Branching Recursion with Sequential Sibling Settlement: Karatsuba `lsb_mul`
+### 10.4 Branching recursion excerpt for Karatsuba `lsb_mul`
 
-Demonstrates explicit `after %tok` sequencing on the 3 branching recursive `lsb_mul` calls (derived statically from `isBranchingRecursive`), keeping peak live network topology $O(\log n)$ instead of $O(n^{\log_2 3})$ while preserving textbook non-tail recursion:
+This excerpt illustrates the emitted `after %tok` dependencies between
+recursive siblings. The helper declarations live in the generated
+module. [The Wasm suite](../ktvm/wasm/test-wasm.mjs) exercises compiled
+Karatsuba multiplication.
 
 ```ktvm
 proc @lsb_mul_karatsuba(%x: $bits, %y: $bits) -> (%out: $bits) branching total {
@@ -880,20 +780,20 @@ proc @lsb_mul_karatsuba(%x: $bits, %y: $bits) -> (%out: $bits) branching total {
 ### 11.1 Production Implementation (`ktvm/`, Peer Backend Alongside `kVM`)
 
 1. **Core IR, Validator, Specializer & Reference VM (`ktvm/`):**
-   - `ast.mjs`, `parser.mjs`, `printer.mjs`, `json.mjs`: round-trip `.ktvmp`/`.ktvm` DSL + `format: "k-tvm"` JSON export.
+   - `ast.mjs`, `parser.mjs`, `printer.mjs`: round-trip `.ktvmp`/`.ktvm` DSL + `format: "k-tvm"` JSON export.
    - `schema.mjs`: Moore quotient minimization (`mooreKey`, `schemasEquivalent`), node-list prefix derivatives (`normalizeNodeList`, `nodeListComplete`, `stepNodeListTag`, `stepNodeListLabel`), bit-level $s$-language wire equivalence (`wireLanguageKey`, `wireLanguagesEqual`), and bridge to K's `intersectPropertyListPatterns`.
-   - `validator.mjs`: enforces all 6 static validation rules (Section 8)—including SPSC linearity, `(prodSchema, consSchema)` checking, DAG acyclicity, and always-on table-to-`CFG` bisimulation verification.
+   - `validator.mjs`: enforces all 6 static validation rules (Section 8)—including SPSC linearity, `(prodSchema, consSchema)` checking, DAG acyclicity, and default table-to-`CFG` verification.
    - `bit-deque.mjs`: power-of-2 ring-buffer `BitDeque` ADT (full 8-tuple channel state + `prodNodeList`/`consNodeList` helpers) with configurable byte quotas (`maxBitDequeBytes`).
-   - `specialize.mjs`: standalone `specializeKTVM(ktvmp, entry, S_in)` → `SchemaError` or concrete envelope-free `.ktvm` + `S_out`.
+   - `specialize.mjs`: standalone `specializeKTVM(mod, entry, inputPlist)` returns the specialized module, entry, and boundary schemas or throws a schema error.
    - `vm.mjs` & `wire.mjs`: strictly iterative small-step reference interpreter, unified 1-state DPDA `SchemaCursor`, aligned-offset raw-buffer scanner (`scanBufferAlignedOffset`), iterative `k-wire` boundary codec, and runtime quotas (`maxBitDequeBytes`, `maxNodes`, `maxSteps`).
    - Verified by `ktvm/test-ktvm.mjs`.
-2. **`KIR-P → kTVM-P` Lowering & Full Standard-Library Parity (`ktvm/lower-kir.mjs`):**
+2. **KIR-P lowering and standard-library checks (`ktvm/lower-kir.mjs`)**
    - Lowers all `KIR-P` opcodes (`usedPaths`, deterministic `switch` vs. `spec`, `isBranchingRecursive` `after %tok`, optional `retypeObjectRelationForBackend` fallback).
    - Exposed via `backend-api.mjs`, `harness/cli.mjs`, and `npm test` while keeping `lib/*.k` untouched.
    - Verified by `ktvm/test-conformance.mjs` against `conformance/`, `lib/generic.k`, `lib/integer.k`, `lib/ieee.k`, `lib/djson.k`, `ktvm/fixtures/integer-streaming.k`, and differential fuzzing.
 3. **Verified `kTVM → kTVM` Optimization Passes (`ktvm/optimize/`):**
    - CPS symbolic `kernel` fusion, bounded short-bit unfolding, entry-guard `spec → switch` compilation, and TMC forward streaming (register & local LIFO `stack` promotion).
-   - Bit-chunk / stack-chunk / heterogeneous FSM table synthesis (`SWAR` compression, `64 KB` default L1 `MWTR` budget, graceful wide-alphabet `CFG` fallback, always-on bisimulation verification).
+   - Bit-chunk / stack-chunk / heterogeneous FSM table synthesis (`SWAR` compression, `64 KB` default L1 `MWTR` budget, graceful wide-alphabet `CFG` fallback, default symbolic table verification).
    - Verified by `ktvm/test-optimize.mjs`.
 4. **WebAssembly & Native C/LLVM Backends (`ktvm/wasm/`, `ktvm/llvm/`):**
    - `ktvm/wasm/` lowers concrete `.ktvm` to WAT/Wasm via `wabt` with a bump arena, `<= 128b`-inline + growable power-of-2 ring-buffer `BitDeque`s with global quota, static data segments for chunk tables, and an iterative worklist pull scheduler. Integrated directly into the terminal and browser REPLs (`:engine ktvm-wasm` / `--engine=ktvm-wasm`) and verified by `ktvm/wasm/test-wasm.mjs`.

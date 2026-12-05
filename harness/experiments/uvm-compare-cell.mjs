@@ -220,7 +220,7 @@ async function buildRunner(w, scratch) {
   const rel = w.relation;
   if (vm === "uvm") {
     const { compileUVMTarget } = await load("uvm/index.mjs");
-    const r = await compileUVMTarget(w.lib, w.inPlist, { relation: rel, target, inputWire: w.sampleWire });
+    const r = await compileUVMTarget(w.lib, w.inPlist, { relation: rel, target });
     return {
       info: r.compiledStats,
       wasmMemBytes: () => (r.exports?.memory ? r.exports.memory.buffer.byteLength : null),

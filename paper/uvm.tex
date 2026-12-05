@@ -207,7 +207,12 @@ reverse based on \texttt{append}, reported runtime counters show 50,005,000 heap
 allocation requests and 50,004,999 freelist reuses. No reference-counted
 objects remain live after the output has been written. These checks
 cover selected instances of the compiler's obligations at the wire,
-ownership, and control boundaries.
+ownership, and control boundaries. The repository's Lean development
+proves a value-level theorem for abstract continuation lowering and
+checks the fixed-width layout of runtime values. It uses abstract
+callee outcomes and shared primitive operations. The link from that
+model to the full compiler and the emitted target code remains a
+verification obligation.
 
 Table~\ref{tab:results} gives representative measurements from the
 project's four-regime comparison. It used an eight-core Linux
