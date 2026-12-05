@@ -17,7 +17,7 @@ import { compareLabels, isClosedPlist } from "./ktvm/schema.mjs";
 import { decodeEnvelopedWireToValue, encodeValueToEnvelopedWire } from "./ktvm/wire.mjs";
 import {
   DEFAULT_REPL_ENGINE, REPL_ENGINES, REPL_ENGINE_ALIASES, REPL_ENGINE_NAMES,
-  UVM_FRONTEND_OPTIONS, resolveEngine
+  resolveEngine
 } from "./repl-engines.mjs";
 import { exportPatternGraph } from "./codecs/runtime/codec.mjs";
 import { patternToPropertyList } from "./codecs/runtime/pattern-json.mjs";
@@ -1645,7 +1645,7 @@ async function executeExpressionWithUVM(annotated, state) {
   const { compileUVMTarget } = await import("./uvm/index.mjs");
   let runner;
   try {
-    runner = await compileUVMTarget(obj, inputPlist, { target: "wasm", ...UVM_FRONTEND_OPTIONS });
+    runner = await compileUVMTarget(obj, inputPlist, { target: "wasm" });
   } catch (error) {
     if (!(error instanceof KTVMSchemaError) || isClosedPlist(inputValue.pattern)) throw error;
     const backendCompileMs = performance.now() - backendCompileStart;

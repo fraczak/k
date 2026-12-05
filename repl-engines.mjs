@@ -1,8 +1,5 @@
 export const DEFAULT_REPL_ENGINE = "uvm-wasm";
 
-// The fused UVM path can reject valid IEEE arithmetic inputs.
-export const UVM_FRONTEND_OPTIONS = Object.freeze({ fuse: false, tables: false });
-
 export const REPL_ENGINES = {
   "kvm-wasm": "kVM compiled to WebAssembly",
   "ktvm-wasm": "kTVM compiled to WebAssembly",

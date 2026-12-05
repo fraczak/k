@@ -32,7 +32,7 @@ import { encodeHeaderBitsForPlist } from "../ktvm/wasm/lower-wasm.mjs";
 import { useSpecsFor } from "./helpers/cli.mjs";
 import { createPolySuite } from "../harness/suites/poly.mjs";
 import { makeWorkloads } from "../harness/experiments/workloads.mjs";
-import { compileUVMTarget, compileUVMExecutable, compileUVMWasm } from "../uvm/index.mjs";
+import { compileUVMTarget, compileUVMExecutable, compileUVMWasm, compileMonoModuleToUVMC } from "../uvm/index.mjs";
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const UNIT = Value.product({});
@@ -501,6 +501,14 @@ async function main() {
     clangOpt: "--invalid-option"
   }), /unknown argument/);
   assert.equal(process.exitCode, priorExitCode, "bundled compiler failure leaves host exit status alone");
+  const emptyBarrier = parseModule(`
+    ktvm 0.1 mono entry @forward;
+    proc @forward(%in: unit) -> (%out: unit) {
+      barrier %ready;
+      gate %ready, %in -> %out;
+    }
+  `);
+  assert.doesNotThrow(() => compileMonoModuleToUVMC(emptyBarrier), "a barrier with no drains is already satisfied");
   await testImmediateBoundaries();
   await testPerceusRcAndTaggedTuples();
   await testMalformedWireAndHeaderEquivalence();

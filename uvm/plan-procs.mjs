@@ -389,6 +389,13 @@ function topoSortBlock(stmts, availIn, where) {
   const execStmts = (stmts || []).filter((s) => s.op !== "chan" && s.op !== "barrier");
   const deps = execStmts.map((s) => computeStmtDeps(s));
   const ready = new Set(availIn);
+  const produced = new Set(deps.flatMap(({ outs }) => [...outs]));
+  for (const s of stmts || []) {
+    if (s.op !== "barrier") continue;
+    const barrier = "BAR:" + s.name;
+    // A declared barrier with no drain guards passes immediately.
+    if (!produced.has(barrier)) ready.add(barrier);
+  }
   const done = new Array(execStmts.length).fill(false);
   const sorted = [];
   let rem = execStmts.length;

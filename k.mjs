@@ -4,7 +4,7 @@
 import fs from "node:fs";
 import { argv, stdin, stdout } from "node:process";
 import k from "./index.mjs";
-import { DEFAULT_REPL_ENGINE, UVM_FRONTEND_OPTIONS, resolveEngine } from "./repl-engines.mjs";
+import { DEFAULT_REPL_ENGINE, resolveEngine } from "./repl-engines.mjs";
 import { isClosedPlist } from "./ktvm/schema.mjs";
 import { splitWireHeaderOnly } from "./ktvm/wire.mjs";
 import {
@@ -125,7 +125,7 @@ function executeInterpreter(executable, inputWire) {
 
 async function executeUVM(object, inputWire, inputPattern, target) {
   const { compileUVMTarget } = await import("./uvm/index.mjs");
-  const runner = await compileUVMTarget(object, inputPattern, { target, ...UVM_FRONTEND_OPTIONS });
+  const runner = await compileUVMTarget(object, inputPattern, { target });
   try {
     const result = await runner.execute(inputWire);
     return result.wire;

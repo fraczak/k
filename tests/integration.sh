@@ -126,9 +126,11 @@ MUL=`./objects/extract-aliases.mjs "$TMP_DIR/ieee.klib" | grep '^mul = @' | sed 
 DIV=`./objects/extract-aliases.mjs "$TMP_DIR/ieee.klib" | grep '^div = @' | sed 's/^div = \(@[^;]*\);.*$/\1/'`
 ARG=0.12
 printf "$ARG * $ARG = "
-echo $ARG | ./codecs/ieee.mjs --parse | ./k.mjs --lib "$TMP_DIR/ieee.klib" "{()x,()y} $MUL .result" | ./codecs/ieee.mjs --print
+MUL_RESULT=$(echo "$ARG" | ./codecs/ieee.mjs --parse | ./k.mjs --engine=uvm-wasm --lib "$TMP_DIR/ieee.klib" "{()x,()y} $MUL .result" | ./codecs/ieee.mjs --print)
+echo "$MUL_RESULT"
+test "$MUL_RESULT" = "0.0144"
 printf "$ARG / $ARG = "
-DIV_RESULT=`echo $ARG | ./codecs/ieee.mjs --parse | ./k.mjs --lib "$TMP_DIR/ieee.klib" "{()x,()y} $DIV .result" | ./codecs/ieee.mjs --print`
+DIV_RESULT=$(echo "$ARG" | ./codecs/ieee.mjs --parse | ./k.mjs --engine=uvm-wasm --lib "$TMP_DIR/ieee.klib" "{()x,()y} $DIV .result" | ./codecs/ieee.mjs --print)
 echo "$DIV_RESULT"
 test "$DIV_RESULT" = "1"
 echo
