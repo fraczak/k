@@ -8,13 +8,18 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [9.2.0] — 2026-12-04 — UVM and Standalone Compilers
 
 - Add UVM with a shared C11 emitter for native and WebAssembly execution.
-  Select it in the `k` command with `--engine=uvm-native` or `--uvm`.
-- Add `uvm-wasm` to the terminal and offline browser REPLs. Display explicit
-  engine names and keep the short names as aliases.
+  Use `uvm-wasm` by default in the `k` command and both REPLs, with the same
+  bundled WebAssembly compiler on Node.js and in the browser.
 - Add `kvm-compile`, `ktvm-compile`, and `uvm-compile`. Each builds a native
   executable by default and accepts `--target=wasm` for WebAssembly.
-- Validate UVM wire headers against the compiled input layout and align packed
-  schema label order with the wire codec for Unicode labels.
+- Validate UVM wire headers against the compiled input layout and use canonical
+  UTF-8 field order in UVM and native kTVM.
+- Preserve branch-local channel schemas, wait for every barrier guard, and drain
+  the remaining input schema after fused kernels consume a prefix.
+- Preserve literal labels in the type system, codecs, evaluator, and optimizer.
+  Reject duplicate field mappings in kTVM multiplexer instructions.
+- Run the full test suite with bounded parallelism. Use `npm test -- --jobs 1`
+  for a serial run.
 - Document the [standalone compilers](DOCS/STANDALONE.md) and
   [verification scope](DOCS/SEMANTICS.md). Check the quickstart and standalone
   examples in the test suite.
