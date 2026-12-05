@@ -5,6 +5,20 @@ All notable changes to this project will be documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [9.2.0] — 2026-12-04 — UVM and Standalone Compilers
+
+- Add UVM with a shared C11 emitter for native and WebAssembly execution.
+  Select it in the `k` command with `--engine=uvm-native` or `--uvm`.
+- Add `uvm-wasm` to the terminal and offline browser REPLs. Display explicit
+  engine names and keep the short names as aliases.
+- Add `kvm-compile`, `ktvm-compile`, and `uvm-compile`. Each builds a native
+  executable by default and accepts `--target=wasm` for WebAssembly.
+- Validate UVM wire headers against the compiled input layout and align packed
+  schema label order with the wire codec for Unicode labels.
+- Document the [standalone compilers](DOCS/STANDALONE.md) and
+  [verification scope](DOCS/SEMANTICS.md). Check the quickstart and standalone
+  examples in the test suite.
+
 ## [9.1.1] — 2026-11-29 — LLVM Runtime and Wire Fixes
 
 - Keep retained values valid when the LLVM kVM tail-call compaction arena grows.

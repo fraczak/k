@@ -17,7 +17,7 @@ client. The source parser and runtime can run without a browser.
 | `node tests/test-paper-examples.mjs` | Publication examples, including canonical hashes and the half adder |
 | `node tests/test-doc-examples.mjs` | Checked README, REPL, compiler, kTVM, and codec examples |
 | `lean formal/UVM.lean` | Abstract control lowering and the fixed-width UVM value layout |
-| `npm run test:package -- /path/to/installed/@fraczak/k` | Packed installation, API, command help, codec pipeline, objects, Wasm, and kTVM |
+| `npm run test:package -- /path/to/installed/@fraczak/k` | Packed installation, API, command help, codec pipeline, objects, and all six standalone engine and target combinations |
 
 The backend and editor suites are separate commands; `npm test` does not run
 every suite in this table. The paper command is also available as a focused check.
@@ -27,6 +27,7 @@ the first failure. Browser tests build `repl.html` and perform headless
 verification if Chromium is found. Without Chromium, that browser execution
 portion is skipped. LLVM execution checks require Clang; individual optional
 checks report skips when their toolchain is unavailable.
+The package smoke test requires Clang and `wasm-ld` for the standalone builds.
 
 ## Registration and organization
 

@@ -12,7 +12,8 @@ assert.equal(manifest.name, expected.name);
 assert.equal(manifest.version, expected.version);
 for (const file of ["parser.mjs", "valueParser.mjs", "core.k", "LICENSE",
   "backends/wasm/runtime.wat", "backends/llvm/runtime/krt.c",
-  "ktvm/wasm/runtime.wat", "ktvm/llvm/runtime.h"]) {
+  "ktvm/wasm/runtime.wat", "ktvm/llvm/runtime.h", "uvm/runtime/uvm_runtime.h",
+  "uvm/runtime/stdio.c", "uvm/runtime/server.c"]) {
   assert.ok(fs.existsSync(path.join(packageDir, file)), file);
 }
 assert.ok(!fs.existsSync(path.join(packageDir, "browser/vfs-data.mjs")),
@@ -22,15 +23,19 @@ for (const file of ["AGENTS.md", "CLAUDE.md", "experiments", "DOCS/speed-eval.pd
 }
 
 const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "k-package-smoke-"));
-function run(name, args = [], input) {
-  const bin = manifest.bin[name];
-  assert.ok(bin, name);
-  const result = spawnSync(process.execPath, [path.join(packageDir, bin), ...args], {
+function runProgram(program, args, input) {
+  const result = spawnSync(program, args, {
     cwd: scratch, input, maxBuffer: 8 * 1024 * 1024
   });
   assert.ifError(result.error);
-  assert.equal(result.status, 0, `${name}: ${result.stderr}`);
+  assert.equal(result.status, 0, `${program} ${args.join(" ")}: ${result.stderr}`);
   return result.stdout;
+}
+
+function run(name, args = [], input) {
+  const bin = manifest.bin[name];
+  assert.ok(bin, name);
+  return runProgram(process.execPath, [path.join(packageDir, bin), ...args], input);
 }
 
 try {
@@ -59,10 +64,26 @@ try {
   run("k-compile", ["?{} {} |ok", object]);
   assert.match(run("k-validate-object", [object]).toString(), /OK object/);
   assert.equal(run("k-print", [], run("k", [object], unit)).toString().trim(), '"ok"');
+  for (const engine of ["uvm-native", "uvm-wasm"]) {
+    const output = run("k", [`--engine=${engine}`, object], unit);
+    assert.equal(run("k-print", [], output).toString().trim(), '"ok"', engine);
+  }
 
   const wasm = path.join(scratch, "ok.wasm");
   run("k-wasm-compile", ["?{} {} |ok", wasm]);
   assert.equal(run("k-print", [], run("k-wasm-run", [wasm], unit)).toString().trim(), '"ok"');
+
+  for (const engine of ["kvm", "ktvm", "uvm"]) {
+    const executable = path.join(scratch, `${engine}-native`);
+    run(`${engine}-compile`, [object, "-o", executable]);
+    const nativeOutput = runProgram(executable, [], unit);
+    assert.equal(run("k-print", [], nativeOutput).toString().trim(), '"ok"', `${engine} native`);
+
+    const module = path.join(scratch, `${engine}.wasm`);
+    run(`${engine}-compile`, ["--target=wasm", object, "-o", module]);
+    const wasmOutput = run("k-wasm-run", [module], unit);
+    assert.equal(run("k-print", [], wasmOutput).toString().trim(), '"ok"', `${engine} Wasm`);
+  }
 
   const { decodeObject } = await import(pathToFileURL(path.join(packageDir, "object.mjs")));
   const { compileObjectToKTVMWasm, instantiateKTVMWasm } = await import(
@@ -75,7 +96,7 @@ try {
   assert.equal(ktvmRes.status, "OK");
   assert.equal(ktvmRes.value.tag, "ok");
 
-  console.log(`Package ${manifest.name}@${manifest.version}: API, ${Object.keys(manifest.bin).length} CLIs, codecs, objects, Wasm, and kTVM passed on ${process.version}`);
+  console.log(`Package ${manifest.name}@${manifest.version}: API, ${Object.keys(manifest.bin).length} CLIs, codecs, objects, and all three native and Wasm compilers passed on ${process.version}`);
 } finally {
   fs.rmSync(scratch, { recursive: true, force: true });
 }
