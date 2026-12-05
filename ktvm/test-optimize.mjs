@@ -166,6 +166,38 @@ test("Global L1 budget allocator maximizes MWTR within 64 KB budget and degrades
 console.log("\n=== 2. TMC Streaming Fusion, Register Promotion & Bisimulation-Verified Chunk Tables ===");
 // ============================================================================
 
+test("Fusion drains the remaining schema after inspecting a second tee alias", () => {
+  const original = parseModule(`
+    ktvm 0.1 mono entry @keep_one;
+    schema $bit = union { one: unit, zero: unit };
+
+    proc @keep_one(%in: $bit) -> (%out: unit) {
+      chan %discard : $bit;
+      chan %selected : $bit;
+      chan %payload : unit;
+      barrier %ready;
+      tee %in -> (%discard, %selected);
+      drain %discard : $bit -> %ready;
+      match /one %selected -> %payload;
+      gate %ready, %payload -> %out;
+    }
+  `);
+  const { module, stats } = optimizeKTVM(original, { simplify: false, tables: false, unfold: false });
+  assert.equal(stats.fuse.fusedFSMs, 1);
+
+  const bit = [["closed-union", [["one", 1], ["zero", 1]]], ["closed-product", []]];
+  const one = encodeToWire(Value.variant("one", UNIT), bit);
+  const before = executeKTVMWire(original, one);
+  const after = executeKTVMWire(module, one);
+  assert.equal(before.status, "OK");
+  assert.equal(after.status, "OK");
+  assert.deepEqual(after.wire, before.wire);
+
+  const zero = encodeToWire(Value.variant("zero", UNIT), bit);
+  assert.equal(executeKTVMWire(original, zero).status, "FAILED");
+  assert.equal(executeKTVMWire(module, zero).status, "FAILED");
+});
+
 test("integer-streaming.k lsb_add: auto-fuses TMC kernel + reg carry + verified chunk_table, beats unopt steps", () => {
   codes.load(streamLib.codes);
   const inPat = relationPatternPropertyList(streamLib.rels[streamLib.relAlias.lsb_add], 0);

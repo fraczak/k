@@ -125,8 +125,7 @@ function cloneSymState(st) {
     peeks: st.peeks.map((a) => a.slice()),
     schemas: st.schemas.map((s) => ({ plist: s.plist, nodeId: s.nodeId })),
     drained: st.drained.slice(),
-    mustDrainUnit: st.mustDrainUnit.slice(),
-    mustDrainFull: st.mustDrainFull.slice(),
+    mustDrainNonUnit: st.mustDrainNonUnit.slice(),
     selfCall: st.selfCall
   };
 }
@@ -484,8 +483,7 @@ export function fuseKernels(
         }
         const tailPlist = subPlist(curPl, curNid);
         if (st.drained[p] || isUnitSchema(tailPlist, 0)) {
-          // Port p has already reached `unit` -> mark for unit drain and emit constant!
-          st.mustDrainUnit[p] = true;
+          // The remaining unit is drained at the exit. The output is fully known.
           return { kind: "const", tokens: [...prefix, ...unconsumed] };
         }
         // Verify tail schema matches expected suffix schema (after prefix + unconsumed)
@@ -534,11 +532,7 @@ export function fuseKernels(
           curNid = info.targetId;
         }
         const remPl = subPlist(curPl, curNid);
-        if (isUnitSchema(remPl, 0)) {
-          st.mustDrainUnit[p] = true;
-        } else {
-          st.mustDrainFull[p] = remPl;
-        }
+        if (!isUnitSchema(remPl, 0)) st.mustDrainNonUnit[p] = true;
         return;
       }
       bail();
@@ -549,8 +543,7 @@ export function fuseKernels(
       for (const ov of outVals) svalToLeaves(ov, outLeafVals);
       if (outLeafVals.length !== Q) bail();
 
-      const stCopy = cloneSymState(st);
-      const outExprs = outLeafVals.map((lv, q) => compileLeafOutExpr(lv, stCopy, outLeaves[q].plist));
+      const outExprs = outLeafVals.map((lv, q) => compileLeafOutExpr(lv, st, outLeaves[q].plist));
 
       // Verify no input port is spliced twice across outputs (SPSC linearity!)
       const splicedPorts = new Set();
@@ -569,18 +562,17 @@ export function fuseKernels(
       for (let p = 0; p < P; p++) {
         let curPl = inLeaves[p].plist;
         let curNid = 0;
-        for (const t of stCopy.peeks[p]) {
+        for (const t of st.peeks[p]) {
           const info = unionTagInfo(curPl, curNid, t);
           if (!info) bail();
           shifts[p] += info.width;
           shiftTokens[p].push({ width: info.width, nextPlist: subPlist(curPl, info.targetId) });
           curNid = info.targetId;
         }
-        const remPl = subPlist(curPl, curNid);
         if (!splicedPorts.has(p)) {
-          if (stCopy.mustDrainFull[p]) drainGuards[p] = stCopy.mustDrainFull[p];
-          else if (stCopy.mustDrainUnit[p] || isUnitSchema(remPl, 0)) drainGuards[p] = remPl;
-          else drainGuards[p] = remPl; // Ensure every unspliced input port is drained cleanly!
+          // A tee alias may have inspected more tags since a symbolic drain.
+          // The guard runs after every peeked tag above has been shifted.
+          drainGuards[p] = subPlist(curPl, curNid);
         }
       }
 
@@ -671,11 +663,11 @@ export function fuseKernels(
         if (ne.kind === "splice" && ne.p !== p) bail("port-permute");
       }
 
-      // Record any non-unit `mustDrainFull[p]` where port `p` is NOT kept live in `nextExprs[p]`
+      // Record any non-unit drain where port `p` is NOT kept live in `nextExprs[p]`
       // (a `drain` on a `tee`'d copy of a still-live port `p` is redundant because `p` remains owned!).
       const droppedDrainFull = new Array(P).fill(false);
       for (let p = 0; p < P; p++) {
-        if (st.mustDrainFull[p]) {
+        if (st.mustDrainNonUnit[p]) {
           const ne = nextExprs[p];
           const keptLive = ne.kind === "splice" && ne.p === p;
           if (!keptLive) droppedDrainFull[p] = true;
@@ -1057,8 +1049,7 @@ export function fuseKernels(
         peeks: inLeaves.map(() => []),
         schemas: inLeaves.map((l) => ({ plist: l.plist, nodeId: 0 })),
         drained: inLeaves.map((l) => l.isUnit),
-        mustDrainUnit: inLeaves.map(() => false),
-        mustDrainFull: inLeaves.map(() => null),
+        mustDrainNonUnit: inLeaves.map(() => false),
         selfCall: null
       };
 
