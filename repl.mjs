@@ -12,7 +12,11 @@ import run, { constrainWithPattern, run_rel } from "./run.mjs";
 import { compileWasmArtifactFromObject, instantiateWasmArtifact } from "./backends/wasm/src/wasm.mjs";
 import { compileObjectToKTVMWasm, instantiateKTVMWasm } from "./ktvm/wasm/index.mjs";
 import { compareLabels, isClosedPlist } from "./ktvm/schema.mjs";
-import { encodeValueToEnvelopedWire } from "./ktvm/wire.mjs";
+import { decodeEnvelopedWireToValue, encodeValueToEnvelopedWire } from "./ktvm/wire.mjs";
+import {
+  DEFAULT_REPL_ENGINE, REPL_ENGINES, REPL_ENGINE_ALIASES, TERMINAL_REPL_ENGINES,
+  resolveReplEngine
+} from "./repl-engines.mjs";
 import { exportPatternGraph } from "./codecs/runtime/codec.mjs";
 import { patternToPropertyList } from "./codecs/runtime/pattern-json.mjs";
 import codes from "./codes.mjs";
@@ -64,13 +68,11 @@ import {
 } from "./repl-codecs.mjs";
 
 const NAME_RE = /^[a-zA-Z0-9_+-][a-zA-Z0-9_?!+-]*$/;
-const VALID_ENGINES = ["wasm", "ktvm", "js"];
-const VALID_ENGINES_TEXT = VALID_ENGINES.join(", ");
 const COMMAND_NAMES = [
   "help", "rel", "pattern", "pat", "patterns", "pats",
   "all-patterns", "all-pat",
   "codecs", "rels", "codec", "input", "reset", "klib", "ko", "load",
-  "engine", "wasm", "ktvm", "js", "limit",
+  "engine", "limit",
   "max-pat-length", "maxPatLength",
   "quit", "exit"
 ];
@@ -96,14 +98,11 @@ function emptyValue() {
 
 function createState(options = {}) {
   codes.load(cloneJSON(initialCodes));
-  const engine = (options.engine || "wasm").toLowerCase();
-  if (!VALID_ENGINES.includes(engine)) {
-    throw new Error(
-      `Invalid engine '${options.engine}'. Valid engines: ${VALID_ENGINES_TEXT}`
-    );
-  }
+  const engines = options.engines ?? TERMINAL_REPL_ENGINES;
+  const engine = resolveReplEngine(options.engine || DEFAULT_REPL_ENGINE, engines);
   return {
     engine,
+    engines,
     codes: codes.dump(),
     rels: {},
     relAliases: {},
@@ -942,9 +941,11 @@ function completionTokenStart(text) {
   return 0;
 }
 
-function completeCommandName(line) {
+function completeCommandName(line, state) {
   const partial = line.slice(1);
-  const matches = COMMAND_NAMES
+  const shortcuts = [...REPL_ENGINE_ALIASES].filter(([, engine]) => state.engines.includes(engine));
+  const commands = [...COMMAND_NAMES, ...state.engines, ...shortcuts.map(([name]) => name)];
+  const matches = commands
     .filter((command) => command.startsWith(partial))
     .map((command) => `:${command}`);
   return [matches, line];
@@ -1224,7 +1225,7 @@ function completeInputCommand(line, state, argStart, arg) {
 function completeCommandArgument(line, state) {
   const body = line.slice(1);
   const firstSpace = body.search(/\s/);
-  if (firstSpace === -1) return completeCommandName(line);
+  if (firstSpace === -1) return completeCommandName(line, state);
 
   const command = body.slice(0, firstSpace);
   const argStart = 1 + firstSpace + 1;
@@ -1261,7 +1262,7 @@ function completeCommandArgument(line, state) {
   }
 
   if (command === "engine") {
-    return completeCommandWord(line, argStart, arg, VALID_ENGINES);
+    return completeCommandWord(line, argStart, arg, state.engines);
   }
 
   if (command === "input") {
@@ -1527,10 +1528,7 @@ function compileSnippetArtifacts(source, state, sourceName = "<repl>") {
   }
 }
 
-async function executeExpressionWithWasm(annotated, state, lineOffset = 0) {
-  const mainRel = annotated.rels.__main__;
-  if (!mainRel) return { result: undefined, wasmCompileMs: 0, executeMs: 0 };
-
+function expressionInput(mainRel, state) {
   let inputValue = state.value ?? emptyValue();
   if (mainRel.typePatternGraph && mainRel.def.patterns) {
     const graph = mainRel.typePatternGraph;
@@ -1539,7 +1537,11 @@ async function executeExpressionWithWasm(annotated, state, lineOffset = 0) {
     inputValue = constrainWithPattern(inputValue, inputPattern, mainRel.def);
   }
 
-  const obj = {
+  return inputValue;
+}
+
+function expressionObject(annotated, state) {
+  return {
     format: "k-object",
     codes: { ...state.codes, ...codes.dump() },
     rels: annotated.rels,
@@ -1547,19 +1549,26 @@ async function executeExpressionWithWasm(annotated, state, lineOffset = 0) {
     compileStats: annotated.compileStats,
     main: "__main__"
   };
+}
 
-  const wasmCompileStart = performance.now();
+async function executeExpressionWithKVMWasm(annotated, state) {
+  const mainRel = annotated.rels.__main__;
+  if (!mainRel) return { result: undefined, backendCompileMs: 0, executeMs: 0 };
+
+  const inputValue = expressionInput(mainRel, state);
+  const obj = expressionObject(annotated, state);
+  const backendCompileStart = performance.now();
   const wasmBytes = await compileWasmArtifactFromObject(obj, {
     inputEnvelopePattern: inputValue?.pattern
   });
   const runner = await instantiateWasmArtifact(wasmBytes);
-  const wasmCompileMs = performance.now() - wasmCompileStart;
+  const backendCompileMs = performance.now() - backendCompileStart;
 
   const executeStart = performance.now();
   const result = runner.executeValue(inputValue);
   const executeMs = performance.now() - executeStart;
 
-  return { result, wasmCompileMs, executeMs };
+  return { result, backendCompileMs, executeMs };
 }
 
 function deriveClosedPlistFromValue(val) {
@@ -1587,33 +1596,20 @@ function deriveClosedPlistFromValue(val) {
   return nodes;
 }
 
-async function executeExpressionWithKTVM(annotated, state, lineOffset = 0) {
+function closedInputPlist(inputValue) {
+  return isClosedPlist(inputValue.pattern)
+    ? inputValue.pattern
+    : deriveClosedPlistFromValue(inputValue);
+}
+
+async function executeExpressionWithKTVM(annotated, state) {
   const mainRel = annotated.rels.__main__;
-  if (!mainRel) return { result: undefined, wasmCompileMs: 0, executeMs: 0 };
+  if (!mainRel) return { result: undefined, backendCompileMs: 0, executeMs: 0 };
 
-  let inputValue = state.value ?? emptyValue();
-  if (mainRel.typePatternGraph && mainRel.def.patterns) {
-    const graph = mainRel.typePatternGraph;
-    const nodeId = graph.find(mainRel.def.patterns[0]);
-    const inputPattern = patternToPropertyList(exportPatternGraph(graph, nodeId));
-    inputValue = constrainWithPattern(inputValue, inputPattern, mainRel.def);
-  }
-
-  const obj = {
-    format: "k-object",
-    codes: { ...state.codes, ...codes.dump() },
-    rels: annotated.rels,
-    relAlias: annotated.relAlias,
-    compileStats: annotated.compileStats,
-    main: "__main__"
-  };
-
-  let inputPlist = inputValue?.pattern;
-  if (!inputPlist || !isClosedPlist(inputPlist)) {
-    inputPlist = deriveClosedPlistFromValue(inputValue);
-  }
-
-  const wasmCompileStart = performance.now();
+  const inputValue = expressionInput(mainRel, state);
+  const obj = expressionObject(annotated, state);
+  const inputPlist = closedInputPlist(inputValue);
+  const backendCompileStart = performance.now();
   const artifact = await compileObjectToKTVMWasm(obj, "__main__", inputPlist, {
     optimize: true,
     validate: true,
@@ -1626,7 +1622,7 @@ async function executeExpressionWithKTVM(annotated, state, lineOffset = 0) {
       maxBitDequeBytes: 256 * 1024 * 1024
     }
   });
-  const wasmCompileMs = performance.now() - wasmCompileStart;
+  const backendCompileMs = performance.now() - backendCompileStart;
 
   const inputWire = encodeValueToEnvelopedWire(inputValue, inputPlist);
   const executeStart = performance.now();
@@ -1634,27 +1630,45 @@ async function executeExpressionWithKTVM(annotated, state, lineOffset = 0) {
   const executeMs = performance.now() - executeStart;
 
   const result = exec.status === "OK" ? exec.value : undefined;
-  return { result, wasmCompileMs, executeMs };
+  return { result, backendCompileMs, executeMs };
 }
 
-function executeExpressionWithJs(annotated, state, lineOffset = 0) {
+async function executeExpressionWithUVM(annotated, state) {
   const mainRel = annotated.rels.__main__;
-  if (!mainRel) return { result: undefined, wasmCompileMs: 0, executeMs: 0 };
+  if (!mainRel) return { result: undefined, backendCompileMs: 0, executeMs: 0 };
 
-  let inputValue = state.value ?? emptyValue();
-  if (mainRel.typePatternGraph && mainRel.def.patterns) {
-    const graph = mainRel.typePatternGraph;
-    const nodeId = graph.find(mainRel.def.patterns[0]);
-    const inputPattern = patternToPropertyList(exportPatternGraph(graph, nodeId));
-    inputValue = constrainWithPattern(inputValue, inputPattern, mainRel.def);
+  const inputValue = expressionInput(mainRel, state);
+  const obj = expressionObject(annotated, state);
+  const inputPlist = closedInputPlist(inputValue);
+  const inputWire = encodeValueToEnvelopedWire(inputValue, inputPlist);
+  const target = state.engine === "uvm-native" ? "llvm" : "wasm";
+
+  const backendCompileStart = performance.now();
+  const { compileUVMTarget } = await import("./uvm/index.mjs");
+  const runner = await compileUVMTarget(obj, inputPlist, { target });
+  const backendCompileMs = performance.now() - backendCompileStart;
+
+  try {
+    const executeStart = performance.now();
+    const exec = await runner.execute(inputWire);
+    const result = exec.status === "OK" ? decodeEnvelopedWireToValue(exec.wire).value : undefined;
+    return { result, backendCompileMs, executeMs: performance.now() - executeStart };
+  } finally {
+    await runner.close();
   }
+}
 
+function executeExpressionWithJs(annotated, state) {
+  const mainRel = annotated.rels.__main__;
+  if (!mainRel) return { result: undefined, backendCompileMs: 0, executeMs: 0 };
+
+  const inputValue = expressionInput(mainRel, state);
   const executeStart = performance.now();
   run.defs = { rels: annotated.rels };
   const result = run_rel(codes.find, mainRel, inputValue, "__main__");
   const executeMs = performance.now() - executeStart;
 
-  return { result, wasmCompileMs: 0, executeMs };
+  return { result, backendCompileMs: 0, executeMs };
 }
 
 async function runSnippet(input, state, options = {}) {
@@ -1675,6 +1689,7 @@ async function runSnippet(input, state, options = {}) {
       executeMs: 0,
       totalMs: snippetCompileMs,
       snippetCompileMs,
+      backendCompileMs: 0,
       wasmCompileMs: 0,
       engine: state.engine
     };
@@ -1686,12 +1701,14 @@ async function runSnippet(input, state, options = {}) {
 
   let execRes;
   try {
-    if (state.engine === "js") {
-      execRes = executeExpressionWithJs(annotated, state, lineOffset);
-    } else if (state.engine === "ktvm") {
-      execRes = await executeExpressionWithKTVM(annotated, state, lineOffset);
+    if (state.engine === "js-interpreter") {
+      execRes = executeExpressionWithJs(annotated, state);
+    } else if (state.engine === "ktvm-wasm") {
+      execRes = await executeExpressionWithKTVM(annotated, state);
+    } else if (state.engine === "uvm-wasm" || state.engine === "uvm-native") {
+      execRes = await executeExpressionWithUVM(annotated, state);
     } else {
-      execRes = await executeExpressionWithWasm(annotated, state, lineOffset);
+      execRes = await executeExpressionWithKVMWasm(annotated, state);
     }
   } catch (error) {
     throw remapError(error, lineOffset);
@@ -1699,15 +1716,16 @@ async function runSnippet(input, state, options = {}) {
   state.codes = codes.dump();
   restoreCodes(state);
 
-  const wasmCompileMs = execRes.wasmCompileMs || 0;
-  const compileMs = snippetCompileMs + wasmCompileMs;
+  const backendCompileMs = execRes.backendCompileMs || 0;
+  const compileMs = snippetCompileMs + backendCompileMs;
   const executeMs = execRes.executeMs;
   state.lastTiming = {
     compileMs,
     executeMs,
     totalMs: compileMs + executeMs,
     snippetCompileMs,
-    wasmCompileMs,
+    backendCompileMs,
+    wasmCompileMs: state.engine.endsWith("-wasm") ? backendCompileMs : 0,
     engine: state.engine
   };
 
@@ -1840,7 +1858,7 @@ async function evaluateCommand(line, state) {
     case "exit":
       exit(0);
     case "help":
-      return [helpText()];
+      return [helpText(state.engines)];
     case "timing":
       throw new Error(":timing has been removed; timing is now always enabled");
     case "def":
@@ -1942,29 +1960,10 @@ async function evaluateCommand(line, state) {
     case "input":
       return requestCodecInput(arg, state);
     case "engine": {
-      const mode = (arg || "").trim().toLowerCase();
-      if (!mode) {
-        return [`Current engine: ${state.engine}`];
-      }
-      if (!VALID_ENGINES.includes(mode)) {
-        throw new Error(
-          `Invalid engine '${arg.trim()}'. Valid engines: ${VALID_ENGINES_TEXT}`
-        );
-      }
-      state.engine = mode;
-      return [`engine set to ${mode}`];
-    }
-    case "wasm": {
-      state.engine = "wasm";
-      return ["engine set to wasm"];
-    }
-    case "ktvm": {
-      state.engine = "ktvm";
-      return ["engine set to ktvm"];
-    }
-    case "js": {
-      state.engine = "js";
-      return ["engine set to js"];
+      const mode = arg.trim();
+      if (!mode) return [`Current engine: ${state.engine}`];
+      state.engine = resolveReplEngine(mode, state.engines);
+      return [`engine set to ${state.engine}`];
     }
     case "limit": {
       const mode = (arg || "").trim().toLowerCase();
@@ -2016,6 +2015,7 @@ async function evaluateCommand(line, state) {
       const currentMaxPatLength = state.maxPatLength;
       const fresh = createState({
         engine: currentEngine,
+        engines: state.engines,
         printLimit: currentLimit,
         maxPatLength: currentMaxPatLength
       });
@@ -2044,13 +2044,18 @@ async function evaluateCommand(line, state) {
       return [`loaded ${loadPath}`];
     }
     default:
+      if (REPL_ENGINE_ALIASES.has(command) || state.engines.includes(command)) {
+        state.engine = resolveReplEngine(command, state.engines);
+        return [`engine set to ${state.engine}`];
+      }
       throw new Error(`Unknown command ':${command}'. Try :help`);
   }
 }
 
-function helpText() {
+function helpText(engines = TERMINAL_REPL_ENGINES) {
   return [
-    ":engine [wasm|ktvm|js] display or switch evaluation engine",
+    ":engine [name]       display or switch evaluation engine",
+    ...engines.map((name) => `  ${name.padEnd(17)} ${REPL_ENGINES[name]}`),
     ":rel name            show relation definition",
     ":rels                list relation aliases",
     ":pattern name        show named pattern definition (alias :pat)",
@@ -2089,11 +2094,11 @@ function cliUsage() {
   console.log("Usage: k-repl [options]");
   console.log("");
   console.log("Options:");
-  console.log("  --engine=<wasm|ktvm|js>  Select engine: wasm, ktvm, js");
-  console.log("                           (default: wasm).");
-  console.log("  --ktvm                   Shortcut for --engine=ktvm.");
-  console.log("  --wasm                   Shortcut for --engine=wasm.");
-  console.log("  --js                     Shortcut for --engine=js.");
+  console.log(`  --engine=<name>          Select an engine (default: ${DEFAULT_REPL_ENGINE}).`);
+  for (const engine of TERMINAL_REPL_ENGINES) {
+    console.log(`    ${engine.padEnd(19)} ${REPL_ENGINES[engine]}`);
+  }
+  console.log("  --uvm                    Shortcut for --engine=uvm-wasm.");
   console.log("  --limit=<num>            Set maximum characters for output.");
   console.log("  --max-pat-length=<num>   Set max inline pattern length in :rel");
   console.log("                           (default: 45).");
@@ -2191,7 +2196,7 @@ function startRepl(options = {}) {
 
 if (isMainEntrypoint()) {
   const args = argv.slice(2);
-  let engine = "wasm";
+  let engine = DEFAULT_REPL_ENGINE;
   let printLimit = Infinity;
   let maxPatLength = 30;
   for (let i = 0; i < args.length; i++) {
@@ -2199,31 +2204,17 @@ if (isMainEntrypoint()) {
     if (arg === "-h" || arg === "--help") {
       cliUsage();
       exit(0);
-    } else if (arg === "--js") {
-      engine = "js";
-    } else if (arg === "--wasm") {
-      engine = "wasm";
-    } else if (arg === "--ktvm") {
-      engine = "ktvm";
-    } else if (arg.startsWith("--engine=")) {
-      const val = arg.slice("--engine=".length).toLowerCase();
-      if (!VALID_ENGINES.includes(val)) {
-        console.error(
-          `Invalid engine '${val}'. Valid engines: ${VALID_ENGINES_TEXT}`
-        );
+    } else if (arg === "--engine" || arg.startsWith("--engine=") ||
+               (arg.startsWith("--") && REPL_ENGINE_ALIASES.has(arg.slice(2)))) {
+      const name = arg === "--engine"
+        ? args[++i] || ""
+        : arg.startsWith("--engine=") ? arg.slice("--engine=".length) : arg.slice(2);
+      try {
+        engine = resolveReplEngine(name);
+      } catch (error) {
+        console.error(error.message);
         exit(1);
       }
-      engine = val;
-    } else if (arg === "--engine") {
-      i++;
-      const val = (args[i] || "").toLowerCase();
-      if (!VALID_ENGINES.includes(val)) {
-        console.error(
-          `Invalid engine '${val}'. Valid engines: ${VALID_ENGINES_TEXT}`
-        );
-        exit(1);
-      }
-      engine = val;
     } else if (arg.startsWith("--limit=")) {
       const val = parseInt(arg.slice("--limit=".length), 10);
       if (Number.isNaN(val) || val < 0) {

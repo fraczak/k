@@ -23,6 +23,8 @@ import { Value, isProduct, isVariant, withPattern } from "../Value.mjs";
 import { encodeLibrary } from "../object.mjs";
 import { setVfsFile, getVfsFile, getAllVfsFiles } from "./shims/fs.mjs";
 import { createOutputEntryElement } from "./tree-view.mjs";
+import { REPL_ENGINES } from "../repl-engines.mjs";
+import { localUVMCompiler } from "./uvm-compiler.mjs";
 
 // Make Value and helpers globally available in browser console
 if (typeof window !== "undefined") {
@@ -36,7 +38,10 @@ if (typeof window !== "undefined") {
 }
 
 // Global REPL state
-let state = createState();
+const engines = Object.keys(REPL_ENGINES).filter((engine) =>
+  engine !== "uvm-native" && (engine !== "uvm-wasm" || localUVMCompiler)
+);
+const state = createState({ engines });
 let completer = createCompleter(state);
 let isEvaluating = false;
 
@@ -311,17 +316,10 @@ export async function executeCommand(input) {
 function updateEngineUI() {
   const badge = document.getElementById("engine-badge");
   if (!badge) return;
-  badge.classList.remove("js-mode", "ktvm-mode");
-  if (state.engine === "js") {
-    badge.textContent = "js-in-process";
-    badge.classList.add("js-mode");
-  } else if (state.engine === "ktvm") {
-    badge.textContent = "ktvm-wasm";
-    badge.classList.add("ktvm-mode");
-  } else {
-    badge.textContent = "wasm-in-process";
-  }
-  badge.title = `Engine: ${state.engine} (click to switch wasm/ktvm/js)`;
+  badge.textContent = state.engine;
+  badge.classList.toggle("js-mode", state.engine === "js-interpreter");
+  badge.classList.toggle("ktvm-mode", state.engine === "ktvm-wasm");
+  badge.title = `${REPL_ENGINES[state.engine]} (click to switch engine)`;
   badge.setAttribute("aria-label", `${badge.textContent} — switch evaluation engine`);
 }
 
@@ -986,18 +984,13 @@ export function initRepl() {
     }
   });
 
-  // Engine Badge toggle (wasm -> ktvm -> js -> wasm)
+  const uvmOption = document.getElementById("uvm-engine-option");
+  if (uvmOption) uvmOption.hidden = !localUVMCompiler;
+
   const engineBadge = document.getElementById("engine-badge");
   if (engineBadge) {
     engineBadge.onclick = () => {
-      let nextEngine;
-      if (state.engine === "wasm") {
-        nextEngine = "ktvm";
-      } else if (state.engine === "ktvm") {
-        nextEngine = "js";
-      } else {
-        nextEngine = "wasm";
-      }
+      const nextEngine = engines[(engines.indexOf(state.engine) + 1) % engines.length];
       executeCommand(`:engine ${nextEngine}`);
     };
   }

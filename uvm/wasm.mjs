@@ -1,0 +1,44 @@
+import { Buffer } from "node:buffer";
+
+export const STAT_EXPORTS = [
+  ["stat_heap_allocs", "heapAllocs"],
+  ["stat_heap_reuses", "heapReuses"],
+  ["stat_packed_allocs", "packedAllocs"],
+  ["stat_split_hits", "splitHits"],
+  ["stat_cont_pushes", "contPushes"],
+  ["stat_kernel_calls", "kernelCalls"],
+  ["live_rc_objects", "liveRcObjects"]
+];
+
+export function decodeExecutionOutcome(status, wire, stats) {
+  if (status === 0) return { status: "OK", wire, stats };
+  if (status === 1) return { status: "FAILED", wire: null, stats };
+  if (status === 2) throw new TypeError("Invalid or malformed k-wire input frame");
+  throw new Error(`UVM unexpected runtime status ${status}`);
+}
+
+export async function instantiateUVMWasm(wasmBytes) {
+  const { instance } = await WebAssembly.instantiate(wasmBytes);
+  const ex = instance.exports;
+
+  return {
+    exports: ex,
+    execute(wireBuffer) {
+      const buf = Buffer.isBuffer(wireBuffer) ? wireBuffer : Buffer.from(wireBuffer);
+      const ptr = ex.uvm_prepare(buf.length) >>> 0;
+      if (!ptr) throw new RangeError("UVM Wasm input frame exceeds limit");
+      new Uint8Array(ex.memory.buffer, ptr, buf.length).set(buf);
+      const status = ex.uvm_run() | 0;
+      const wire = status === 0
+        ? Buffer.from(new Uint8Array(ex.memory.buffer, ex.uvm_output() >>> 0, ex.uvm_output_size() >>> 0))
+        : null;
+      const stats = {};
+      for (const [fn, key] of STAT_EXPORTS) {
+        const raw = ex[`uvm_${fn}`]();
+        stats[key] = fn === "live_rc_objects" ? (raw | 0) : (raw >>> 0);
+      }
+      return decodeExecutionOutcome(status, wire, stats);
+    },
+    async close() {}
+  };
+}

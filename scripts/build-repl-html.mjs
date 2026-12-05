@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as esbuild from "esbuild";
+import { DEFAULT_REPL_ENGINE, REPL_ENGINES } from "../repl-engines.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -18,6 +19,8 @@ Bundles browser shims, virtual file system (core.k, lib, Examples, Wasm),
 and UI components into a single zero-dependency HTML file.
 
 Options:
+  --worktree-only
+      Write repl.html in the project directory only.
   -h, --help
       Show this help message and exit.`);
 }
@@ -56,6 +59,9 @@ const nodeShimsPlugin = {
       "node:child_process": path.join(projectRoot, "browser/shims/child_process.mjs"),
     };
 
+    build.onResolve({ filter: /^\.\/uvm\/index\.mjs$/ }, () => ({
+      path: path.join(projectRoot, "browser/uvm-compiler.mjs")
+    }));
     build.onResolve({ filter: /^(node:)?(fs|path|crypto|buffer|os|process|readline|url|assert|child_process)$/ }, (args) => {
       if (shims[args.path]) {
         return { path: shims[args.path] };
@@ -213,6 +219,7 @@ const htmlContent = `<!DOCTYPE html>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>k interactive repl</title>
+  <meta name="k-uvm-compiler" content="">
   <style>
     :root {
       --bg-base: #0d1117;
@@ -1713,7 +1720,7 @@ const htmlContent = `<!DOCTYPE html>
       <div class="nav-left">
         <div class="brand">
           <span class="brand-name">k repl</span>
-          <button type="button" id="engine-badge" class="engine-badge" aria-label="wasm-in-process — switch evaluation engine" title="Click to switch engine (wasm/ktvm/js)">wasm-in-process</button>
+          <button type="button" id="engine-badge" class="engine-badge" aria-label="${DEFAULT_REPL_ENGINE} — switch evaluation engine" title="Switch evaluation engine">${DEFAULT_REPL_ENGINE}</button>
         </div>
         <div class="status-indicator">
           <span id="status-dot" class="status-dot ready"></span>
@@ -1747,9 +1754,9 @@ const htmlContent = `<!DOCTYPE html>
               <option value="expr:{{}|_|0|1|0|1 nat x, {}|_|1|0|1 nat y} times">{10 x, 5 y} times (Karatsuba)</option>
               <option value="expr::rels">:rels (list relations)</option>
               <option value="expr::engine">:engine (show engine)</option>
-              <option value="expr::engine wasm">:engine wasm</option>
-              <option value="expr::engine ktvm">:engine ktvm</option>
-              <option value="expr::engine js">:engine js</option>
+              ${Object.keys(REPL_ENGINES).filter((engine) => engine !== "uvm-native").map((engine) =>
+                `<option value="expr::engine ${engine}"${engine === "uvm-wasm" ? ' id="uvm-engine-option" hidden' : ""}>:engine ${engine}</option>`
+              ).join("\n")}
             </optgroup>
             <optgroup label="Codecs &amp; Format Adapters">
               <option value="expr::codecs">:codecs</option>
@@ -1962,7 +1969,10 @@ const htmlContent = `<!DOCTYPE html>
           <div class="help-section">
             <h4>REPL Commands</h4>
             <table class="help-table">
-              <tr><td><code>:engine [wasm|ktvm|js]</code></td><td>Display or switch evaluation engine (<code>wasm</code>, <code>ktvm</code>, or <code>js</code>; shortcuts: <code>:wasm</code>, <code>:ktvm</code>, <code>:js</code>)</td></tr>
+              <tr><td><code>:engine [name]</code></td><td>Show or switch the evaluation engine. The badge cycles through available engines.</td></tr>
+              ${Object.entries(REPL_ENGINES).filter(([engine]) => engine !== "uvm-native").map(([engine, description]) =>
+                `<tr><td><code>${engine}</code></td><td>${description}${engine === "uvm-wasm" ? ". Available with <code>npm run serve:repl-html</code>." : ""}</td></tr>`
+              ).join("\n")}
               <tr><td><code>:load [--no-alias] &lt;file&gt;</code></td><td>Load a <code>.k</code> source or <code>.klib</code> library into current state (use <code>--no-alias</code> to import by hash only)</td></tr>
               <tr>
                 <td><code>:pattern &lt;name&gt;</code></td>
@@ -2019,7 +2029,7 @@ const htmlContent = `<!DOCTYPE html>
 
           <div class="help-section">
             <h4>Expressions &amp; Snippets</h4>
-            <p style="margin-bottom: 8px; color: var(--text-muted);">Any raw k expression entered at the prompt is compiled and evaluated on top of the current state (default engine: WebAssembly; switch via <code>:engine</code>). A line ending with <code>;</code> closes a definition block; end a line with <code>\</code> to continue.</p>
+            <p style="margin-bottom: 8px; color: var(--text-muted);">Any raw k expression entered at the prompt is compiled and evaluated on top of the current state (default engine <code>${DEFAULT_REPL_ENGINE}</code>). A line ending with <code>;</code> closes a definition block; end a line with <code>\</code> to continue.</p>
             <ul>
               <li><code>{} |ok</code> &mdash; Constant relation producing variant <code>ok</code> with empty document payload <code>{}</code></li>
               <li><code>not = &lt; /true |false, /false |true &gt;;</code> &mdash; Polymorphic negation via branch projections and ordered choice</li>
@@ -2077,7 +2087,7 @@ fs.writeFileSync(outPath, htmlContent, "utf8");
 console.log(`4. Successfully wrote: ${outPath} (${(htmlContent.length / 1024).toFixed(1)} KB)`);
 
 // Also copy to workspace root if different
-if (workspaceRoot !== projectRoot && fs.existsSync(workspaceRoot)) {
+if (!process.argv.includes("--worktree-only") && workspaceRoot !== projectRoot && fs.existsSync(workspaceRoot)) {
   const wsOutPath = path.join(workspaceRoot, "repl.html");
   fs.writeFileSync(wsOutPath, htmlContent, "utf8");
   console.log(`   Also wrote to: ${wsOutPath}`);

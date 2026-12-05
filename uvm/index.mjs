@@ -7,29 +7,22 @@
  *   - Freestanding WebAssembly modules (`target: "wasm"`)
  */
 
-import { spawnSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 
 import { compileObjectBuffer, decodeObject } from "../object.mjs";
 import { patternToPropertyList } from "../backend-api.mjs";
 import { compileObjectToKTVM, optimizeKTVM, splitWireHeaderOnly } from "../ktvm/index.mjs";
 import { PersistentExecutable } from "../harness/persistent.mjs";
 import { compileMonoModuleToUVMC } from "./codegen-c.mjs";
+import { decodeExecutionOutcome, instantiateUVMWasm, STAT_EXPORTS } from "./wasm.mjs";
 
+const execFileAsync = promisify(execFile);
 const runtimeDir = fileURLToPath(new URL("./runtime", import.meta.url));
-
-const STAT_EXPORTS = [
-  ["stat_heap_allocs", "heapAllocs"],
-  ["stat_heap_reuses", "heapReuses"],
-  ["stat_packed_allocs", "packedAllocs"],
-  ["stat_split_hits", "splitHits"],
-  ["stat_cont_pushes", "contPushes"],
-  ["stat_kernel_calls", "kernelCalls"],
-  ["live_rc_objects", "liveRcObjects"]
-];
 
 const SERVER_HEADER_BYTES = (1 + STAT_EXPORTS.length) * 4;
 
@@ -151,22 +144,18 @@ async function compileCWithClang(
     : [join(runtimeDir, driver)];
 
   const optFlags = clangOpt.split(/\s+/).filter(Boolean);
-  const res = spawnSync(
-    clang,
-    ["-std=c11", "-Wall", "-Wextra", "-Wno-unused-label", "-Wno-unused-function", "-Wno-unused-variable", "-Wno-unused-but-set-variable", ...optFlags, "-I", runtimeDir, srcFile, ...targetFlags, "-o", outputPath],
-    { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 }
-  );
-  if (res.error) throw res.error;
-  if (res.status !== 0) {
-    throw new Error(`UVM ${target} compilation failed (exit ${res.status}):\n${res.stderr}`);
+  const args = [
+    "-std=c11", "-Wall", "-Wextra",
+    "-Wno-unused-label", "-Wno-unused-function", "-Wno-unused-variable",
+    "-Wno-unused-but-set-variable", ...optFlags, "-I", runtimeDir, srcFile,
+    ...targetFlags, "-o", outputPath
+  ];
+  try {
+    await execFileAsync(clang, args, { maxBuffer: 16 * 1024 * 1024 });
+  } catch (error) {
+    if (!error.stderr) throw error;
+    throw new Error(`UVM ${target} compilation failed (exit ${error.code}):\n${error.stderr}`, { cause: error });
   }
-}
-
-function decodeExecutionOutcome(status, wire, stats) {
-  if (status === 0) return { status: "OK", wire, stats };
-  if (status === 1) return { status: "FAILED", wire: null, stats };
-  if (status === 2) throw new TypeError("Invalid or malformed k-wire input frame");
-  throw new Error(`UVM unexpected runtime status ${status}`);
 }
 
 export async function compileUVMExecutable(
@@ -194,6 +183,24 @@ export async function compileUVMExecutable(
   }
 }
 
+export async function compileUVMWasm(
+  sourceOrObject,
+  inputPattern,
+  { clang, clangOpt, ...options } = {}
+) {
+  const generated = generateUVMC(sourceOrObject, inputPattern, options);
+  const scratch = await mkdtemp(join(tmpdir(), "k-uvm-wasm-"));
+  try {
+    const outputPath = join(scratch, "uvm.wasm");
+    await compileCWithClang(generated.cSource, scratch, outputPath, {
+      target: "wasm", clang, clangOpt
+    });
+    return { wasmBytes: await readFile(outputPath), compiledStats: generated.stats };
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
+
 export async function compileUVMTarget(
   sourceOrObject,
   inputPattern,
@@ -207,47 +214,24 @@ export async function compileUVMTarget(
   if (target !== "llvm" && target !== "wasm") {
     throw new TypeError(`UVM target must be 'llvm' or 'wasm' (got '${target}')`);
   }
+  if (target === "wasm") {
+    const { wasmBytes, compiledStats } = await compileUVMWasm(sourceOrObject, inputPattern, {
+      clang, clangOpt, ...options
+    });
+    return { compiledStats, ...await instantiateUVMWasm(wasmBytes) };
+  }
   const generated = generateUVMC(sourceOrObject, inputPattern, options);
   const scratch = await mkdtemp(join(tmpdir(), "k-uvm-target-"));
   let server = null;
 
   try {
-    const outPath = join(scratch, target === "wasm" ? "uvm.wasm" : "uvm_server");
+    const outPath = join(scratch, "uvm_server");
     await compileCWithClang(generated.cSource, scratch, outPath, {
       target,
       clang,
       clangOpt,
       driver: "server.c"
     });
-
-    if (target === "wasm") {
-      const wasmBytes = await readFile(outPath);
-      const { instance } = await WebAssembly.instantiate(wasmBytes);
-      const ex = instance.exports;
-      await rm(scratch, { recursive: true, force: true });
-
-      return {
-        compiledStats: generated.stats,
-        exports: ex,
-        execute(wireBuffer) {
-          const buf = Buffer.isBuffer(wireBuffer) ? wireBuffer : Buffer.from(wireBuffer);
-          const ptr = ex.uvm_prepare(buf.length) >>> 0;
-          if (!ptr) throw new RangeError("UVM Wasm input frame exceeds limit");
-          new Uint8Array(ex.memory.buffer, ptr, buf.length).set(buf);
-          const status = ex.uvm_run() | 0;
-          const wire = status === 0
-            ? Buffer.from(new Uint8Array(ex.memory.buffer, ex.uvm_output() >>> 0, ex.uvm_output_size() >>> 0))
-            : null;
-          const stats = {};
-          for (const [fn, key] of STAT_EXPORTS) {
-            const raw = ex[`uvm_${fn}`]();
-            stats[key] = fn === "live_rc_objects" ? (raw | 0) : (raw >>> 0);
-          }
-          return decodeExecutionOutcome(status, wire, stats);
-        },
-        async close() {}
-      };
-    }
 
     server = new PersistentExecutable(outPath, { env: { K_TRACE: "0" } });
     return {

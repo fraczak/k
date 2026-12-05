@@ -502,109 +502,130 @@ assert.ok(
 // Verify timing reporting is always on and reflects active engine
 const timingState = createState();
 assert.equal(timingState.showTiming, true);
-assert.equal(timingState.engine, "wasm");
+assert.equal(timingState.engine, "kvm-wasm");
 
 output = await evaluateInput("()", timingState);
 assert.equal(output[0], "{} ?{}");
-assert.match(output[1], /\/\* comp: .*, exec: .* \(wasm\) \*\//);
+assert.match(output[1], /\/\* comp: .*, exec: .* \(kvm-wasm\) \*\//);
 assert.ok(timingState.lastTiming);
-assert.equal(timingState.lastTiming.engine, "wasm");
+assert.equal(timingState.lastTiming.engine, "kvm-wasm");
 assert.ok(typeof timingState.lastTiming.compileMs === "number");
 assert.ok(typeof timingState.lastTiming.executeMs === "number");
 
 // Verify :engine command and switching between wasm and js engines
 output = await evaluateInput(":engine", timingState);
-assert.equal(output[0], "Current engine: wasm");
+assert.equal(output[0], "Current engine: kvm-wasm");
 
-output = await evaluateInput(":engine js", timingState);
-assert.equal(output[0], "engine set to js");
-assert.equal(timingState.engine, "js");
+output = await evaluateInput(":engine js-interpreter", timingState);
+assert.equal(output[0], "engine set to js-interpreter");
+assert.equal(timingState.engine, "js-interpreter");
 
 output = await evaluateInput("()", timingState);
 assert.equal(output[0], "{} ?{}");
-assert.match(output[1], /\/\* comp: .*, exec: .* \(js\) \*\//);
-assert.equal(timingState.lastTiming.engine, "js");
+assert.match(output[1], /\/\* comp: .*, exec: .* \(js-interpreter\) \*\//);
+assert.equal(timingState.lastTiming.engine, "js-interpreter");
 
 // Verify shortcuts :wasm, :ktvm, and :js
 output = await evaluateInput(":wasm", timingState);
-assert.equal(output[0], "engine set to wasm");
-assert.equal(timingState.engine, "wasm");
+assert.equal(output[0], "engine set to kvm-wasm");
+assert.equal(timingState.engine, "kvm-wasm");
 
 output = await evaluateInput(":ktvm", timingState);
-assert.equal(output[0], "engine set to ktvm");
-assert.equal(timingState.engine, "ktvm");
+assert.equal(output[0], "engine set to ktvm-wasm");
+assert.equal(timingState.engine, "ktvm-wasm");
 
 output = await evaluateInput(":js", timingState);
-assert.equal(output[0], "engine set to js");
-assert.equal(timingState.engine, "js");
+assert.equal(output[0], "engine set to js-interpreter");
+assert.equal(timingState.engine, "js-interpreter");
 
 // Verify :reset preserves the active engine
 output = await evaluateInput(":reset", timingState);
 assert.equal(output[0], "reset");
-assert.equal(timingState.engine, "js");
+assert.equal(timingState.engine, "js-interpreter");
 
 // Verify invalid engine error
 await assert.rejects(
   () => evaluateInput(":engine invalid", timingState),
-  /Invalid engine 'invalid'\. Valid engines: wasm, ktvm, js/
+  /Invalid engine 'invalid'\. Valid engines: kvm-wasm, ktvm-wasm, uvm-wasm, uvm-native, js-interpreter/
 );
 
 // Verify autocompletion for :engine
 completions = completeInput(":engine ", timingState)[0];
-assert(completions.includes(":engine wasm"));
-assert(completions.includes(":engine ktvm"));
-assert(completions.includes(":engine js"));
+assert(completions.includes(":engine kvm-wasm"));
+assert(completions.includes(":engine ktvm-wasm"));
+assert(completions.includes(":engine js-interpreter"));
+assert(completions.includes(":engine uvm-wasm"));
+assert(completions.includes(":engine uvm-native"));
 
 // Verify evaluating expressions in JS engine
-const jsState = createState({ engine: "js" });
-assert.equal(jsState.engine, "js");
+const jsState = createState({ engine: "js-interpreter" });
+assert.equal(jsState.engine, "js-interpreter");
 
 output = await evaluateInput("succ = | succ;\n{} | zero succ succ", jsState);
 assert.match(output[0], /^\{\}\|zero\|succ\|succ/);
-assert.match(output[1], /\(js\)/);
+assert.match(output[1], /\(js-interpreter\)/);
 
 output = await evaluateInput("not = </true | false, /false | true >;\n{} | true not", jsState);
 assert.match(output[0], /^\{\}\|false/);
-assert.match(output[1], /\(js\)/);
+assert.match(output[1], /\(js-interpreter\)/);
 
 await evaluateInput(":load core.k", jsState);
 output = await evaluateInput(":load lib/integer.k", jsState);
 assert.equal(output[0], "loaded lib/integer.k");
 output = await evaluateInput("{ {}|_|0|1|0|1 nat x, {}|_|1|0|1 nat y } plus", jsState);
 assert.match(output[0], /^\{\}\|_\|1\|1\|1\|1\|\+/);
-assert.match(output[1], /\(js\)/);
+assert.match(output[1], /\(js-interpreter\)/);
 
 // Verify evaluating expressions in kTVM-Wasm engine
-const ktvmState = createState({ engine: "ktvm" });
-assert.equal(ktvmState.engine, "ktvm");
+const ktvmState = createState({ engine: "ktvm-wasm" });
+assert.equal(ktvmState.engine, "ktvm-wasm");
 
 output = await evaluateInput(
   "succ = | succ;\n{} | zero succ succ",
   ktvmState
 );
 assert.match(output[0], /^\{\}\|zero\|succ\|succ/);
-assert.match(output[1], /\(ktvm\)/);
+assert.match(output[1], /\(ktvm-wasm\)/);
 
 output = await evaluateInput(
   "not = </true | false, /false | true >;\n{} | true not",
   ktvmState
 );
 assert.match(output[0], /^\{\}\|false/);
-assert.match(output[1], /\(ktvm\)/);
+assert.match(output[1], /\(ktvm-wasm\)/);
 
 await evaluateInput(":load core.k", ktvmState);
 output = await evaluateInput(":load lib/integer.k", ktvmState);
 assert.equal(output[0], "loaded lib/integer.k");
 output = await evaluateInput("{ {}|_|0|1|0|1 nat x, {}|_|1|0|1 nat y } plus", ktvmState);
 assert.match(output[0], /^\{\}\|_\|1\|1\|1\|1\|\+/);
-assert.match(output[1], /\(ktvm\)/);
+assert.match(output[1], /\(ktvm-wasm\)/);
 
 await evaluateInput(":codec load codecs/int.mjs", ktvmState);
 await evaluateInput("len = {()list,0 int len} len_; len_ = ?X <{.list/nil if, .len then} .then, {.list/cons.cdr list, .len inc len} ?X len_ >;", ktvmState);
 await evaluateInput(":input int.mjs [3,3,3]", ktvmState);
 output = await evaluateInput("len", ktvmState);
 assert.match(output[0], /int\.mjs:\s*3/);
-assert.match(output[1], /\(ktvm\)/);
+assert.match(output[1], /\(ktvm-wasm\)/);
+
+// UVM accepts values from the JS evaluator and uses the session library and codecs.
+for (const engine of ["uvm-wasm", "uvm-native"]) {
+  const state = createState({ engine: "js" });
+  await evaluateInput("{} | ok", state);
+  assert.equal((await evaluateInput(`:engine ${engine}`, state))[0], `engine set to ${engine}`);
+  await evaluateInput("unwrap = </bad, /ok>;", state);
+  output = await evaluateInput("unwrap", state);
+  assert.equal(output[0], "{} ?{}");
+  assert.equal(state.lastTiming.engine, engine);
+  assert.ok(state.lastTiming.backendCompileMs > 0);
+
+  await evaluateInput("{} |ok", state);
+  await evaluateInput(":load lib/integer.k", state);
+  await evaluateInput(":codec load codecs/int.mjs", state);
+  await evaluateInput(":input int.mjs 10", state);
+  output = await evaluateInput("inc", state);
+  assert.match(output[0], /int\.mjs: 11/);
+}
 
 // Verify open product projection in wasm engine
 const wasmListState = createState({ engine: "wasm" });
@@ -615,7 +636,7 @@ await evaluateInput("len = {()list,0 int len} len_; len_ = ?X <{.list/nil if, .l
 await evaluateInput(":input int.mjs [3,3,3]", wasmListState);
 output = await evaluateInput("len", wasmListState);
 assert.match(output[0], /int\.mjs:\s*3/);
-assert.match(output[1], /\(wasm\)/);
+assert.match(output[1], /\(kvm-wasm\)/);
 
 // Verify :limit command and bounded printing
 const limitState = createState({ engine: "wasm" });

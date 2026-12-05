@@ -2,39 +2,43 @@
 // !/usr/bin/node --stack-size=8000
 
 import fs from "node:fs";
-import { argv, stdin, exit, stdout } from "node:process";
+import { argv, stdin, stdout } from "node:process";
 import k from "./index.mjs";
+import { resolveReplEngine } from "./repl-engines.mjs";
 import {
   decodeWire,
   encodeToWire
 } from "./codecs/runtime/prefix-codec.mjs";
 import {
   compileLibrary,
+  compileObject,
   decodeObject,
   objectToFunction,
   loadLibrary
 } from "./object.mjs";
 
-let kScript, inputStream;
+const ENGINES = ["js-interpreter", "uvm-wasm", "uvm-native"];
 
 function helpText() {
   const prog = argv[1] || "k.mjs";
   return [
     "Compile and execute a k expression or file over a binary",
-    "pattern+value wire stream using the JavaScript interpreter.",
+    "pattern+value wire stream.",
     "",
     `Usage: ${prog} [options]`,
     "       ( source-snippet | input-file ) [ input-wire-file ]",
     "",
     "Arguments:",
     "  source-snippet   Inline k source snippet.",
-    "  input-file       Source .k, .ko, or .klib file.",
+    "  input-file       Source .k or executable .ko file.",
     "  input-wire-file  Optional binary wire input (default: stdin).",
     "",
     "Options:",
     "  --lib file       Load one .klib or .k library before compiling.",
     "  --use spec       Use library alias in scope (repeatable).",
     "                   spec is 'name' or 'libname:localname'.",
+    "  --engine name    js-interpreter (default), uvm-wasm, or uvm-native.",
+    "  --uvm            Shortcut for --engine=uvm-wasm.",
     "  -h, --help       Show this help.",
     "",
     "Examples:",
@@ -60,94 +64,114 @@ function isFile(filePath) {
   }
 }
 
-function compileFile(filePath, libraries, useSpecs = []) {
-  const buffer = fs.readFileSync(filePath);
+function readProgram(argument) {
+  if (!isFile(argument)) return argument;
+  const buffer = fs.readFileSync(argument);
   try {
-    return objectToFunction(decodeObject(buffer));
+    return decodeObject(buffer);
   } catch {
-    const raw = buffer.toString("utf8");
-    return k.compile(raw, { libraries, useSpecs });
+    return buffer.toString("utf8");
   }
 }
 
-({ kScript, inputStream } = ((args) => {
+function parseArguments(args) {
+  const libraries = [];
+  const useSpecs = [];
+  let engine = "js-interpreter";
+  while (args[0]?.startsWith("--")) {
+    const flag = args.shift();
+    if (flag === "--lib") {
+      const libPath = args.shift();
+      if (!libPath) throw new Error("--lib requires a file argument");
+      if (libraries.length > 0) throw new Error("--lib may be specified at most once");
+      const buffer = fs.readFileSync(libPath);
+      const library = libPath.endsWith(".k")
+        ? compileLibrary(buffer.toString("utf8"), { source: libPath })
+        : decodeObject(buffer);
+      libraries.push(loadLibrary(library));
+    } else if (flag === "--use") {
+      const spec = args.shift();
+      if (!spec) throw new Error("--use requires a spec argument");
+      useSpecs.push(spec);
+    } else if (flag === "--uvm") {
+      engine = "uvm-wasm";
+    } else if (flag === "--engine" || flag.startsWith("--engine=")) {
+      const name = flag === "--engine" ? args.shift() ?? "" : flag.slice("--engine=".length);
+      engine = resolveReplEngine(name, ENGINES);
+    } else {
+      args.unshift(flag);
+      break;
+    }
+  }
+
+  const argument = args.shift();
+  if (argument == null) throw new Error("Missing script argument");
+  if (argument === "-k") {
+    throw new Error("-k is no longer supported; pass the source/object file path directly");
+  }
+  const inputPath = args.shift();
+  return { program: readProgram(argument), inputPath, engine, libraries, useSpecs };
+}
+
+async function executeUVM(object, inputWire, target) {
+  const { compileUVMTarget } = await import("./uvm/index.mjs");
+  const { splitWireHeaderOnly } = await import("./ktvm/wire.mjs");
+  const { plist } = splitWireHeaderOnly(inputWire);
+  const runner = await compileUVMTarget(object, plist, { target });
   try {
-    if (args.includes("-h") || args.includes("--help")) {
-      usage(console.log);
-      return exit(0);
-    }
+    const result = await runner.execute(inputWire);
+    if (result.status === "FAILED") throw new Error("k expression failed in UVM");
+    return result.wire;
+  } finally {
+    await runner.close();
+  }
+}
 
-    const libraries = [];
-    const useSpecs = [];
-    // Parse --lib and --use flags
-    while (args.length > 0 && args[0].startsWith("--")) {
-      if (args[0] === "--lib") {
-        args.shift();
-        const libPath = args.shift();
-        if (!libPath) throw new Error("--lib requires a file argument");
-        if (libraries.length > 0) {
-          throw new Error("--lib may be specified at most once");
-        }
-        if (libPath.endsWith(".k")) {
-          const raw = fs.readFileSync(libPath, "utf8");
-          libraries.push(
-            loadLibrary(compileLibrary(raw, { source: libPath }))
-          );
-        } else {
-          const libBuffer = fs.readFileSync(libPath);
-          libraries.push(loadLibrary(decodeObject(libBuffer)));
-        }
-      } else if (args[0] === "--use") {
-        args.shift();
-        const spec = args.shift();
-        if (!spec) throw new Error("--use requires a spec argument");
-        useSpecs.push(spec);
-      } else {
-        break;
-      }
-    }
+async function main(args) {
+  if (args.includes("-h") || args.includes("--help")) {
+    usage(console.log);
+    return;
+  }
 
-    let kScriptStr = (function (arg) {
-      if (arg == null) {
-        throw new Error("Missing script argument");
-      }
-      if (arg === "-k") {
-        throw new Error(
-          "-k is no longer supported; " +
-          "pass the source/object file path directly"
-        );
-      }
-      if (isFile(arg)) return compileFile(arg, libraries, useSpecs);
-      return k.compile(arg, { libraries, useSpecs });
-    })(args.shift());
-    let kScript = kScriptStr;
-    inputStream = (function (arg) {
-      if (arg == null) {
-        return stdin;
-      }
-      return fs.createReadStream(arg);
-    })(args.shift());
-    return { kScript, inputStream };
+  let engine, inputPath, executable;
+  try {
+    const options = parseArguments(args);
+    const { program, libraries, useSpecs } = options;
+    ({ engine, inputPath } = options);
+    if (engine === "js-interpreter") {
+      executable = typeof program === "string"
+        ? k.compile(program, { libraries, useSpecs })
+        : objectToFunction(program);
+    } else {
+      executable = typeof program === "string"
+        ? compileObject(program, { libraries, useSpecs })
+        : program;
+    }
   } catch (error) {
     console.error(error);
     usage();
-    return exit(-1);
+    process.exitCode = 255;
+    return;
   }
-})(argv.slice(2)));
 
-const buffer = [];
-inputStream.on("data", (data) => buffer.push(Buffer.isBuffer(data) ? data : Buffer.from(data)));
-inputStream.on("end", () => {
-  try {
-    const inputBuffer = Buffer.concat(buffer);
-    const { pattern: inputPattern, value } = decodeWire(inputBuffer);
-    const result = kScript(value);
+  const inputStream = inputPath == null ? stdin : fs.createReadStream(inputPath);
+  const chunks = [];
+  for await (const chunk of inputStream) chunks.push(chunk);
+  const inputWire = Buffer.concat(chunks);
+  if (engine === "js-interpreter") {
+    const { value } = decodeWire(inputWire);
+    const result = executable(value);
     if (result === undefined) {
       throw new Error("k expression evaluated to undefined; cannot encode undefined output value");
     }
     stdout.write(encodeToWire(result, result.pattern));
-  } catch (error) {
-    console.error(error);
-    process.exitCode = 1;
+  } else {
+    const target = engine === "uvm-native" ? "llvm" : "wasm";
+    stdout.write(await executeUVM(executable, inputWire, target));
   }
+}
+
+main(argv.slice(2)).catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
 });

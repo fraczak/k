@@ -38,6 +38,16 @@ grep -q '"isPolymorphic": true' "$TMP_DIR/poly-object.kvm"
 node ./codecs/unit.mjs --parse | ./k.mjs --lib "$TMP_DIR/export.klib" --use id:alias 'alias' | node ./codecs/unit.mjs --print | grep -qx '{}'
 node ./codecs/unit.mjs --parse | ./kvm.mjs --lib "$TMP_DIR/export.klib" --use id:alias 'alias' | node ./codecs/unit.mjs --print | grep -qx '{}'
 node ./codecs/unit.mjs --parse | ./k.mjs "$TMP_DIR/export.ko" | node ./codecs/unit.mjs --print | grep -qx '{}'
+node ./codecs/unit.mjs --parse > "$TMP_DIR/unit.wire"
+./k.mjs --uvm --lib "$TMP_DIR/export.klib" --use id:alias 'alias' "$TMP_DIR/unit.wire" | cmp - "$TMP_DIR/unit.wire"
+./k.mjs --engine uvm-native "$TMP_DIR/export.ko" < "$TMP_DIR/unit.wire" | cmp - "$TMP_DIR/unit.wire"
+printf '"a"' | node ./codecs/k-parse.mjs --input-type '?< {} a, {} b >' > "$TMP_DIR/a.wire"
+if ./k.mjs --engine=uvm-wasm '/b' "$TMP_DIR/a.wire" > "$TMP_DIR/failed.wire" 2> "$TMP_DIR/failed.err"; then
+  echo "expected failed UVM relation to exit nonzero" >&2
+  exit 1
+fi
+test ! -s "$TMP_DIR/failed.wire"
+grep -q 'k expression failed in UVM' "$TMP_DIR/failed.err"
 node ./codecs/unit.mjs --parse | ./kvm.mjs "$TMP_DIR/export.ko" | node ./codecs/unit.mjs --print | grep -qx '{}'
 if ./k.mjs --lib "$TMP_DIR/export.klib" --lib "$TMP_DIR/export.klib" '()' > "$TMP_DIR/two-lib.out" 2> "$TMP_DIR/two-lib.err"; then
   echo "expected repeated --lib to fail" >&2

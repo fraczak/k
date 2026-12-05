@@ -165,9 +165,9 @@ dramatically less memory than heap-allocated execution.
 
 - **In the terminal and browser REPLs (kTVM WebAssembly):**
   ```sh
-  node repl.mjs --ktvm               # or type :ktvm inside the REPL
+  node repl.mjs --engine=ktvm-wasm   # or type :engine ktvm-wasm inside the REPL
   ```
-  In `repl.html`, click the engine badge (`wasm-in-process → ktvm-wasm → js-in-process`) or run `:engine ktvm`.
+  In `repl.html`, click the engine badge to cycle through available engines or run `:engine ktvm-wasm`.
 - **Via the JavaScript API** (`ktvm/index.mjs`, also re-exported from
   `backend-api.mjs`):
   ```js
@@ -207,6 +207,22 @@ directly in shell pipelines:
 ```sh
 node codecs/unit.mjs --parse | /tmp/k-ok-ktvm.exe | node codecs/k-print.mjs
 ```
+
+### 4. UVM backends (native C11 and WebAssembly)
+
+UVM combines structural values, borrowed wire spans, and synchronous
+transducer kernels in the same runtime. See the [UVM paper draft](paper/uvm.tex).
+
+```sh
+node codecs/unit.mjs --parse |
+  node k.mjs --engine=uvm-wasm '{} |ok' |
+  node codecs/k-print.mjs
+node repl.mjs --engine=uvm-native
+```
+
+Both commands accept `uvm-wasm` and `uvm-native`. UVM requires Clang,
+with `wasm-ld` for WebAssembly. Run `npm run serve:repl-html` to open
+the browser REPL with local compilation for `uvm-wasm`.
 
 ### Comparing backends
 

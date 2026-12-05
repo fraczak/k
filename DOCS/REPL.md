@@ -34,8 +34,8 @@ shows compilation and execution costs for the selected engine.
 | `:codec unload name` | Remove a codec |
 | `:codec list` / `:codecs` | List registered codecs |
 | `:input codec.mjs [text]` | Parse inline text, or prompt for the next input line |
-| `:engine [wasm\|ktvm\|js]` | Show or select the evaluation engine |
-| `:wasm` / `:ktvm` / `:js` | Engine shortcuts |
+| `:engine [name]` | Show or select the evaluation engine |
+| `:wasm` / `:ktvm` / `:uvm` / `:js` | Engine shortcuts |
 | `:limit [number\|none]` | Show or change the output limit (default: `none`) |
 | `:max-pat-length [number\|none]` | Show or change max inline pattern length in `:rel` (default: 45, alias `:maxPatLength`) |
 | `:klib file` | Export the current library |
@@ -109,21 +109,29 @@ See [writing codecs](CODECS.md) for the module contract.
 
 ## Engines and output
 
-The terminal REPL provides:
-
-- `wasm` (default): compile and execute through the kVM WebAssembly backend;
-- `ktvm`: compile and execute through the packed-wire kTVM WebAssembly backend;
-- `js`: use the envelope-aware JavaScript reference evaluator.
-
-Choose an engine or output limit at startup:
+| Engine | Execution |
+| --- | --- |
+| `kvm-wasm` (default) | kVM compiled to WebAssembly |
+| `ktvm-wasm` | Packed-wire kTVM compiled to WebAssembly |
+| `uvm-wasm` | UVM C11 compiled to WebAssembly with Clang and `wasm-ld` |
+| `uvm-native` | UVM C11 compiled to a native executable with Clang |
+| `js-interpreter` | Envelope-aware JavaScript reference evaluator |
 
 ```sh
-node repl.mjs --engine=js
-node repl.mjs --engine=ktvm
-node repl.mjs --engine=wasm --limit=8192
+node repl.mjs --engine=uvm-wasm
+node repl.mjs --engine=uvm-native
+node repl.mjs --engine=kvm-wasm --limit=8192
 ```
 
-Shortcuts `--wasm`, `--ktvm`, and `--js` are equivalent to `--engine=...`.
+The shortcuts `--wasm`, `--ktvm`, `--uvm`, and `--js` select
+`kvm-wasm`, `ktvm-wasm`, `uvm-wasm`, and `js-interpreter`, respectively.
+The corresponding short names also work with `:engine` and `--engine`.
+
+The standalone browser REPL offers `kvm-wasm`, `ktvm-wasm`, and
+`js-interpreter`. From the source checkout, run `npm run serve:repl-html`
+and open the loopback URL it prints to enable `uvm-wasm`. The local
+server compiles the relation for its closed input schema. The browser
+runs the resulting WebAssembly module on the current input.
 
 Large values are rendered iteratively and truncated at the configured limit.
 Use `:limit none` to disable truncation.

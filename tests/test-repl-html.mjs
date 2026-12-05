@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { serveReplHtml } from "../scripts/serve-repl-html.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, "..");
@@ -13,7 +14,7 @@ console.log("=== Testing Web REPL (repl.html) ===");
 
 // 1. Build repl.html
 console.log("1. Running scripts/build-repl-html.mjs...");
-const buildResult = spawnSync(process.execPath, [path.join(root, "scripts/build-repl-html.mjs")], {
+const buildResult = spawnSync(process.execPath, [path.join(root, "scripts/build-repl-html.mjs"), "--worktree-only"], {
   cwd: root,
   stdio: "pipe",
   encoding: "utf8"
@@ -34,7 +35,7 @@ assert(html.includes("<!DOCTYPE html>"), "repl.html must be valid HTML5");
 assert(html.includes("<style>"), "repl.html must contain inlined CSS styles");
 assert(html.includes('<script type="module">'), "repl.html must contain inlined module script");
 assert(!html.includes('<script src="http'), "repl.html must NOT contain external remote scripts");
-assert(html.includes("wasm-in-process"), "repl.html must mention wasm-in-process engine");
+assert(html.includes("kvm-wasm"), "repl.html must mention kvm-wasm engine");
 assert(html.includes("ktvm-wasm"), "repl.html must mention ktvm-wasm engine");
 assert(html.includes("nat.k"), "repl.html must embed standard examples");
 assert(html.includes("btn-codecs"), "repl.html must contain Codecs button");
@@ -63,6 +64,7 @@ if (chromiumBin) {
     `--user-data-dir=${tmpDir}`,
     `file://${replHtmlPath}`
   ], { stdio: ["ignore", "ignore", "pipe"] });
+  let compilerServer;
   let launchError;
   let diagnostics = "";
   chrome.on("error", error => { launchError = error; });
@@ -691,7 +693,7 @@ if (chromiumBin) {
       const badge = document.getElementById("engine-badge");
       const badgeTag = badge?.tagName;
       const initialEngine = window.kRepl.getEngine();
-      await window.kRepl.executeCommand(":engine ktvm");
+      await window.kRepl.executeCommand(":engine ktvm-wasm");
       const ktvmEngine = window.kRepl.getEngine();
       const badgeKtvmText = badge?.textContent;
       const badgeKtvmClass = badge?.classList.contains("ktvm-mode");
@@ -709,7 +711,7 @@ if (chromiumBin) {
       const ktvmSortLines = Array.from(document.querySelectorAll(".entry-line")).map(el => el.textContent);
       const ktvmSortOut = ktvmSortLines[ktvmSortLines.length - 1];
 
-      await window.kRepl.executeCommand(":engine js");
+      await window.kRepl.executeCommand(":engine js-interpreter");
       const jsEngine = window.kRepl.getEngine();
       const badgeJsText = badge?.textContent;
       await window.kRepl.executeCommand("() | ok");
@@ -745,19 +747,19 @@ if (chromiumBin) {
       };
     })()`);
     assert.strictEqual(engineCheck.badgeTag, "BUTTON", "#engine-badge should be a native <button>");
-    assert.strictEqual(engineCheck.initialEngine, "wasm");
-    assert.strictEqual(engineCheck.ktvmEngine, "ktvm");
+    assert.strictEqual(engineCheck.initialEngine, "kvm-wasm");
+    assert.strictEqual(engineCheck.ktvmEngine, "ktvm-wasm");
     assert.strictEqual(engineCheck.badgeKtvmText, "ktvm-wasm");
     assert.strictEqual(engineCheck.badgeKtvmClass, true, "#engine-badge should have .ktvm-mode class");
     assert(engineCheck.ktvmSimpleOut.includes("{}|ok"), `Expected {}|ok from ktvm in browser, got: ${engineCheck.ktvmSimpleOut}`);
     assert(engineCheck.ktvmPlusOut.includes("int.mjs: 15"), `Expected int.mjs: 15 from ktvm plus in browser, got: ${engineCheck.ktvmPlusOut}`);
     assert(engineCheck.ktvmSortOut.includes("int.mjs: [0,1,2,3,4,5,6,7,8,9,10]"), `Expected sorted list from ktvm in browser, got: ${engineCheck.ktvmSortOut}`);
-    assert.strictEqual(engineCheck.jsEngine, "js");
-    assert.strictEqual(engineCheck.badgeJsText, "js-in-process");
+    assert.strictEqual(engineCheck.jsEngine, "js-interpreter");
+    assert.strictEqual(engineCheck.badgeJsText, "js-interpreter");
     assert(engineCheck.ktvmFromJsOut.includes("{}"), `Expected {} after switching js -> ktvm on /ok, got: ${engineCheck.ktvmFromJsOut}`);
-    assert.strictEqual(engineCheck.clickedToJs, "js");
-    assert.strictEqual(engineCheck.clickedToWasm, "wasm");
-    assert.strictEqual(engineCheck.badgeWasmText, "wasm-in-process");
+    assert.strictEqual(engineCheck.clickedToJs, "js-interpreter");
+    assert.strictEqual(engineCheck.clickedToWasm, "kvm-wasm");
+    assert.strictEqual(engineCheck.badgeWasmText, "kvm-wasm");
     // 7. Test uploading a file (adds to VFS without auto-loading)
     const uploadCheck = await evaluateAsync(`(async () => {
       const codecCode = \`export default {
@@ -836,7 +838,7 @@ if (chromiumBin) {
 
     // Test Wasm engine with polymorphic/open list len
     const wasmLenCheck = await evaluateAsync(`(async () => {
-      await window.kRepl.executeCommand(":engine wasm");
+      await window.kRepl.executeCommand(":engine kvm-wasm");
       await window.kRepl.executeCommand(":codec load int.mjs");
       await window.kRepl.executeCommand("len = {()list,0 nat len} len_; len_ = ?X <{.list/nil if, .len then} .then, {.list/cons.cdr list, .len inc len} ?X len_ >;");
       await window.kRepl.executeCommand(":input int.mjs [1,2,3]");
@@ -851,7 +853,7 @@ if (chromiumBin) {
 
     // Test kTVM-Wasm engine with polymorphic/open list len
     const ktvmLenCheck = await evaluateAsync(`(async () => {
-      await window.kRepl.executeCommand(":engine ktvm");
+      await window.kRepl.executeCommand(":engine ktvm-wasm");
       await window.kRepl.executeCommand(":input int.mjs [1,2,3]");
       await window.kRepl.executeCommand("len");
       const lines = Array.from(document.querySelectorAll(".entry-line")).map(el => el.textContent);
@@ -862,9 +864,39 @@ if (chromiumBin) {
       `Expected 'int.mjs: 3' from ktvm execution, got: ${ktvmLenCheck}`
     );
 
+    compilerServer = await serveReplHtml(0);
+    const compilerUrl = `http://127.0.0.1:${compilerServer.address().port}/repl.html`;
+    await send("Page.navigate", { url: compilerUrl });
+    const pageDeadline = Date.now() + 5000;
+    while (Date.now() < pageDeadline) {
+      if (await evaluateAsync(`location.href === ${JSON.stringify(compilerUrl)} && !!window.kRepl`)) break;
+      await new Promise(r => setTimeout(r, 50));
+    }
+
+    const uvmCheck = await evaluateAsync(`(async () => {
+      const badge = document.getElementById("engine-badge");
+      await window.kRepl.executeCommand(":engine uvm-wasm");
+      await window.kRepl.executeCommand(":load lib/integer.k");
+      await window.kRepl.executeCommand(":codec load int.mjs");
+      await window.kRepl.executeCommand(":input int.mjs 10");
+      await window.kRepl.executeCommand("inc");
+      const lines = Array.from(document.querySelectorAll(".entry-line"));
+      return {
+        engine: window.kRepl.getEngine(),
+        badge: badge.textContent,
+        optionHidden: document.getElementById("uvm-engine-option").hidden,
+        output: lines.at(-1).textContent
+      };
+    })()`);
+    assert.equal(uvmCheck.engine, "uvm-wasm");
+    assert.equal(uvmCheck.badge, "uvm-wasm");
+    assert.equal(uvmCheck.optionHidden, false);
+    assert.match(uvmCheck.output, /int\.mjs: 11/);
+
     ws.close();
     console.log("   Browser execution verified successfully!");
   } finally {
+    compilerServer?.close();
     chrome.kill();
     await new Promise(r => setTimeout(r, 500));
     try {

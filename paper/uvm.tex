@@ -1,0 +1,278 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[margin=0.85in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs,tabularx}
+\usepackage{microtype}
+\usepackage[hidelinks]{hyperref}
+
+\title{UVM\@: A Unified Execution Model for K}
+\author{Wojciech Fraczak}
+\date{December 2026 \quad Draft}
+
+\newcommand{\uvm}{UVM}
+\newcommand{\kvm}{kVM}
+\newcommand{\ktvm}{kTVM}
+\newcommand{\kwire}{\texttt{k-wire}}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+K relations combine structural operations on products and variants with
+bit-stream transformations and ordered failure. Those operations benefit
+from different layouts for values and different ways of executing
+recursive code. The Unified Virtual Machine (\uvm) specializes a relation
+to a closed input schema and compiles it to C11, using one tagged value
+representation for wire spans, immediate values, packed buffers, and
+heap objects. Structural procedures compile to direct functions, loops,
+or explicit continuations. Fused transducer kernels execute
+synchronously over bit cursors. Backward liveness analysis places
+reference-count operations along both successful paths and failing
+alternatives. A preliminary comparison across structural, arithmetic,
+and parsing workloads illustrates how these choices interact on native
+and WebAssembly targets.
+\end{abstract}
+
+\section{The execution boundary}
+
+K describes partial transformations over finite values built from products
+and tagged unions \cite{klanguage}. A relation can return a value or fail.
+In an ordered choice $\langle f,g\rangle$, evaluation tries $f(x)$ first
+and tries $g(x)$ on the original input if $f(x)$ fails. Recursive schemas
+describe families of finite values such as lists and bit strings. A
+\kwire{} frame contains a schema header followed by its bit-encoded
+payload and byte padding. The schema determines field order and the
+encoding of each union ordinal.
+
+\kvm{} lowers structural operations to register code over pointer-linked
+values. \ktvm{} specializes a channel graph whose edges carry packed
+wire data and whose kernels can consume and produce several bits per
+transition \cite{ktvmpaper}. These approaches provide the starting
+points for \uvm. A list transformation can build ordinary cons cells,
+retain an unexamined input subtree as a span, and invoke a fused
+bit-stream kernel in the same execution. The representation choice
+belongs to the compiler and runtime. The source language and wire
+interface expose the same values and relation failures.
+
+\section{From a relation to C11}
+
+The compiler takes K source or a compiled object, an entry relation,
+and a closed input schema. It uses the existing \ktvm{} specializer
+to obtain a monomorphic module with concrete channel schemas. The
+optimizer simplifies that module and, when applicable, fuses kernels
+and builds transition tables. \uvm{} then uses the following stages.
+
+\begin{enumerate}
+  \item \textbf{Analyze schemas.} Intern closed schema graphs up to
+    Moore bisimulation. Compute fixed and maximum wire widths, classify
+    schemas for immediate, packed, or structural storage, and mark
+    product schemas whose variable-width field boundaries may need
+    indexing. Emit wire headers and tag encodings.
+  \item \textbf{Plan procedures.} Order operations within each
+    acyclic block so that producers precede consumers. Elide selected
+    pack-and-unpack pairs and fuse eligible constructor or destructor
+    pairs. Unbox eligible small closed-product inputs at internal call
+    sites. Classify recursive components and compute ownership actions
+    by backward liveness.
+  \item \textbf{Emit code.} Convert planned procedures to C functions,
+    local loops, or cases in a continuation dispatcher. Emit kernels
+    as synchronous functions with optional table-driven inner loops.
+    Embed the runtime in the generated translation unit. Compile with
+    Clang to a native executable or a freestanding WebAssembly module.
+\end{enumerate}
+
+The runtime checks the incoming header and iteratively validates the
+entire payload before evaluating the relation. The general header
+path can accept a differently numbered schema graph that preserves the
+ordered wire structure. Validation checks even fields that the program
+never projects. Successful evaluation emits the output schema and
+payload with an iterative writer. The runtime distinguishes successful
+output, ordinary K failure, and malformed input.
+
+\section{Values and ownership}
+
+Each live value fits in a 64-bit word. Its low two bits select the
+representation. The schema supplies the meaning of payload bits and
+the layout of fields.
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}l l X@{}}
+\toprule
+Tag & Representation & Meaning \\
+\midrule
+\texttt{00} & Heap or failure & Reference-counted product or variant.
+  The all-zero word denotes relation failure. \\
+\texttt{01} & Input span & Start and end bit offsets into the current
+  validated frame. A span borrows its storage for the duration of the run. \\
+\texttt{10} & Packed slice & Reference-counted view of an owned bit buffer.
+  A uniquely owned buffer can prepend within its reserved headroom. \\
+\texttt{11} & Immediate & Up to 56 wire bits and their length in the
+  value word. The schema analysis uses the maximum width to identify
+  values that always fit. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+An input span can represent a large subtree with a pair of offsets.
+Validation scans the input once and records selected variable-width
+boundaries. Projection uses fixed offsets or cached boundaries where
+available and can scan on a miss. Forwarding such a span avoids
+materializing the subtree. The final writer still copies its bits
+into the output frame. Heap nodes support direct field access. A
+constructor such as \texttt{cons} can fuse its tag and product fields
+in one node. Packed slices keep long bit-oriented results compact.
+Prepending can require new storage when ownership is shared or the
+headroom is exhausted.
+
+The planner follows the Perceus principle of placing reference-count
+operations according to liveness \cite{perceus}. A last use transfers
+ownership, sharing duplicates a reference, and dead slots are cleared
+along the paths where their values become unused. The runtime can
+skip reference counting for immediates and borrowed spans. When the
+last reference to a heap object disappears, an iterative drop routine
+releases its children. The runtime returns eligible allocations to
+size-class freelists, where recent frees can serve subsequent
+constructors. Reference counts track live objects. The runtime can
+retain arena capacity for future allocations after those objects
+have been released.
+
+\section{Control flow and failure}
+
+The procedure planner computes strongly connected components of the
+call graph. It selects a control strategy according to how each
+component recurs.
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}l X@{}}
+\toprule
+Mode & Generated control \\
+\midrule
+\texttt{ACYCLIC} & Direct C calls for procedures outside recursive components. \\
+\texttt{SELF\_TAIL} & A local loop that replaces the arguments at a self-tail call. \\
+\texttt{SELF\_TMC} & A destination-passing loop for eligible
+  tail-modulo-constructor recursion. The loop allocates the outer
+  constructor and passes the address of its unfilled field forward. \\
+\texttt{CONT\_STACK} & A dispatcher with explicit frames for return
+  locations and live slots in general or mutually recursive components. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+For example, \texttt{append} can place each successive cons cell into
+the previous cell's tail field. The current destination moves through
+the result and the recursive loop uses constant host stack space.
+The result still requires a cell for each copied list element. A
+non-tail reverse that first reverses the tail and then calls
+\texttt{append} uses continuations across the reverse calls. This also
+illustrates the distinction between stack use and algorithmic cost.
+Repeated append still builds a quadratic number of list cells even
+when those cells' storage is repeatedly recycled.
+
+An ordered alternative holds any inputs required by later branches.
+The generated code gives a branch its own temporary slots. Upon
+failure it releases those slots and restores the next branch's
+execution point at the original inputs. Direct functions implement
+this transition through local branches. The dispatcher uses a
+speculation frame to restore the owning continuation and unwind
+intervening calls before trying the next branch. Explicit
+continuations move depth-dependent storage into runtime memory. The
+size of that storage still depends on how many pending calls and
+alternatives a program retains.
+
+\section{Synchronous transducer kernels}
+
+A fused kernel accepts input cursors and produces output through
+bit writers. It runs to completion as a synchronous call in the
+generated code. Eligible loops use precomputed multi-bit transition
+tables inherited from the \ktvm{} optimizer. A table entry can
+advance one or more cursors, update finite control or a bit stack,
+write bits, or transfer control to an exit. When the next table step
+requires more bits than remain, the generated kernel can follow its
+scalar path. The planner schedules procedure dependencies at compile
+time. During evaluation a caller consumes a kernel's completed
+outputs through the same value representation it uses for structural
+operations. A lexical scratch mark lets the kernel reclaim temporary
+cursor and writer storage after handing off owned results.
+
+\section{Verification and preliminary measurements}
+
+The dedicated suite exercises the 56-bit immediate boundary, shared
+packed and constructor values, release after failed branches, malformed
+frames, and acceptance of a bisimilar input header. It checks output
+parity on conformance fixtures and selected K libraries, and exercises
+both native and WebAssembly targets. On a 10,000-element non-tail
+reverse based on \texttt{append}, reported runtime counters show 50,005,000 heap
+allocation requests and 50,004,999 freelist reuses. No reference-counted
+objects remain live after the output has been written. These checks
+cover selected instances of the compiler's obligations at the wire,
+ownership, and control boundaries.
+
+Table~\ref{tab:results} gives representative measurements from the
+project's four-regime comparison. It used an eight-core Linux
+\texttt{aarch64} host, Clang \texttt{-O3}, and Node.js 22.23.1. The
+harness times calls to compiled runners on wire frames, with compilation
+recorded separately. For each completed configuration it checks the first
+output against a reference value, using byte equality or decoded value
+equality. It then takes up to seven timings, checking each repeated
+result's length, and reports the median subject to a sampling budget.
+A sufficiently slow case can use its first measurement.
+
+\begin{table}[ht]
+\centering
+\small
+\begin{tabular}{@{}llrrrr@{}}
+\toprule
+Workload & Target & \uvm & \kvm & \ktvm & mixedVM \\
+\midrule
+Append-based reverse, $n=10{,}000$ & Native & 759.75 & RSS cap & Quota & 7,120.84 \\
+                                  & Wasm   & 623.50 & Stack & Quota & Stack \\
+Polymorphic \texttt{split\_by}, $n=1{,}000$ & Native & 0.72 & 1.38 & 8.92 & 6.10 \\
+                                           & Wasm   & 0.95 & 4,184.82 & 22.18 & 4.71 \\
+Repeated squaring, $987654321^{512}$ & Native & 190.59 & 2,837.85 & 1,128.21 & 9,168.98 \\
+                                    & Wasm   & 302.73 & 2,163.45 & 4,648.87 & 13,434.30 \\
+JSON parsing, 60 objects & Native & 1.84 & 4.65 & 27.70 & 17.81 \\
+                         & Wasm   & 3.64 & 98.59 & 165.10 & 27.50 \\
+\bottomrule
+\end{tabular}
+\caption{Reported runner latency in milliseconds. RSS cap is the
+1,536\,MiB limit imposed by the harness. Quota and Stack indicate
+a step-quota failure and a stack overflow, respectively.}
+\label{tab:results}
+\end{table}
+
+\uvm{} completed all 42 measured target, workload, and size
+configurations and recorded the lowest latency in 19 of 21 native and
+21 of 21 WebAssembly configurations. The two faster native cases both
+used \kvm{} on lists of length 200. The harness reports native child
+process peak RSS and WebAssembly linear-memory size. For \uvm{} these
+were 1.2--6.6\,MiB and 2.2--6.5\,MiB, respectively. The latter
+excludes memory used by the embedding process. These measurements
+compare complete engines on one host. The individual effects of representation, ownership, and dispatch
+remain open to ablation experiments.
+
+The implementation and tests are in \texttt{uvm/} and
+\texttt{tests/test-uvm.mjs}. The comparison driver is
+\path{harness/experiments/uvm-compare.mjs}, with options to point to
+the mixedVM checkout (revision \texttt{8d65b97} in the reported run)
+and the append fixture. The experiment used the UVM implementation at
+revision \texttt{1d4530f}.
+
+\begin{thebibliography}{9}
+\bibitem{klanguage}
+W. Fraczak. \emph{K: the programming language}. Zenodo, 2026.
+\url{https://zenodo.org/records/23652382}.
+
+\bibitem{ktvmpaper}
+W. Fraczak. \emph{kTVM: A Packed-Wire Execution Model and Compiler for K}.
+Zenodo, 2026. \url{https://doi.org/10.5281/zenodo.24653605}.
+
+\bibitem{perceus}
+A. Reinking, N. Xie, L. de Moura, and D. Leijen.
+Perceus: Garbage free reference counting with reuse.
+In \emph{PLDI}, pages 96--111, 2021.
+\url{https://doi.org/10.1145/3453483.3454032}.
+\end{thebibliography}
+
+\end{document}
