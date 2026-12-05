@@ -41,6 +41,20 @@ node ./codecs/unit.mjs --parse | ./k.mjs "$TMP_DIR/export.ko" | node ./codecs/un
 node ./codecs/unit.mjs --parse > "$TMP_DIR/unit.wire"
 ./k.mjs --uvm --lib "$TMP_DIR/export.klib" --use id:alias 'alias' "$TMP_DIR/unit.wire" | cmp - "$TMP_DIR/unit.wire"
 ./k.mjs --engine uvm-native "$TMP_DIR/export.ko" < "$TMP_DIR/unit.wire" | cmp - "$TMP_DIR/unit.wire"
+for compiler in backends/bin/kvm-compile.mjs ktvm/bin/ktvm-compile.mjs uvm/bin/uvm-compile.mjs; do
+  "./$compiler" --input-pattern "$TMP_DIR/unit.pattern.json" "$TMP_DIR/export.ko" -o "$TMP_DIR/program-native"
+  "$TMP_DIR/program-native" < "$TMP_DIR/unit.wire" | cmp - "$TMP_DIR/unit.wire"
+  "./$compiler" --target=wasm '?{} {} |ok' -o "$TMP_DIR/program.wasm"
+  ./backends/wasm/bin/k-wasm-run.mjs "$TMP_DIR/program.wasm" "$TMP_DIR/unit.wire" |
+    ./codecs/k-print.mjs | grep -qx '"ok"'
+done
+./backends/bin/kvm-compile.mjs --target=wasm --input-pattern "$TMP_DIR/unit.pattern.json" \
+  "$TMP_DIR/stdin.kvm" "$TMP_DIR/program.wasm"
+./backends/wasm/bin/k-wasm-run.mjs "$TMP_DIR/program.wasm" < "$TMP_DIR/unit.wire" | cmp - "$TMP_DIR/unit.wire"
+./objects/compile.mjs lib/integer.k "$TMP_DIR/integer.klib"
+./backends/bin/kvm-compile.mjs --relation inc "$TMP_DIR/integer.klib" "$TMP_DIR/program-native"
+printf '42' | ./codecs/int.mjs --parse | "$TMP_DIR/program-native" |
+  ./codecs/int.mjs --print | grep -qx '43'
 printf '"a"' | node ./codecs/k-parse.mjs --input-type '?< {} a, {} b >' > "$TMP_DIR/a.wire"
 if ./k.mjs --engine=uvm-wasm '/b' "$TMP_DIR/a.wire" > "$TMP_DIR/failed.wire" 2> "$TMP_DIR/failed.err"; then
   echo "expected failed UVM relation to exit nonzero" >&2

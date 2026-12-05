@@ -26,7 +26,9 @@ export function decodeExecutionOutcome(status, wire, stats) {
 }
 
 export async function instantiateUVMWasm(wasmBytes) {
-  const { instance } = await WebAssembly.instantiate(wasmBytes);
+  const instance = wasmBytes instanceof WebAssembly.Module
+    ? await WebAssembly.instantiate(wasmBytes)
+    : (await WebAssembly.instantiate(wasmBytes)).instance;
   const ex = instance.exports;
 
   return {

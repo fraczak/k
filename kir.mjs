@@ -233,7 +233,7 @@ export function objectToKIRP(object) {
   };
 }
 
-function resolveRelation(object, relationName = null) {
+export function resolveRelation(object, relationName = null) {
   const name = relationName || object.main;
   if (!name) throw new Error("KIR retyping requires a relation name");
   if (object.rels?.[name]) return { name, rel: object.rels[name] };

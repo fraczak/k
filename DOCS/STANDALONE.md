@@ -1,95 +1,60 @@
 # Standalone native and WebAssembly programs
 
-Run these commands from the repository root after `npm install`. The
-native builds use Clang. UVM also uses Clang and `wasm-ld` to emit Wasm
-from the command line. kVM and kTVM use WABT for their Wasm builds.
+The compiler commands are `kvm-compile`, `ktvm-compile`, and
+`uvm-compile`. Each emits a native executable by default. Pass
+`--target=wasm` to emit a WebAssembly module. Select the output file
+with `-o` or as the second positional argument.
 
-The examples compile a relation that returns `ok` for unit input. For
-your own relation, use its closed input schema when specializing kTVM
-or UVM. The CLI and runner examples exchange complete binary `k-wire`
-frames.
+Run the commands directly from a source checkout after `npm install`,
+as shown below. With `@fraczak/k` installed, the corresponding
+command names are available as package binaries.
 
-## Build all six artifacts
+## Build and run
+
+This example builds six programs that return `ok` for a unit input.
 
 ```sh
 out=$(mktemp -d)
+program='?{} {} |ok'
 node codecs/unit.mjs --parse > "$out/unit.wire"
 
-node backends/llvm/bin/k-llvm-build.mjs '?{} {} |ok' "$out/kvm-native"
-node backends/wasm/bin/k-wasm-compile.mjs '?{} {} |ok' "$out/kvm.wasm"
+node backends/bin/kvm-compile.mjs "$program" -o "$out/kvm-native"
+node backends/bin/kvm-compile.mjs --target=wasm "$program" -o "$out/kvm.wasm"
 
-node --input-type=module - "$out" <<'JS'
-import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
-import { compileObjectBuffer, decodeObject } from "./object.mjs";
-import { compileObjectToKTVMExecutable } from "./ktvm/llvm/index.mjs";
-import { compileObjectToKTVMWasm } from "./ktvm/wasm/index.mjs";
-import { compileUVMExecutable, compileUVMWasm } from "./uvm/index.mjs";
+node ktvm/bin/ktvm-compile.mjs "$program" -o "$out/ktvm-native"
+node ktvm/bin/ktvm-compile.mjs --target=wasm "$program" -o "$out/ktvm.wasm"
 
-const out = process.argv[2];
-const program = decodeObject(compileObjectBuffer("?{} {} |ok"));
-const inputSchema = [["closed-product", []]];
+node uvm/bin/uvm-compile.mjs "$program" -o "$out/uvm-native"
+node uvm/bin/uvm-compile.mjs --target=wasm "$program" -o "$out/uvm.wasm"
 
-compileObjectToKTVMExecutable(program, program.main, inputSchema, join(out, "ktvm-native"));
-await compileUVMExecutable(program, inputSchema, join(out, "uvm-native"));
-
-const ktvm = await compileObjectToKTVMWasm(program, program.main, inputSchema);
-await writeFile(join(out, "ktvm.wasm"), ktvm.wasmBytes);
-await writeFile(join(out, "ktvm.schemas.json"), JSON.stringify({
-  inPlist: ktvm.inPlist,
-  outPlist: ktvm.outPlist
-}));
-
-const uvm = await compileUVMWasm(program, inputSchema);
-await writeFile(join(out, "uvm.wasm"), uvm.wasmBytes);
-JS
-```
-
-## Run the artifacts
-
-The native executables read a frame from stdin and write a frame to stdout.
-
-```sh
 for engine in kvm ktvm uvm; do
   "$out/$engine-native" < "$out/unit.wire" | node codecs/k-print.mjs
+  node backends/wasm/bin/k-wasm-run.mjs "$out/$engine.wasm" "$out/unit.wire" |
+    node codecs/k-print.mjs
 done
 ```
 
-Use `k-wasm-run` for kVM's Wasm module.
+Each invocation prints `"ok"`. The native executable exchanges binary
+`k-wire` on stdin and stdout. `k-wasm-run` automatically selects the
+host for the given WebAssembly module. It takes wire input from an
+optional filename or stdin and writes wire output to stdout.
+
+## Select a program and input schema
+
+Use inline K source, a `.k` file, or a compiled `.ko` object. Use
+`--relation name` to select an exported relation from a `.klib`.
+`kvm-compile` can also read a `.kvm` artifact. For source on stdin,
+pass `-` or omit the source while specifying `-o`.
+
+kTVM and UVM specialize to a closed input schema. The compiler uses
+the entry contract when it is closed, as in `?{}` above. To specialize an
+open contract, pass a JSON pattern property list or a filename with
+`--input-pattern`. That option also specializes kVM input.
 
 ```sh
-node backends/wasm/bin/k-wasm-run.mjs "$out/kvm.wasm" "$out/unit.wire" |
-  node codecs/k-print.mjs
+node uvm/bin/uvm-compile.mjs --target=wasm \
+  --input-pattern '[["closed-product",[]]]' '{} |ok' -o "$out/uvm.wasm"
 ```
 
-Use the corresponding JavaScript host for the other two Wasm modules.
-The kTVM host uses the saved input and output schemas to marshal wire
-frames. UVM embeds wire handling in the module.
-
-```sh
-node --input-type=module - "$out" <<'JS'
-import { readFile } from "node:fs/promises";
-import { join } from "node:path";
-import { decodeWire } from "./codecs/runtime/prefix-codec.mjs";
-import { instantiateKTVMWasm } from "./ktvm/wasm/index.mjs";
-import { encodeHeaderBitsForPlist } from "./ktvm/wasm/lower-wasm.mjs";
-import { instantiateUVMWasm } from "./uvm/wasm.mjs";
-
-const out = process.argv[2];
-const input = await readFile(join(out, "unit.wire"));
-const { inPlist, outPlist } = JSON.parse(await readFile(join(out, "ktvm.schemas.json"), "utf8"));
-const ktvm = await instantiateKTVMWasm({
-  wasmBytes: await readFile(join(out, "ktvm.wasm")),
-  inPlist,
-  outPlist,
-  inHeader: encodeHeaderBitsForPlist(inPlist),
-  outHeader: encodeHeaderBitsForPlist(outPlist)
-});
-const uvm = await instantiateUVMWasm(await readFile(join(out, "uvm.wasm")));
-
-for (const result of [ktvm.executeWire(input), uvm.execute(input)]) {
-  if (result.status !== "OK") throw new Error(result.status);
-  console.log(decodeWire(result.wire).value.tag);
-}
-JS
-```
+The native builds use Clang. UVM also uses Clang and `wasm-ld` for Wasm.
+kVM and kTVM use WABT for their Wasm builds.

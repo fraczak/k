@@ -24,6 +24,7 @@ import { compileTypes } from "@fraczak/k/compiler.mjs";
 import codes from "@fraczak/k/codes.mjs";
 import { cloneSubpattern, withPattern } from "@fraczak/k/Value.mjs";
 import { lowerToWasm, getTagEntries, resetTagIds } from "./kvm2wasm.mjs";
+import { appendCustomSection } from "./custom-section.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const runtimeWat = fs.readFileSync(path.join(__dirname, "../runtime.wat"), "utf8");
@@ -358,33 +359,6 @@ function getPatternPropertyList(graph, patternId) {
   return patternToPropertyList(exportPatternGraph(graph, nodeId));
 }
 
-function encodeU32(value) {
-  const bytes = [];
-  do {
-    let byte = value & 0x7f;
-    value = Math.floor(value / 128);
-    if (value > 0) byte |= 0x80;
-    bytes.push(byte);
-  } while (value > 0);
-  return Buffer.from(bytes);
-}
-
-function appendCustomSection(wasmBuffer, name, data) {
-  const nameBuffer = Buffer.from(name, "utf8");
-  const dataBuffer = Buffer.isBuffer(data) ? data : Buffer.from(data);
-  const payload = Buffer.concat([
-    encodeU32(nameBuffer.length),
-    nameBuffer,
-    dataBuffer
-  ]);
-  return Buffer.concat([
-    Buffer.from(wasmBuffer),
-    Buffer.from([0]),
-    encodeU32(payload.length),
-    payload
-  ]);
-}
-
 function validateMetadata(metadata) {
   if (!metadata || metadata.format !== ARTIFACT_FORMAT || metadata.version !== ARTIFACT_VERSION) {
     throw new Error("Unsupported k WebAssembly artifact metadata");
@@ -543,13 +517,13 @@ function normalizeKVMInput(kvmInput, { entry = "__main__", typingMode = "generic
     if (!program || typeof program !== "object" || Array.isArray(program)) {
       throw new Error("Expected .kvm artifact to contain a functions object");
     }
-    if (kvmInput.layer != null && kvmInput.layer !== "KVM" && kvmInput.layer !== "KVM-P") {
+    if (kvmInput.layer != null && !["KVM", "KVM-P", "KVM-M"].includes(kvmInput.layer)) {
       throw new Error(`Unsupported .kvm artifact layer '${kvmInput.layer}'`);
     }
     return {
       program,
       entry: kvmInput.entry || entry,
-      typingMode: kvmInput.layer === "KVM" ? "specialized" : typingMode,
+      typingMode: kvmInput.layer === "KVM" || kvmInput.layer === "KVM-M" ? "specialized" : typingMode,
       relation: kvmInput.relation || null
     };
   }
@@ -977,7 +951,7 @@ function writeValueToArena(exports, value, pattern, patternNodeId, arenaValues, 
 }
 
 async function instantiateWasmArtifact(wasmBuffer) {
-  const module = await WebAssembly.compile(wasmBuffer);
+  const module = wasmBuffer instanceof WebAssembly.Module ? wasmBuffer : await WebAssembly.compile(wasmBuffer);
   const metadata = metadataFromModule(module);
   const instance = await WebAssembly.instantiate(module);
   const exports = instance.exports;

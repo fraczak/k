@@ -1,0 +1,161 @@
+import fs from "node:fs";
+import path from "node:path";
+import {
+  compileLibrary,
+  compileObjectBuffer,
+  decodeObject,
+  loadLibrary,
+  buildUsePreamble
+} from "../object.mjs";
+
+export function readAll(stream) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    stream.on("data", (chunk) => {
+      chunks.push(
+        Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+      );
+    });
+    stream.on("end", () => resolve(Buffer.concat(chunks)));
+    stream.on("error", reject);
+  });
+}
+
+export function loadLibraryFromPath(libPath) {
+  const ext = path.extname(libPath).toLowerCase();
+  if (ext === ".klib" || ext === ".ko") {
+    return loadLibrary(decodeObject(fs.readFileSync(libPath)));
+  }
+  if (ext === ".k") {
+    const rawSource = fs.readFileSync(libPath, "utf8");
+    return loadLibrary(compileLibrary(rawSource, { source: libPath }));
+  }
+  throw new Error(`Unsupported library extension: ${ext}`);
+}
+
+export function parseCompileOptions(args) {
+  const libraries = [];
+  const useSpecs = [];
+  let loadedLibrary = false;
+
+  while (args.length > 0) {
+    if (args[0] === "--") {
+      args.shift();
+      break;
+    }
+    if (args[0] === "--lib") {
+      if (loadedLibrary) {
+        throw new Error("--lib may only be specified once");
+      }
+      args.shift();
+      const libPath = args.shift();
+      if (!libPath) throw new Error("--lib requires a file argument");
+      libraries.push(loadLibraryFromPath(libPath));
+      loadedLibrary = true;
+    } else if (args[0] === "--use") {
+      args.shift();
+      const spec = args.shift();
+      if (!spec) {
+        throw new Error(
+          "--use requires a spec argument (name or libname:localname)"
+        );
+      }
+      useSpecs.push(spec);
+    } else if (args[0].startsWith("--")) {
+      break;
+    } else {
+      break;
+    }
+  }
+
+  return { libraries, useSpecs };
+}
+
+export function fileInputType(filePath) {
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === ".ko") return "ko";
+  if (ext === ".kvm") return "kvm";
+  if (ext === ".klib") return "klib";
+  return "source-file";
+}
+
+export function resolveProgramInput(args, { allowStdinSource = false } = {}) {
+  const inputArg = args.shift() ?? null;
+  if (inputArg == null) {
+    if (!allowStdinSource) throw new Error("Missing script argument");
+    return { kind: "stdin-source", sourceName: "<stdin>" };
+  }
+
+  const ext = path.extname(inputArg).toLowerCase();
+  if (fs.existsSync(inputArg)) {
+    const kind = fileInputType(inputArg);
+    return { kind, path: inputArg, sourceName: inputArg };
+  }
+
+  if ([".k", ".ko", ".kvm", ".klib"].includes(ext)) {
+    throw new Error(`Input file not found: ${inputArg}`);
+  }
+
+  return {
+    kind: "inline-source",
+    source: inputArg,
+    sourceName: "<inline>"
+  };
+}
+
+export { buildUsePreamble };
+
+export async function compileProgramInputToObject(
+  input,
+  { libraries = [], useSpecs = [], exportSpecs = [], stdin = null } = {}
+) {
+  const specs = useSpecs.length > 0 ? useSpecs : exportSpecs;
+  let object;
+  if (input.kind === "inline-source") {
+    const objBuffer = compileObjectBuffer(input.source, {
+      libraries,
+      useSpecs: specs,
+      source: input.sourceName
+    });
+    object = decodeObject(objBuffer);
+  } else if (input.kind === "stdin-source") {
+    if (!stdin) {
+      throw new Error("stdin source requested without a stdin stream");
+    }
+    const source = (await readAll(stdin)).toString("utf8");
+    const objBuffer = compileObjectBuffer(source, {
+      libraries,
+      useSpecs: specs,
+      source: input.sourceName
+    });
+    object = decodeObject(objBuffer);
+  } else if (input.kind === "source-file") {
+    const source = fs.readFileSync(input.path, "utf8");
+    const objBuffer = compileObjectBuffer(source, {
+      libraries,
+      useSpecs: specs,
+      source: input.sourceName
+    });
+    object = decodeObject(objBuffer);
+  } else if (input.kind === "ko" || input.kind === "klib") {
+    object = decodeObject(fs.readFileSync(input.path));
+  } else if (input.kind === "kvm") {
+    throw new Error(
+      "Input is already lowered to .kvm bytecode; use " +
+      "compileLLVMArtifactFromKVM or compileKVMToExecutable."
+    );
+  } else {
+    throw new Error(`Unsupported input kind: ${input.kind}`);
+  }
+
+  return object;
+}
+
+export default {
+  buildUsePreamble,
+  compileProgramInputToObject,
+  fileInputType,
+  parseCompileOptions,
+  readAll,
+  resolveProgramInput
+};

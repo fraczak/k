@@ -36,7 +36,10 @@ node codecs/unit.mjs --parse |
 | --- | --- |
 | `k-wasm` | Compile and execute a source expression/file, `.ko`, or `.kvm` |
 | `k-wasm-compile` | Produce a `.wasm` artifact from those program forms |
-| `k-wasm-run` | Execute a previously compiled `.wasm` artifact |
+| `k-wasm-run` | Execute a previously compiled kVM, kTVM, or UVM `.wasm` artifact |
+
+See the [standalone build and run guide](../../DOCS/STANDALONE.md) for
+`kvm-compile --target=wasm` and the other engine compilers.
 
 The runners read binary schema+payload data from stdin or an optional input
 filename. Compile tools read source from stdin when the program is omitted.

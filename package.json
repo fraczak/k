@@ -41,6 +41,9 @@
     "bin": {
         "k": "k.mjs",
         "k-compile": "objects/compile.mjs",
+        "kvm-compile": "backends/bin/kvm-compile.mjs",
+        "ktvm-compile": "ktvm/bin/ktvm-compile.mjs",
+        "uvm-compile": "uvm/bin/uvm-compile.mjs",
         "k-decompile": "objects/decompile.mjs",
         "k-extract-aliases": "objects/extract-aliases.mjs",
         "k-inspect-object": "objects/inspect.mjs",

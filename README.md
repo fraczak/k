@@ -96,12 +96,12 @@ parameterized schemas and open patterns).
 | --- | --- | --- | --- |
 | **JS reference** | JavaScript | Tree-walking interpreter over enveloped `Value` objects | `k` (`k.mjs`), `k.compile()`, REPL `:engine js-interpreter` |
 | **kVM interpreter** | JavaScript | Register bytecode over structural heap values | `k-vm` (`kvm.mjs`), `executeKVM()` |
-| **kVM Wasm** | WebAssembly | Register VM compiled to `.wasm` with a bump arena | `k-wasm`, `k-wasm-compile`, `k-wasm-run`, REPL `:engine kvm-wasm` *(default)* |
-| **kVM LLVM** | Native (Clang/LLVM) | Register VM lowered to LLVM IR + C runtime (`krt.c`) | `k-llvm`, `k-llvm-compile`, `k-llvm-build` |
+| **kVM Wasm** | WebAssembly | Register VM compiled to `.wasm` with a bump arena | `kvm-compile --target=wasm`, `k-wasm-run`, REPL `:engine kvm-wasm` *(default)* |
+| **kVM LLVM** | Native (Clang/LLVM) | Register VM lowered to LLVM IR + C runtime (`krt.c`) | `kvm-compile`, `k-llvm`, `k-llvm-compile` |
 | **kTVM ref VM** | JavaScript | Iterative packed-wire streaming transducer VM | `@fraczak/k/ktvm/index.mjs` (`executeObjectWithKTVM`) |
-| **kTVM Wasm** | WebAssembly | Packed-wire transducer + verified bit-chunk tables in `.wasm` | REPL `:engine ktvm-wasm`, `compileObjectToKTVMWasm()` |
-| **kTVM LLVM** | Native (Clang/LLVM) | Packed-wire transducer lowered to C99 + `clang -O3` | `compileObjectToKTVMExecutable()` / `executeKTVMExecutable()` |
-| **UVM** | Native (Clang/LLVM), WebAssembly | Structural values and synchronous packed-wire kernels compiled from C11 | REPL `:engine uvm-wasm`, CLI `k --engine=uvm-wasm` or `k --engine=uvm-native` |
+| **kTVM Wasm** | WebAssembly | Packed-wire transducer + verified bit-chunk tables in `.wasm` | `ktvm-compile --target=wasm`, REPL `:engine ktvm-wasm` |
+| **kTVM LLVM** | Native (Clang/LLVM) | Packed-wire transducer lowered to C99 + `clang -O3` | `ktvm-compile` |
+| **UVM** | Native (Clang/LLVM), WebAssembly | Structural values and synchronous packed-wire kernels compiled from C11 | `uvm-compile`, `uvm-compile --target=wasm`, REPL `:engine uvm-wasm` |
 
 ### 1. JavaScript reference evaluator
 
@@ -135,7 +135,7 @@ host/Wasm call stack.
     node codecs/k-print.mjs
 
   # Compile ahead-of-time to .wasm and run
-  node backends/wasm/bin/k-wasm-compile.mjs '?{} {} |ok' /tmp/k-ok.wasm
+  node backends/bin/kvm-compile.mjs --target=wasm '?{} {} |ok' /tmp/k-ok.wasm
   node codecs/unit.mjs --parse |
     node backends/wasm/bin/k-wasm-run.mjs /tmp/k-ok.wasm |
     node codecs/k-print.mjs
@@ -149,7 +149,7 @@ host/Wasm call stack.
     node codecs/k-print.mjs
 
   # Build a standalone native executable (or emit .ll IR with k-llvm-compile.mjs)
-  node backends/llvm/bin/k-llvm-build.mjs '?{} {} |ok' /tmp/k-ok.exe
+  node backends/bin/kvm-compile.mjs '?{} {} |ok' /tmp/k-ok.exe
   node codecs/unit.mjs --parse | /tmp/k-ok.exe | node codecs/k-print.mjs
   ```
 
@@ -225,8 +225,9 @@ The binary CLI `k` also accepts `--engine=uvm-native`. For browser
 UVM, run `npm run build:repl-html`, open `repl.html`, and select
 `:engine uvm-wasm`. The page compiles and runs UVM offline.
 
-See [standalone native and WebAssembly programs](DOCS/STANDALONE.md) for
-commands to build and run both targets for kVM, kTVM, and UVM.
+Use `kvm-compile`, `ktvm-compile`, or `uvm-compile` to build a native
+executable. Each command also accepts `--target=wasm`. See the
+[standalone build and run guide](DOCS/STANDALONE.md) for all six examples.
 
 ### Comparing backends
 

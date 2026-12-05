@@ -5,7 +5,8 @@
  * `wabt` and provides a zero-decode/zero-encode direct `k-wire` execution runner.
  */
 
-import { compileKTVMToWat } from "./lower-wasm.mjs";
+import { compileKTVMToWat, encodeHeaderBitsForPlist } from "./lower-wasm.mjs";
+import { appendCustomSection } from "../../backends/wasm/src/custom-section.mjs";
 import { validateModule } from "../validator.mjs";
 import { specializeKTVM } from "../specialize.mjs";
 import { optimizeKTVM } from "../optimize/index.mjs";
@@ -14,7 +15,7 @@ import {
   KTVMQuotaError,
   KTVMSchemaError
 } from "../ast.mjs";
-import { schemasEquivalent } from "../schema.mjs";
+import { isClosedPlist, schemasEquivalent } from "../schema.mjs";
 import {
   decodeDequeToValue,
   dequeToPaddedBytes,
@@ -24,6 +25,8 @@ import {
 import { decodeWire } from "../../codecs/runtime/prefix-codec.mjs";
 
 export { compileKTVMToWat } from "./lower-wasm.mjs";
+
+export const KTVM_WASM_METADATA_SECTION = "ktvm.metadata";
 
 let wabtPromise = null;
 
@@ -83,11 +86,13 @@ export async function compileKTVMToWasm(
     validateModule(monoMod, { verifyTables });
   }
   const lowered = compileKTVMToWat(monoMod, { entry });
-  const wasmBytes = await assembleWatToWasm(lowered.wat);
-  return {
-    ...lowered,
-    wasmBytes
-  };
+  const { inPlist, outPlist } = lowered;
+  const wasmBytes = appendCustomSection(
+    await assembleWatToWasm(lowered.wat),
+    KTVM_WASM_METADATA_SECTION,
+    JSON.stringify({ version: 1, inPlist, outPlist })
+  );
+  return { ...lowered, wasmBytes };
 }
 
 /**
@@ -108,11 +113,31 @@ function matchesHeaderPrefix(wireBytes, hdrBytes, hdrBitLen) {
   return true;
 }
 
+function readArtifactMetadata(module) {
+  const sections = WebAssembly.Module.customSections(module, KTVM_WASM_METADATA_SECTION);
+  if (sections.length !== 1) {
+    throw new Error(`Expected one '${KTVM_WASM_METADATA_SECTION}' custom section, found ${sections.length}`);
+  }
+  const { version, inPlist, outPlist } = JSON.parse(new TextDecoder().decode(sections[0]));
+  if (version !== 1 || !isClosedPlist(inPlist) || !isClosedPlist(outPlist)) {
+    throw new Error("Invalid kTVM WebAssembly artifact metadata");
+  }
+  return {
+    inPlist,
+    outPlist,
+    inHeader: encodeHeaderBitsForPlist(inPlist),
+    outHeader: encodeHeaderBitsForPlist(outPlist)
+  };
+}
+
 /**
- * Instantiate a compiled kTVM Wasm artifact into a reusable, zero-GC-reset runner.
+ * Instantiate a compiled kTVM Wasm artifact or a saved module.
  */
-export async function instantiateKTVMWasm(artifact, { quota = null } = {}) {
-  const { instance } = await WebAssembly.instantiate(artifact.wasmBytes, {});
+export async function instantiateKTVMWasm(input, { quota = null } = {}) {
+  const wasm = input.wasmBytes ?? input;
+  const module = wasm instanceof WebAssembly.Module ? wasm : await WebAssembly.compile(wasm);
+  const artifact = input.wasmBytes ? input : readArtifactMetadata(module);
+  const instance = await WebAssembly.instantiate(module);
   const exports = instance.exports;
   const {
     memory,

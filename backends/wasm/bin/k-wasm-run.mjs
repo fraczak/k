@@ -4,6 +4,8 @@ import fs from "node:fs";
 import { argv, exit, stdin, stdout, stderr } from "node:process";
 
 import { instantiateWasmArtifact } from "../src/wasm.mjs";
+import { instantiateKTVMWasm, KTVM_WASM_METADATA_SECTION } from "../../../ktvm/wasm/index.mjs";
+import { instantiateUVMWasm } from "../../../uvm/wasm.mjs";
 
 function helpText() {
   const prog = argv[1] || "k-wasm-run.mjs";
@@ -14,7 +16,7 @@ function helpText() {
     `Usage: ${prog} [options] wasm-file [ input-wire-file ]`,
     "",
     "Arguments:",
-    "  wasm-file        Input .wasm artifact produced by k-wasm-compile.",
+    "  wasm-file        kVM, kTVM, or UVM .wasm artifact.",
     "  input-wire-file  Optional binary wire input (default: stdin).",
     "",
     "Options:",
@@ -124,6 +126,28 @@ async function runServer(runner) {
   }
 }
 
+async function instantiateRunner(bytes) {
+  const module = await WebAssembly.compile(bytes);
+  let executeWire;
+  if (WebAssembly.Module.customSections(module, KTVM_WASM_METADATA_SECTION).length > 0) {
+    const runner = await instantiateKTVMWasm(module);
+    executeWire = runner.executeWire;
+  } else if (WebAssembly.Module.exports(module).some(({ name }) => name === "uvm_run")) {
+    const runner = await instantiateUVMWasm(module);
+    executeWire = runner.execute;
+  } else {
+    return instantiateWasmArtifact(module);
+  }
+
+  return {
+    execute(wire, { trace = false } = {}) {
+      const result = executeWire(wire);
+      if (result.status === "FAILED") throw new Error("K relation failed");
+      return trace ? { outputWire: result.wire } : result.wire;
+    }
+  };
+}
+
 async function main() {
   const rawArgs = argv.slice(2);
   if (rawArgs.includes("-h") || rawArgs.includes("--help")) {
@@ -138,7 +162,7 @@ async function main() {
   if (!wasmPath) throw new Error("Missing .wasm artifact path");
 
   const artifact = fs.readFileSync(wasmPath);
-  const runner = await instantiateWasmArtifact(artifact);
+  const runner = await instantiateRunner(artifact);
 
   if (isServer) {
     if (args.length > 0) {
