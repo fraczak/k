@@ -1,5 +1,5 @@
 import assert from "assert";
-import { Value, edgeSubpattern, composePattern, withPattern, isProduct, isVariant } from "./Value.mjs"
+import { Value, edgeSubpattern, composePattern, withPattern, isProduct, isVariant, setOwnField } from "./Value.mjs"
 import { exportPatternGraph, intersectPropertyListPatterns } from "./codecs/runtime/codec.mjs";
 import { patternToPropertyList } from "./codecs/runtime/pattern-json.mjs";
 import { jsIntrinsicFunctions } from "./intrinsics.mjs";
@@ -196,7 +196,7 @@ function compiledExp(findCode, exp, typePatternGraph) {
       break;
     case "dot":
       fn = (value) => {
-        if (value === undefined) return undefined;
+        if (!isProduct(value) || !Object.hasOwn(value.product, exp.dot)) return undefined;
         return withPattern(value.product[exp.dot], projectionPattern(staticOutputPattern, value.pattern, exp.dot, exp));
       };
       break;
@@ -241,7 +241,7 @@ function compiledExp(findCode, exp, typePatternGraph) {
           const r = fieldFns[i](value);
           if (r === undefined) return undefined;
           const label = labels[i];
-          result[label] = r;
+          setOwnField(result, label, r);
           patternEntries.push([label, r.pattern]);
         }
         const dynamicOutputPattern = composePattern("closed-product", patternEntries);
@@ -412,7 +412,7 @@ function compiledConvergedExp(findCode, exp, typePatternGraph, options = {}) {
         for (let i = 0, len = labels.length; i < len; i++) {
           const r = fieldFns[i](value);
           if (r === undefined) return undefined;
-          result[labels[i]] = r;
+          setOwnField(result, labels[i], r);
         }
         return Value.product(result);
       };

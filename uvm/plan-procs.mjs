@@ -15,13 +15,55 @@
  *      `armEntryDrops`, `switchPostPeekDrops`)
  */
 
-import { cloneAst } from "../ktvm/ast.mjs";
+import { cloneAst, renameStmtRefs } from "../ktvm/ast.mjs";
+import { compareLabels } from "../ktvm/schema.mjs";
 
 const MAX_UNBOX_FIELDS = 8;
 
 function sanitizeCIdent(raw) {
   const s = String(raw || "").replace(/^[@$%&]/, "").replace(/[^A-Za-z0-9_]/g, "_");
   return /^[A-Za-z_]/.test(s) ? s : `u_${s}`;
+}
+
+// Each UVM frame uses one schema and slot per channel name. Give sibling
+// declarations distinct names before building the procedure-wide schema map.
+function uniquifyProcChannels(proc) {
+  const declared = new Set([...proc.inputs, ...proc.outputs].map(port => port.name));
+  const reserved = new Set(declared);
+  let hasDuplicates = false;
+  function collect(stmts) {
+    for (const s of stmts) {
+      if (s.op === "chan") {
+        if (reserved.has(s.name)) hasDuplicates = true;
+        reserved.add(s.name);
+      } else if (s.op === "switch") {
+        for (const arm of s.arms) collect(arm.body);
+        if (s.defaultBody) collect(s.defaultBody);
+      } else if (s.op === "spec") {
+        for (const br of s.branches) collect(br.body);
+      }
+    }
+  }
+  collect(proc.body);
+  if (!hasDuplicates) return;
+
+  let nextLocal = 0;
+  function renameBlock(stmts, inherited) {
+    const names = new Map(inherited);
+    for (const s of stmts) {
+      if (s.op !== "chan") continue;
+      if (declared.has(s.name)) {
+        let fresh;
+        do {
+          fresh = `%uvm_local_${nextLocal++}`;
+        } while (reserved.has(fresh));
+        names.set(s.name, fresh);
+      }
+      declared.add(s.name);
+    }
+    return renameStmtRefs(stmts, names, null, null, body => renameBlock(body, names));
+  }
+  proc.body = renameBlock(proc.body, new Map());
 }
 
 /**
@@ -31,6 +73,7 @@ function sanitizeCIdent(raw) {
 function unboxProductPorts(procs, entryName, schemaInfo, noUnboxSet = new Set()) {
   const { schemaNodes, internSchemaExpr } = schemaInfo;
   const cloned = procs.map((p) => cloneAst(p));
+  for (const p of cloned) uniquifyProcChannels(p);
   const procMap = new Map(cloned.map((p) => [p.name, p]));
   let gensym = 0;
   const fresh = (prefix) => `%ub_${prefix}_${gensym++}`;
@@ -389,12 +432,19 @@ function topoSortBlock(stmts, availIn, where) {
   const execStmts = (stmts || []).filter((s) => s.op !== "chan" && s.op !== "barrier");
   const deps = execStmts.map((s) => computeStmtDeps(s));
   const ready = new Set(availIn);
-  const produced = new Set(deps.flatMap(({ outs }) => [...outs]));
+  const barrierWriters = new Map();
+  for (let i = 0; i < deps.length; i++) {
+    for (const name of deps[i].outs) {
+      if (!name.startsWith("BAR:")) continue;
+      if (!barrierWriters.has(name)) barrierWriters.set(name, []);
+      barrierWriters.get(name).push(i);
+    }
+  }
   for (const s of stmts || []) {
     if (s.op !== "barrier") continue;
     const barrier = "BAR:" + s.name;
     // A declared barrier with no drain guards passes immediately.
-    if (!produced.has(barrier)) ready.add(barrier);
+    if (!barrierWriters.has(barrier)) ready.add(barrier);
   }
   const done = new Array(execStmts.length).fill(false);
   const sorted = [];
@@ -406,7 +456,9 @@ function topoSortBlock(stmts, availIn, where) {
       if (done[i]) continue;
       let ok = true;
       for (const req of deps[i].ins) {
-        if (!ready.has(req)) { ok = false; break; }
+        const writers = barrierWriters.get(req);
+        const settled = writers ? writers.every(w => w === i || done[w]) : ready.has(req);
+        if (!settled) { ok = false; break; }
       }
       if (ok) { picked = i; break; }
     }
@@ -417,15 +469,20 @@ function topoSortBlock(stmts, availIn, where) {
     done[picked] = true;
     rem--;
     const s = execStmts[picked];
-    for (const y of deps[picked].outs) ready.add(y);
 
     if (s.op === "switch") {
+      // Other statements' guards have settled. Each arm still schedules its own
+      // drains, and an arm without drains needs only the enclosing readiness.
+      const armReady = new Set(ready);
+      for (const req of deps[picked].ins) {
+        if (barrierWriters.has(req)) armReady.add(req);
+      }
       const sortedArms = s.arms.map((arm, idx) => ({
         ...arm,
-        body: topoSortBlock(arm.body, new Set(ready), `${where}/sw${idx}`)
+        body: topoSortBlock(arm.body, armReady, `${where}/sw${idx}`)
       }));
       const sortedDef = s.defaultBody
-        ? topoSortBlock(s.defaultBody, new Set(ready), `${where}/swdef`)
+        ? topoSortBlock(s.defaultBody, armReady, `${where}/swdef`)
         : null;
       sorted.push({ ...s, arms: sortedArms, defaultBody: sortedDef, _producedChans: [...deps[picked].outs].filter((x) => !x.startsWith("BAR:") && !x.startsWith("TOK:")) });
     } else if (s.op === "spec") {
@@ -436,6 +493,10 @@ function topoSortBlock(stmts, availIn, where) {
       sorted.push({ ...s, branches: sortedBranches });
     } else {
       sorted.push(s);
+    }
+    for (const name of deps[picked].outs) {
+      const writers = barrierWriters.get(name);
+      if (!writers || writers.every(w => done[w])) ready.add(name);
     }
   }
 
@@ -622,8 +683,8 @@ function optimizeBlockPeepholes(stmts, procPortSet, occCounts, chanSchemas, sche
       const mi = muxByDst.get(s.src);
       const ms = list[mi];
       if (ms.fields.length === s.fields.length) {
-        const mSorted = [...ms.fields].sort((a, b) => (a.label < b.label ? -1 : a.label > b.label ? 1 : 0));
-        const dSorted = [...s.fields].sort((a, b) => (a.label < b.label ? -1 : a.label > b.label ? 1 : 0));
+        const mSorted = [...ms.fields].sort((a, b) => compareLabels(a.label, b.label));
+        const dSorted = [...s.fields].sort((a, b) => compareLabels(a.label, b.label));
         let sameLabels = true;
         for (let k = 0; k < mSorted.length; k++) {
           if (mSorted[k].label !== dSorted[k].label) { sameLabels = false; break; }
@@ -656,7 +717,7 @@ function optimizeBlockPeepholes(stmts, procPortSet, occCounts, chanSchemas, sche
         killed.add(mi);
         const outPos = out.indexOf(ms);
         if (outPos >= 0) out.splice(outPos, 1);
-        const sortedFields = [...ms.fields].sort((a, b) => (a.label < b.label ? -1 : a.label > b.label ? 1 : 0));
+        const sortedFields = [...ms.fields].sort((a, b) => compareLabels(a.label, b.label));
         out.push({
           op: "wrap_mux",
           tag: s.tag,
@@ -684,7 +745,7 @@ function optimizeBlockPeepholes(stmts, procPortSet, occCounts, chanSchemas, sche
         killed.add(mi);
         const outPos = out.indexOf(ms);
         if (outPos >= 0) out.splice(outPos, 1);
-        const sortedFields = [...s.fields].sort((a, b) => (a.label < b.label ? -1 : a.label > b.label ? 1 : 0));
+        const sortedFields = [...s.fields].sort((a, b) => compareLabels(a.label, b.label));
         out.push({
           op: "match_demux",
           tag: ms.tag,

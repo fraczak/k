@@ -100,6 +100,45 @@ async function test(name, fn) {
 try {
   console.log("\n=== 1. Accelerated Native C/LLVM Kernels (chunk_table, stack_table, SWAR) ===");
 
+  await test("Native product mux and demux use UTF-8 wire field order", () => {
+    const bmp = "\uE000";
+    const astral = "😀";
+    const bit = ["closed-union", [["f", 2], ["t", 2]]];
+    const unit = ["closed-product", []];
+    const namedSchema = [["closed-product", [[bmp, 1], [astral, 1]]], bit, unit];
+    const plainSchema = [["closed-product", [["x", 1], ["y", 1]]], bit, unit];
+    const f = Value.variant("f", UNIT);
+    const t = Value.variant("t", UNIT);
+    const namedWire = encodeToWire(Value.product({ [bmp]: f, [astral]: t }), namedSchema);
+    const plainWire = encodeToWire(Value.product({ x: f, y: t }), plainSchema);
+    const source = `
+      ktvm 0.1 mono entry @ENTRY;
+      schema $bit = union { f: unit, t: unit };
+      schema $plain = product { x: $bit, y: $bit };
+      schema $named = product { "${bmp}": $bit, "${astral}": $bit };
+      proc @pack(%in: $plain) -> (%out: $named) {
+        chan %x : $bit;
+        chan %y : $bit;
+        demux %in : $plain -> (x: %x, y: %y);
+        mux ("${astral}": %y, "${bmp}": %x) -> %out : $named;
+      }
+      proc @unpack(%in: $named) -> (%out: $plain) {
+        chan %x : $bit;
+        chan %y : $bit;
+        demux %in : $named -> ("${astral}": %y, "${bmp}": %x);
+        mux (x: %x, y: %y) -> %out : $plain;
+      }
+    `;
+    for (const [entry, input, expected] of [["pack", plainWire, namedWire], ["unpack", namedWire, plainWire]]) {
+      const mod = parseModule(source.replace("@ENTRY", `@${entry}`));
+      const exe = path.join(tmpDir, `wire_order_${entry}.exe`);
+      compileKTVMToExecutable(mod, exe, { optimize: false });
+      const result = executeKTVMExecutable(exe, input);
+      assert.equal(result.status, "OK");
+      assert.deepEqual(Buffer.from(result.wire), expected);
+    }
+  });
+
   await test("Native lsb_add (512b carry chain + persistent --server + K_TRACE=1)", async () => {
     codes.load(streamLib.codes);
     const inPat = relationPatternPropertyList(streamLib.rels[streamLib.relAlias.lsb_add], 0);

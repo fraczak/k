@@ -2,7 +2,7 @@
  * K pattern graph runtime helpers.
  */
 
-import { Value, isProduct, isVariant } from "../../Value.mjs";
+import { Value, isProduct, isVariant, setOwnField } from "../../Value.mjs";
 import { TypePatternGraph } from "../../TypePatternGraph.mjs";
 import { getCompressed } from "../../typing.mjs";
 import { finalize as finalizeCodes } from "../../codes.mjs";
@@ -781,7 +781,7 @@ function coerceValueForPattern(pattern, value) {
           if (target == null) {
             stack.push({
               assign() {
-                product[label] = childValue;
+                setOwnField(product, label, childValue);
               },
               passthrough: true
             });
@@ -790,7 +790,7 @@ function coerceValueForPattern(pattern, value) {
               patternNodeId: target,
               currentValue: childValue,
               assign(coercedValue) {
-                product[label] = coercedValue;
+                setOwnField(product, label, coercedValue);
               }
             });
           }

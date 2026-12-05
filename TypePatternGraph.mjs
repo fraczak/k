@@ -54,7 +54,7 @@ class TypePatternGraph {
           const fieldsWithDest = this.edges[patternId];
           newCodeDefs[`-${patternId}-`] = {
             code: code,
-            [code]: Object.keys(fieldsWithDest).reduce((fields, lab) => {
+            [code]: Object.fromEntries(Object.keys(fieldsWithDest).map((lab) => {
               const auxDests = Object.values(fieldsWithDest[lab]).map(id => this.find(id));
               const destAsMapSet = auxDests.reduce( (mapSet, x) => ({...mapSet, [JSON.stringify(x)]: x}), {});
               const dests = Object.values(destAsMapSet);
@@ -62,9 +62,8 @@ class TypePatternGraph {
                 throw new Error(`Expected one destination for ${lab} in ${patternId}`); 
               }
               const destPattern = this.get_pattern(dests[0]);
-              fields[lab] = (destPattern.pattern == 'type') ? destPattern.type : `-${dests[0]}-`;
-              return fields;
-            }, {})
+              return [lab, (destPattern.pattern == 'type') ? destPattern.type : `-${dests[0]}-`];
+            }))
           }; 
         }; break;
         
@@ -152,7 +151,7 @@ class TypePatternGraph {
         continue;
       const edges = this.edges[i];
       const new_id = result[i];
-      targetGraph.edges[new_id] = {};
+      targetGraph.edges[new_id] = Object.create(null);
       for (const lab in edges) {
         targetGraph.edges[new_id][lab] = asSet(edges[lab].map(x => result[find(x)]));
       }
@@ -195,7 +194,7 @@ class TypePatternGraph {
     })();
     // console.log("    * new ", JSON.stringify({new_id, new_pattern}));
     // console.log("          ", JSON.stringify(rep_patters));
-    this.edges[new_id] = this.edges[new_id] || {};
+    this.edges[new_id] ??= Object.create(null);
 
     for (const i of reps) {
       const edges = this.edges[i];
@@ -216,7 +215,7 @@ class TypePatternGraph {
     assertValidPatternNode(pattern, fields);
     const id = this.patterns.addNewNode(pattern);
     const find = (x) => this.patterns.find(x);
-    this.edges[id] = {};
+    this.edges[id] = Object.create(null);
     for (const [lab,dest] of Object.entries(fields)) {
       this.edges[id][lab] = asSet(dest.map(find));
     }
@@ -231,7 +230,7 @@ class TypePatternGraph {
         throw new Error(`Type '${type}' is not defined in codes.`);
       const typeId = this.patterns.addNewNode({pattern: 'type', type: type});
       this.codeId[type] = typeId
-      this.edges[typeId] = {};
+      this.edges[typeId] = Object.create(null);
       for ( const [lab, destType] of Object.entries(code[code.code]) ) {
         const destTypeId = this.getTypeId(destType);
         this.edges[typeId][lab] = asSet([destTypeId]);

@@ -6,7 +6,7 @@
  * codecs/runtime/prefix-codec.mjs.
  */
 
-import { Value, isProduct, isVariant } from "../Value.mjs";
+import { Value, isProduct, isVariant, setOwnField } from "../Value.mjs";
 import {
   encodeToWire,
   decodeWire,
@@ -89,7 +89,7 @@ export function decodeDequeToValue(deque, plist, rootId = 0, { exact = true } = 
       }
       const fields = {};
       for (let i = 0; i < n; i++) {
-        fields[frame.labels[i]] = vals[i];
+        setOwnField(fields, frame.labels[i], vals[i]);
       }
       results.push(Value.product(fields));
       continue;

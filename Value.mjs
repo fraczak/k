@@ -19,12 +19,17 @@ function fromObject(obj) {
     return Value.variant(field, fromObject(obj[field]));
   } 
   return Value.product(
-    fields.reduce( (result, field) => {
-      result[field] = fromObject(obj[field]);
-      return result;
-    }, {})
+    Object.fromEntries(fields.map(field => [field, fromObject(obj[field])]))
   );
 };
+
+export function setOwnField(fields, label, value) {
+  if (label === "__proto__" && !Object.hasOwn(fields, label)) {
+    Object.defineProperty(fields, label, { value, writable: true, enumerable: true, configurable: true });
+  } else {
+    fields[label] = value;
+  }
+}
 
 function isObject(value) {
   return value !== null && typeof value === "object";

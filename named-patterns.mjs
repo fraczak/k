@@ -5,10 +5,7 @@ function cloneFilter(filter) {
   if (!filter || typeof filter !== "object") return filter;
   const copy = { ...filter };
   if (filter.fields) {
-    copy.fields = {};
-    for (const [k, v] of Object.entries(filter.fields)) {
-      copy.fields[k] = cloneFilter(v);
-    }
+    copy.fields = Object.fromEntries(Object.entries(filter.fields).map(([key, value]) => [key, cloneFilter(value)]));
   }
   if (filter.args) {
     copy.args = filter.args.map(cloneFilter);
@@ -156,12 +153,9 @@ export function expandFilter(
       }
 
       if (node.type === "union" || node.type === "product") {
-        const newFields = {};
-        for (const [key, fieldFilter] of Object.entries(
-          node.fields || {}
-        )) {
-          newFields[key] = substitute(fieldFilter);
-        }
+        const newFields = Object.fromEntries(Object.entries(node.fields || {}).map(([key, fieldFilter]) => [
+          key, substitute(fieldFilter)
+        ]));
         const res = { ...node, fields: newFields };
         if (knotName !== undefined) res.name = knotName;
         else delete res.name;
@@ -202,17 +196,9 @@ export function expandFilter(
   }
 
   if (filter.type === "union" || filter.type === "product") {
-    const newFields = {};
-    for (const [key, fieldFilter] of Object.entries(
-      filter.fields || {}
-    )) {
-      newFields[key] = expandFilter(
-        fieldFilter,
-        patterns,
-        stack,
-        uniqueIdRef
-      );
-    }
+    const newFields = Object.fromEntries(Object.entries(filter.fields || {}).map(([key, fieldFilter]) => [
+      key, expandFilter(fieldFilter, patterns, stack, uniqueIdRef)
+    ]));
     return { ...filter, fields: newFields };
   }
 

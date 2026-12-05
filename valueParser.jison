@@ -1,6 +1,6 @@
 %{
 
-import { Value } from "./Value.mjs";
+import { Value, setOwnField } from "./Value.mjs";
 
 //--------------------------
 
@@ -118,9 +118,9 @@ labelled
                                           } else {
                                             const product = {};
                                             for (const {label, value} of $1.list) {
-                                              if (product.hasOwnProperty(label))
+                                              if (Object.hasOwn(product, label))
                                                 anError(@0,`Duplicate label '${label}'.`);
-                                              product[label] = value;
+                                              setOwnField(product, label, value);
                                             }
                                             $$ = {value: Value.product(product)};
                                           };

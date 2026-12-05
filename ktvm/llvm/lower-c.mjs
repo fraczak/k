@@ -19,6 +19,7 @@ import { fileURLToPath } from "node:url";
 import { unpackInt32Base64 } from "../ast.mjs";
 import { validateModule } from "../validator.mjs";
 import {
+  compareLabels,
   compileSchemaExprToPlist,
   mooreMinimize
 } from "../schema.mjs";
@@ -681,14 +682,14 @@ export function compileKTVMToC(
           break;
         case "demux": {
           const pSid = internSchemaExpr(s.schema);
-          const sorted = [...s.fields].sort((a, b) => (a.label < b.label ? -1 : a.label > b.label ? 1 : 0));
+          const sorted = [...s.fields].sort((a, b) => compareLabels(a.label, b.label));
           emitNode("NK_DEMUX", [s.src], sorted.map((f) => f.name), [`$N->a0 = ${pSid};`]);
           for (const f of sorted) producedSet.add(f.name);
           break;
         }
         case "mux": {
           const pSid = internSchemaExpr(s.schema);
-          const sorted = [...s.fields].sort((a, b) => (a.label < b.label ? -1 : a.label > b.label ? 1 : 0));
+          const sorted = [...s.fields].sort((a, b) => compareLabels(a.label, b.label));
           emitNode("NK_MUX", sorted.map((f) => f.name), [s.dst], [`$N->a0 = ${pSid};`]);
           producedSet.add(s.dst);
           break;

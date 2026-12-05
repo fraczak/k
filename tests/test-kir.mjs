@@ -1,6 +1,6 @@
 import assert from "node:assert";
 import { compileLibraryBuffer, compileObjectBuffer, decodeObject } from "../object.mjs";
-import { objectToKIRP, retypeObjectRelation } from "../kir.mjs";
+import { objectToKIRP, retypeObjectRelation, retypeObjectRelationForBackend } from "../kir.mjs";
 import {
   objectToKIRP as backendObjectToKIRP,
   objectToKVMArtifact,
@@ -74,6 +74,20 @@ assert.equal(helperRetyped.kind, "executable");
 assert.ok(helperRetyped.rels.pick);
 assert(!("instanceKey" in helperRetyped));
 assert(!("callSites" in helperRetyped));
+
+const punctuatedFields = decodeObject(compileObjectBuffer(`
+  hold = |some;
+  { {{} "a,b"} hold first, {{} a, {} b} hold second }
+`));
+const punctuatedRetyped = retypeObjectRelationForBackend(punctuatedFields, "__main__", [["closed-product", []]]);
+assert.deepStrictEqual(punctuatedRetyped.outputPattern, [
+  ["closed-product", [["first", 1], ["second", 4]]],
+  ["open-union", [["some", 2]]],
+  ["closed-product", [["a,b", 3]]],
+  ["closed-product", []],
+  ["open-union", [["some", 5]]],
+  ["closed-product", [["a", 3], ["b", 3]]]
+]);
 
 const library = decodeObject(compileLibraryBuffer("succ = |succ;\n", { source: "kir-lib.k" }));
 const libraryKir = objectToKIRP(library);

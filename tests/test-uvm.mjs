@@ -32,7 +32,9 @@ import { encodeHeaderBitsForPlist } from "../ktvm/wasm/lower-wasm.mjs";
 import { useSpecsFor } from "./helpers/cli.mjs";
 import { createPolySuite } from "../harness/suites/poly.mjs";
 import { makeWorkloads } from "../harness/experiments/workloads.mjs";
-import { compileUVMTarget, compileUVMExecutable, compileUVMWasm, compileMonoModuleToUVMC } from "../uvm/index.mjs";
+import { analyzeSchemas, compileUVMTarget, compileUVMExecutable, compileUVMWasm, compileMonoModuleToUVMC, planProcs } from "../uvm/index.mjs";
+import { instantiateUVMWasm, UVM_WASM_LINKER_FLAGS } from "../uvm/wasm.mjs";
+import { compileWithBundledToolchain } from "../uvm/wasm-toolchain.mjs";
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const UNIT = Value.product({});
@@ -414,6 +416,107 @@ async function testWireLabelOrder() {
       await runner.close();
     }
   }
+
+  const bitNodes = [["closed-union", [["f", 2], ["t", 2]]], ["closed-product", []]];
+  const namedInputs = [[bmp, 1], [astral, 1]];
+  const plainInputs = [["x", 1], ["y", 1]];
+  const f = Value.variant("f", UNIT);
+  const t = Value.variant("t", UNIT);
+  const zeros = Value.variant("0", Value.variant("_", UNIT));
+  const ones = Value.variant("1", Value.variant("1", Value.variant("_", UNIT)));
+  const fixed = `B[]=<{} f, {} t>; P[]={B[] "${bmp}", B[] "${astral}"};`;
+  const variable = `B[]=<{} _, B 0, B 1>=B; U[]=<{B[] "${bmp}", B[] "${astral}"} item, {} empty>;`;
+  const payload = Value.product({ [bmp]: zeros, [astral]: ones });
+  const variantSchema = [
+    ["closed-union", [["empty", 1], ["item", 2]]],
+    ["closed-product", []],
+    ["closed-product", [[bmp, 3], [astral, 3]]],
+    ["closed-union", [["0", 3], ["1", 3], ["_", 1]]]
+  ];
+  const cases = [
+    [`${fixed} ?{B[] x, B[] y} {.x "${bmp}", .y "${astral}"}`,
+      [["closed-product", plainInputs], ...bitNodes], Value.product({ x: f, y: t }),
+      Value.product({ [bmp]: f, [astral]: t })],
+    [`${fixed} ?P[] ."${bmp}"`,
+      [["closed-product", namedInputs], ...bitNodes], Value.product({ [bmp]: f, [astral]: t }), f],
+    [`${variable} ?{B[] x, B[] y} {.x "${bmp}", .y "${astral}"} |item ?U[]`,
+      [["closed-product", plainInputs], ["closed-union", [["0", 1], ["1", 1], ["_", 2]]], ["closed-product", []]],
+      Value.product({ x: zeros, y: ones }), Value.variant("item", payload)],
+    [`${variable} ?U[] /item ."${bmp}"`, variantSchema, Value.variant("item", payload), zeros]
+  ];
+  for (const target of ["wasm", "llvm"]) {
+    for (const [source, schema, input, expected] of cases) {
+      const runner = await compileUVMTarget(source, schema, { target, fuse: false, tables: false });
+      try {
+        const result = await runner.execute(encodeToWire(input, schema));
+        assert.equal(result.status, "OK", `${target} product label order`);
+        assertSameKValue(result.wire, expected, `${target} product label order`);
+        assert.equal(result.stats.liveRcObjects, 0);
+      } finally {
+        await runner.close();
+      }
+    }
+  }
+}
+
+async function testBarrierReadiness() {
+  const multiple = parseModule(`
+    ktvm 0.1 mono entry @guarded;
+    schema $bit = union { a: unit, b: unit };
+    schema $input = product { first: $bit, second: $bit, value: unit };
+    proc @guarded(%in: $input) -> (%out: unit) {
+      chan %first : $bit;
+      chan %second : $bit;
+      chan %value : unit;
+      chan %guard1 : unit;
+      chan %guard2 : unit;
+      barrier %ready;
+      demux %in : $input -> (first: %first, second: %second, value: %value);
+      match /a %first -> %guard1;
+      drain %guard1 : unit -> %ready;
+      gate %ready, %value -> %out;
+      match /a %second -> %guard2;
+      drain %guard2 : unit -> %ready;
+    }
+  `);
+  const plan = planProcs(multiple, analyzeSchemas(multiple));
+  const body = plan.procs.find(p => p.name === "@guarded").body;
+  const forward = body.findIndex(s => s.op === "splice" && s.dst === "%out");
+  assert.ok(forward > 0);
+  assert.equal(body.slice(0, forward).filter(s => s.op === "drain").length, 2);
+
+  const nested = parseModule(`
+    ktvm 0.1 mono entry @guarded;
+    schema $bit = union { a: unit, b: unit };
+    proc @guarded(%in: $bit) -> (%out: unit) {
+      barrier %ready;
+      switch (%in) {
+        case (/a): {
+          chan %u : unit;
+          chan %value : unit;
+          match /a %in -> %u;
+          drain %u : unit -> %ready;
+          const_unit -> %value;
+          gate %ready, %value -> %out;
+        }
+        default: {
+          chan %u : unit;
+          match /b %in -> %u;
+          gate %ready, %u -> %out;
+        }
+      }
+    }
+  `);
+  const { cSource } = compileMonoModuleToUVMC(nested);
+  const wasm = await compileWithBundledToolchain(cSource, UVM_WASM_LINKER_FLAGS, "-O0");
+  const runner = await instantiateUVMWasm(wasm);
+  const schema = [["closed-union", [["a", 1], ["b", 1]]], ["closed-product", []]];
+  for (const tag of ["a", "b"]) {
+    const result = await runner.execute(encodeToWire(Value.variant(tag, UNIT), schema));
+    assert.equal(result.status, "OK", `enclosing barrier in arm /${tag}`);
+    assertSameKValue(result.wire, UNIT, `enclosing barrier in arm /${tag}`);
+  }
+  await runner.close();
 }
 
 async function testExhaustiveOrderedChoice() {
@@ -457,6 +560,52 @@ async function testExhaustiveOrderedChoice() {
           assert.deepEqual(actual.wire, encodeToWire(result, outputSchema), `${target} ${label} wire`);
         }
         assert.equal(actual.stats.liveRcObjects, 0, `${target} ${label} live references`);
+      }
+    } finally {
+      await runner.close();
+    }
+  }
+}
+
+async function testScopedChannelSchemas() {
+  const modulePrefix = `
+    ktvm 0.1 mono entry @main;
+    schema $bits = union { more: $bits, stop: unit };
+    schema $input = union { data: $bits, other: unit };
+  `;
+  const dataBody = `{
+    chan %payload : $bits;
+    match /data %in -> %payload;
+    wrap |data %payload -> %out;
+  }`;
+  const otherBody = `{
+    chan %payload : unit;
+    match /other %in -> %payload;
+    wrap |other %payload -> %out;
+  }`;
+  const schema = [
+    ["closed-union", [["data", 1], ["other", 2]]],
+    ["closed-union", [["more", 1], ["stop", 2]]],
+    ["closed-product", []]
+  ];
+  let payload = Value.variant("stop", UNIT);
+  for (let i = 0; i < 80; i++) payload = Value.variant("more", payload);
+  const inputs = [Value.variant("data", payload), Value.variant("other", UNIT)];
+  const cases = [
+    `switch (%in) { case (/data): ${dataBody} default: ${otherBody} }`,
+    `spec (%in) -> (%out) { branch 0: ${dataBody} branch 1: ${otherBody} }`
+  ];
+  for (const stmt of cases) {
+    const mod = parseModule(`${modulePrefix} proc @main(%in: $input) -> (%out: $input) { ${stmt} }`);
+    const { cSource } = compileMonoModuleToUVMC(mod);
+    const wasm = await compileWithBundledToolchain(cSource, UVM_WASM_LINKER_FLAGS, "-O0");
+    const runner = await instantiateUVMWasm(wasm);
+    try {
+      for (const input of inputs) {
+        const result = await runner.execute(encodeToWire(input, schema));
+        assert.equal(result.status, "OK", `${stmt.split(" ")[0]} arm ${input.tag}`);
+        assertSameKValue(result.wire, input, `lexically scoped payload ${input.tag}`);
+        assert.equal(result.stats.liveRcObjects, 0);
       }
     } finally {
       await runner.close();
@@ -515,6 +664,8 @@ async function main() {
   await testDeepNonTailAppend10k();
   await testConformanceAndSuites();
   await testWireLabelOrder();
+  await testBarrierReadiness();
+  await testScopedChannelSchemas();
   await testExhaustiveOrderedChoice();
   await testStandaloneExecutableCli();
   console.log("All UVM tests passed!");

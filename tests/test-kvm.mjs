@@ -44,6 +44,19 @@ console.log("==> Starting kVM Tests");
   console.log("Test 2 (Field projection): Passed");
 }
 
+// Product labels may match JavaScript prototype properties.
+{
+  const data = JSON.parse('{"__proto__":{},"constructor":{},"hasOwnProperty":{},"other":{}}');
+  const source = '{ {} "__proto__", {} constructor, {} hasOwnProperty, {} other }';
+  assert.deepEqual(toJSON(k.parseValue(source)), data);
+  assert.deepEqual(toJSON(k.run(source, {})), data);
+  assert.deepEqual(toJSON(k.run(`?${source} ."__proto__"`, data)), {});
+  assert.equal(k.run('."__proto__"', {}), undefined);
+  assert.deepEqual(toJSON(runKVM(source, {})), data);
+  assert.deepEqual(toJSON(runKVM(`?${source} ."__proto__"`, data)), {});
+  assert.equal(runKVM('."__proto__"', {}), undefined);
+}
+
 // Test 3: Variant projections and lifting
 {
   const result = runKVM("/tag |tag", { tag: { payload: {} } });

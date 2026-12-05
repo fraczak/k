@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import { argv, stdin, exit, stdout } from "node:process";
-import { Value, composePattern, withPattern, isProduct, isVariant, edgeSubpattern, isValue } from "./Value.mjs";
+import { Value, composePattern, withPattern, isProduct, isVariant, edgeSubpattern, isValue, setOwnField } from "./Value.mjs";
 import {
   constrainWithPattern,
   projectionPattern,
@@ -781,7 +781,7 @@ function executeInstruction(inst, registers, context, instructions = null, instI
     }
     case "project_field": {
       const val = registers.get(inst.src);
-      if (!isProduct(val)) return undefined;
+      if (!isProduct(val) || !Object.hasOwn(val.product, inst.label)) return undefined;
       const fieldVal = val.product[inst.label];
       if (fieldVal === undefined) return undefined;
 
@@ -853,7 +853,7 @@ function executeInstruction(inst, registers, context, instructions = null, instI
       for (const branch of inst.branches) {
         const branchRes = executeBlock(branch.body, val, context, false);
         if (branchRes === undefined) return undefined;
-        result[branch.label] = branchRes;
+        setOwnField(result, branch.label, branchRes);
         if (!options.envelopeFree) {
           patternEntries.push([branch.label, branchRes.pattern]);
         }

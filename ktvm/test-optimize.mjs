@@ -41,6 +41,7 @@ import {
   allocateTableBudgets,
   compileKIRToKTVM,
   computeMWTR,
+  executeKTVM,
   executeKTVMWire,
   optimizeKTVM,
   parseModule,
@@ -196,6 +197,39 @@ test("Fusion drains the remaining schema after inspecting a second tee alias", (
   const zero = encodeToWire(Value.variant("zero", UNIT), bit);
   assert.equal(executeKTVMWire(original, zero).status, "FAILED");
   assert.equal(executeKTVMWire(module, zero).status, "FAILED");
+});
+
+test("Fusion retains a tag that matches a JavaScript object property name", () => {
+  const original = parseModule(`
+    ktvm 0.1 mono entry @classify;
+    schema $input = union { "__proto__": unit, regular: unit };
+    schema $result = union { odd: unit, ordinary: unit };
+    proc @classify(%in: $input) -> (%out: $result) {
+      switch (%in) {
+        case (/"__proto__"): {
+          chan %u : unit;
+          match /"__proto__" %in -> %u;
+          wrap |odd %u -> %out;
+        }
+        default: {
+          chan %u : unit;
+          match /regular %in -> %u;
+          wrap |ordinary %u -> %out;
+        }
+      }
+    }
+  `);
+  const { module, stats } = optimizeKTVM(original, { simplify: false, tables: false, unfold: false });
+  assert.equal(stats.fuse.fusedFSMs, 1);
+  for (const [tag, expected] of [["__proto__", "odd"], ["regular", "ordinary"]]) {
+    const value = Value.variant(tag, UNIT);
+    for (const target of [original, module]) {
+      const result = executeKTVM(target, value);
+      assert.equal(result.status, "OK");
+      assert.equal(result.value.tag, expected);
+      result.outputDeques[0].release();
+    }
+  }
 });
 
 test("integer-streaming.k lsb_add: auto-fuses TMC kernel + reg carry + verified chunk_table, beats unopt steps", () => {

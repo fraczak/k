@@ -749,7 +749,7 @@ export function fuseKernels(
       }
 
       // Branch decision node `peek(p, depth)`!
-        const cases = {};
+        const cases = Object.create(null);
         let offsetBits = 0;
         {
           let cPl = inLeaves[p].plist;

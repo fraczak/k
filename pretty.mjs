@@ -144,11 +144,9 @@ function patterns2filters(typePatternGraph, ...patternIds) {
     }
     
     const edges = newTypePatternGraph.edges[patternId] || {};
-    const fields = () => 
-      Object.keys(edges).sort().reduce( (fields, key) =>{
-        fields[key] = buildFilter([...path, key], Object.values(edges[key])[0], i);
-        return fields;
-      }, {});
+    const fields = () => Object.fromEntries(Object.keys(edges).sort().map(key => [
+      key, buildFilter([...path, key], Object.values(edges[key])[0], i)
+    ]));
 
     switch (pattern.pattern) {
       case 'type': {
@@ -236,16 +234,9 @@ function patternGraphToCanonical(
     }
 
     const edges = newTypePatternGraph.edges[patternId] || {};
-    const fields = () =>
-      Object.keys(edges)
-        .sort()
-        .reduce((flds, key) => {
-          flds[key] = buildFilter(
-            [...path, key],
-            Object.values(edges[key])[0]
-          );
-          return flds;
-        }, {});
+    const fields = () => Object.fromEntries(Object.keys(edges).sort().map(key => [
+      key, buildFilter([...path, key], Object.values(edges[key])[0])
+    ]));
 
     switch (pattern.pattern) {
       case "type": {

@@ -722,6 +722,27 @@ test("Validator catches local channel DAG cycle", () => {
   );
 });
 
+test("Validator rejects duplicate product field mappings with the correct field count", () => {
+  const source = `
+    ktvm 0.1 mono entry @main;
+    schema $pair = product { a: unit, b: unit };
+    proc @main(%in: $pair) -> (%out: $pair) {
+      chan %a : unit;
+      chan %b : unit;
+      demux %in : $pair -> (DEMUX_FIELDS);
+      mux (MUX_FIELDS) -> %out : $pair;
+    }
+  `;
+  const validFields = "a: %a, b: %b";
+  const duplicate = "a: %a, a: %b";
+  for (const op of ["mux", "demux"]) {
+    const mod = parseModule(source
+      .replace("DEMUX_FIELDS", op === "demux" ? duplicate : validFields)
+      .replace("MUX_FIELDS", op === "mux" ? duplicate : validFields));
+    assert.throws(() => validateModule(mod), new RegExp(`${op} duplicate field 'a'`));
+  }
+});
+
 test("Validator rejects open/any schemas and polymorphic ops in mono modules", () => {
   assert.throws(
     () => validateModule(parseModule(`

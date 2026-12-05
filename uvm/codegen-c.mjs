@@ -9,6 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { unpackInt32Base64, cloneAst } from "../ktvm/ast.mjs";
+import { compareLabels } from "../ktvm/schema.mjs";
 import { validateModule } from "../ktvm/validator.mjs";
 import { analyzeSchemas, encodeTagWireBits } from "./schema-analyze.mjs";
 import { planProcs, getStmtInputUses, getStmtOutputs } from "./plan-procs.mjs";
@@ -921,7 +922,7 @@ export function compileMonoModuleToUVMC(
         case "mux": {
           const pSid = cs.get(s.dst);
           const sorted = [...s.fields].map((f, idx) => ({ f, mode: s._useModes[idx] }))
-            .sort((a, b) => (a.f.label < b.f.label ? -1 : a.f.label > b.f.label ? 1 : 0));
+            .sort((a, b) => compareLabels(a.f.label, b.f.label));
           const n = sorted.length;
           if (n === 0) {
             lines.push(`${indent}${slot(s.dst)} = UVAL_UNIT;`);
@@ -939,7 +940,7 @@ export function compileMonoModuleToUVMC(
 
         case "demux": {
           const pSid = cs.get(s.src);
-          const sorted = [...s.fields].sort((a, b) => (a.label < b.label ? -1 : a.label > b.label ? 1 : 0));
+          const sorted = [...s.fields].sort((a, b) => compareLabels(a.label, b.label));
           const n = sorted.length;
           const valExpr = readUse(s.src, s._useModes[0]);
           if (n === 0) {

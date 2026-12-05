@@ -26,7 +26,7 @@ function getCompressed(typePatternGraph) {
       continue;
     }
     const edges = typePatternGraph.edges[oldId];
-    newTypePatternGraph.edges[newId] = {};
+    newTypePatternGraph.edges[newId] = Object.create(null);
     for (const lab in edges) {
       const mapped = [];
       const seen = new Set();
@@ -85,7 +85,7 @@ function getCompressed(typePatternGraph) {
     const e2 = newTypePatternGraph.edges[i2];
     if (Object.keys(e1).length != Object.keys(e2).length) return true;
     for (const lab in e1) {
-      if (e2[lab] == undefined) return true;
+      if (!Object.hasOwn(e2, lab)) return true;
       const dests1 = Object.values(e1[lab])[0];
       const dests2 = Object.values(e2[lab])[0];
       if (reps[dests1] != reps[dests2]) return true;
@@ -140,7 +140,7 @@ function getCompressed(typePatternGraph) {
     if (pattern.pattern == 'type') 
       continue;
     const edges = newTypePatternGraph.edges[oldId];
-    compressedTypePatternGraph.edges[newId] = {};
+    compressedTypePatternGraph.edges[newId] = Object.create(null);
     for (const lab in edges) {
       compressedTypePatternGraph.edges[newId][lab] = asSet(edges[lab].map(x => 
         newIds[reps[newTypePatternGraph.find(x)][0]]));

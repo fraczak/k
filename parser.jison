@@ -1,6 +1,7 @@
 %{
 
 import { SymbolTable, comp, union, identity } from "./symbol-table.mjs";
+import { setOwnField } from "./Value.mjs";
 let s = new SymbolTable();
 
 function anError(pos,msg) {
@@ -247,9 +248,9 @@ labelled_filters
                                                   if (lc.dots) {
                                                     r.open = true;
                                                   } else {
-                                                    if (r.fields[lc.label])
+                                                    if (Object.hasOwn(r.fields, lc.label))
                                                       anError(@0,`Duplicate label '${lc.label}'.`);
-                                                    r.fields[lc.label] = lc.filter;
+                                                    setOwnField(r.fields, lc.label, lc.filter);
                                                   }
                                                   return r }
                                                 , { fields: {} }); }
@@ -292,11 +293,12 @@ exp
 
 labelled
     :                                   { $$ = {op: "product", product: []}; }
-    | non_empty_labelled                { $1.product.reduce( (labels, {label}) =>
-                                            { if (labels[label]) 
-                                                anError(@0,`Duplicate label '${label}'.`)
-                                              labels[label] = true;
-                                              return labels; }, {});
+    | non_empty_labelled                { const labels = new Set();
+                                          for (const {label} of $1.product) {
+                                            if (labels.has(label))
+                                              anError(@0,`Duplicate label '${label}'.`);
+                                            labels.add(label);
+                                          }
                                           $$ = $1; }
     ;
 

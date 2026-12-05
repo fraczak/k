@@ -19,7 +19,7 @@
  *   4. Dead unreachable procedure elimination.
  */
 
-import { cloneAst, createModule } from "../ast.mjs";
+import { cloneAst, createModule, renameStmtRefs } from "../ast.mjs";
 import {
   compileSchemaExprToPlist,
   isUnitSchema,
@@ -125,66 +125,6 @@ function collectLocalDeclsDeep(stmts, chanSet = new Set(), barSet = new Set(), t
     }
   }
   return { chanSet, barSet, tokSet };
-}
-
-function renameStmtRefs(stmts, chanMap, barMap = null, tokMap = null) {
-  const rc = (v) => (v && chanMap && chanMap.has(v) ? chanMap.get(v) : v);
-  const rb = (v) => (v && barMap && barMap.has(v) ? barMap.get(v) : v);
-  const rt = (v) => (v && tokMap && tokMap.has(v) ? tokMap.get(v) : v);
-
-  return (stmts || []).map((s) => {
-    switch (s.op) {
-      case "chan":
-        return { ...s, name: rc(s.name) };
-      case "barrier":
-        return { ...s, name: rb(s.name) };
-      case "drain":
-        return { ...s, src: rc(s.src), barrier: rb(s.barrier) };
-      case "gate":
-        return { ...s, barrier: rb(s.barrier), src: rc(s.src), dst: rc(s.dst) };
-      case "splice":
-        return { ...s, src: rc(s.src), dst: rc(s.dst) };
-      case "coerce":
-        return { ...s, src: rc(s.src), dst: rc(s.dst) };
-      case "const_unit":
-        return { ...s, dst: rc(s.dst) };
-      case "tee":
-        return { ...s, src: rc(s.src), dsts: s.dsts.map(rc) };
-      case "wrap":
-      case "match":
-        return { ...s, src: rc(s.src), dst: rc(s.dst) };
-      case "demux":
-        return { ...s, src: rc(s.src), fields: s.fields.map((f) => ({ ...f, name: rc(f.name) })) };
-      case "mux":
-        return { ...s, dst: rc(s.dst), fields: s.fields.map((f) => ({ ...f, name: rc(f.name) })) };
-      case "spawn":
-        return {
-          ...s,
-          inputs: s.inputs.map(rc),
-          outputs: s.outputs.map(rc),
-          after: rt(s.after),
-          token: rt(s.token)
-        };
-      case "exec":
-        return { ...s, inputs: s.inputs.map(rc), outputs: s.outputs.map(rc) };
-      case "switch":
-        return {
-          ...s,
-          inputs: s.inputs.map(rc),
-          arms: s.arms.map((a) => ({ ...a, body: renameStmtRefs(a.body, chanMap, barMap, tokMap) })),
-          defaultBody: s.defaultBody ? renameStmtRefs(s.defaultBody, chanMap, barMap, tokMap) : null
-        };
-      case "spec":
-        return {
-          ...s,
-          inputs: s.inputs.map(rc),
-          outputs: s.outputs.map(rc),
-          branches: s.branches.map((b) => ({ ...b, body: renameStmtRefs(b.body, chanMap, barMap, tokMap) }))
-        };
-      default:
-        return s;
-    }
-  });
 }
 
 function countChanRefsDeep(stmts, chanName) {
@@ -4421,8 +4361,7 @@ function eliminateDeadProcs(mod) {
 // keeping structural accumulators like `reverse` lazy and O(L)!
 
 function isProcInspectingInput(procName, inIdx, procMap, trackedFields = null, visited = new Set()) {
-  const fieldKey = trackedFields ? [...trackedFields].sort().join(",") : "*";
-  const key = `${procName}#${inIdx}:${fieldKey}`;
+  const key = JSON.stringify([procName, inIdx, trackedFields ? [...trackedFields].sort() : null]);
   if (visited.has(key)) return false;
   visited.add(key);
   const proc = procMap.get(procName);

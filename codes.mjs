@@ -48,11 +48,7 @@ function are_different(classes, representatives, name1, name2, codes) {
     case "product":
       const [fields1, fields2] = [code1, code2].map((code) => {
         const arg = code[code.code];
-        return Object.keys(arg).reduce((fields, label) => {
-          const ref = representatives[arg[label]];
-          fields[label] = ref != null ? ref : arg[label];
-          return fields;
-        }, {});
+        return Object.fromEntries(Object.entries(arg).map(([label, name]) => [label, representatives[name] ?? name]));
       });
       if (Object.keys(fields1).length !== Object.keys(fields2).length)
         return true;
@@ -135,11 +131,7 @@ function resolveRefs(codes) {
 }
 
 function normalize(label_ref_map, representatives) {
-  return Object.keys(label_ref_map).reduce((result, label) => {
-    const name = label_ref_map[label];
-    result[label] = representatives[name] || name;
-    return result;
-  }, {});
+  return Object.fromEntries(Object.entries(label_ref_map).map(([label, name]) => [label, representatives[name] || name]));
 }
 
 function normalizeAll(codes, representatives) {

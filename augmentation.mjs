@@ -70,12 +70,9 @@ export function augment(rel, rootDef, rels, representatives) {
 
 function filterToPattern(filter, rootDef, representatives) {
   const context = rootDef.patternVars;
-  const getFields = () => 
-    Object.keys(filter.fields || {}).reduce( (fields, label) => {
-      const patternId = filterToPattern(filter.fields[label], rootDef, representatives);
-      fields[label] = [patternId];
-      return fields;
-    }, {});
+  const getFields = () => Object.fromEntries(Object.entries(filter.fields || {}).map(([label, child]) => [
+    label, [filterToPattern(child, rootDef, representatives)]
+  ]));
   if (filter.name && ! (filter.name in context)) {
     context[filter.name] = rootDef.typePatternGraph.addNewNode();
   }
@@ -124,10 +121,7 @@ function augmentProduct(rel,rootDef) {
     
     rel.patterns[1] = rootDef.typePatternGraph.addNewNode(
       {pattern: '{}', fields: rel.product.map(({label}) => label)},
-      rel.product.reduce((edges, {label, exp}) => {
-        edges[label] = [ rootDef.typePatternGraph.find(exp.patterns[1])];
-        return edges;
-      }, {})
+      Object.fromEntries(rel.product.map(({label, exp}) => [label, [rootDef.typePatternGraph.find(exp.patterns[1])]]))
     );
   };
 }

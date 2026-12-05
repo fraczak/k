@@ -210,6 +210,13 @@ export function validateModule(mod, { verifyTables = true, maxVerifyEntries = 65
       if (!consumed.has(v)) consumed.set(v, []);
       consumed.get(v).push(idx);
     };
+    const checkFieldLabels = (stmt) => {
+      const labels = new Set();
+      for (const { label } of stmt.fields) {
+        if (labels.has(label)) errors.push(`${ctx}: ${stmt.op} duplicate field '${label}'`);
+        labels.add(label);
+      }
+    };
 
     // Pass A: collect declarations and producer/consumer counts
     for (let idx = 0; idx < stmts.length; idx++) {
@@ -325,6 +332,7 @@ export function validateModule(mod, { verifyTables = true, maxVerifyEntries = 65
           break;
         case "demux":
           checkSchemaExpr(s.schema, pset, `${ctx} demux`);
+          checkFieldLabels(s);
           markCons(s.src, idx);
           for (const f of s.fields) markProd(f.name, idx);
           if (isMono) {
@@ -357,6 +365,7 @@ export function validateModule(mod, { verifyTables = true, maxVerifyEntries = 65
           break;
         case "mux":
           checkSchemaExpr(s.schema, pset, `${ctx} mux`);
+          checkFieldLabels(s);
           for (const f of s.fields) markCons(f.name, idx);
           markProd(s.dst, idx);
           if (isMono) {

@@ -369,18 +369,9 @@ function relationLayoutSignature(rel) {
   const dots = findDots(rel.def);
   const dotIndices = dots.map((d) => {
     const lbl = d.dot || d.label || "";
-    return `${lbl}:${getDotIndex(rel, d)}`;
+    return [lbl, getDotIndex(rel, d)];
   });
-
-  const productShapes = [];
-  for (const [kind, edges] of inPropList) {
-    if (kind === "open-product" || kind === "closed-product") {
-      const fieldNames = edges.map(([l]) => l).sort().join(",");
-      if (fieldNames.length > 0) productShapes.push(fieldNames);
-    }
-  }
-
-  return dotIndices.join(",") + "|" + productShapes.sort().join(";");
+  return JSON.stringify([dotIndices, productShapeSignature(inPropList)]);
 }
 
 function productShapeSignature(propList) {
@@ -388,11 +379,11 @@ function productShapeSignature(propList) {
   const shapes = [];
   for (const [kind, edges] of propList) {
     if (kind === "open-product" || kind === "closed-product") {
-      const fieldNames = edges.map(([l]) => l).sort().join(",");
-      if (fieldNames.length > 0) shapes.push(fieldNames);
+      const fieldNames = edges.map(([l]) => l).sort();
+      if (fieldNames.length > 0) shapes.push(JSON.stringify(fieldNames));
     }
   }
-  return shapes.sort().join(";");
+  return JSON.stringify(shapes.sort());
 }
 
 export function specializeObjectRelations(object, entryRelationName = null, inputPattern = null) {
@@ -429,7 +420,7 @@ export function specializeObjectRelations(object, entryRelationName = null, inpu
 
     const baseInSig = relationLayoutSignature(target.rel);
     const shapeSig = productShapeSignature(argPropList);
-    const specKey = target.name + "::" + shapeSig;
+    const specKey = JSON.stringify([target.name, shapeSig]);
 
     if (specializedRels.has(specKey)) {
       return specializedRels.get(specKey);

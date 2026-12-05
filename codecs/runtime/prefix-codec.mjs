@@ -1,4 +1,4 @@
-import { Value, withPattern, isProduct, isVariant } from "../../Value.mjs";
+import { Value, withPattern, isProduct, isVariant, setOwnField } from "../../Value.mjs";
 import {
   refinePatternForValue,
   coerceValueForPattern,
@@ -269,7 +269,7 @@ function decodeNode(reader, pattern, rootPatternNodeId) {
         const product = {};
         const val = Value.product(product);
         if (parent) {
-          parent[key] = val;
+          setOwnField(parent, key, val);
         } else {
           result = val;
         }
@@ -302,7 +302,7 @@ function decodeNode(reader, pattern, rootPatternNodeId) {
         const edge = edges[tagOrdinal];
         const variant = Value.variant(edge.label, undefined);
         if (parent) {
-          parent[key] = variant;
+          setOwnField(parent, key, variant);
         } else {
           result = variant;
         }

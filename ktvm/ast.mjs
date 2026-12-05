@@ -216,3 +216,64 @@ export function collectSwitchOuterIO(stmts, outerChanMap) {
   walk(stmts);
   return { cons, prod };
 }
+
+export function renameStmtRefs(stmts, chanMap, barMap = null, tokMap = null, renameNested = null) {
+  const nested = renameNested ?? ((body) => renameStmtRefs(body, chanMap, barMap, tokMap));
+  const rc = (v) => (v && chanMap && chanMap.has(v) ? chanMap.get(v) : v);
+  const rb = (v) => (v && barMap && barMap.has(v) ? barMap.get(v) : v);
+  const rt = (v) => (v && tokMap && tokMap.has(v) ? tokMap.get(v) : v);
+
+  return (stmts || []).map((s) => {
+    switch (s.op) {
+      case "chan":
+        return { ...s, name: rc(s.name) };
+      case "barrier":
+        return { ...s, name: rb(s.name) };
+      case "drain":
+        return { ...s, src: rc(s.src), barrier: rb(s.barrier) };
+      case "gate":
+        return { ...s, barrier: rb(s.barrier), src: rc(s.src), dst: rc(s.dst) };
+      case "splice":
+        return { ...s, src: rc(s.src), dst: rc(s.dst) };
+      case "coerce":
+        return { ...s, src: rc(s.src), dst: rc(s.dst) };
+      case "const_unit":
+        return { ...s, dst: rc(s.dst) };
+      case "tee":
+        return { ...s, src: rc(s.src), dsts: s.dsts.map(rc) };
+      case "wrap":
+      case "match":
+        return { ...s, src: rc(s.src), dst: rc(s.dst) };
+      case "demux":
+        return { ...s, src: rc(s.src), fields: s.fields.map((f) => ({ ...f, name: rc(f.name) })) };
+      case "mux":
+        return { ...s, dst: rc(s.dst), fields: s.fields.map((f) => ({ ...f, name: rc(f.name) })) };
+      case "spawn":
+        return {
+          ...s,
+          inputs: s.inputs.map(rc),
+          outputs: s.outputs.map(rc),
+          after: rt(s.after),
+          token: rt(s.token)
+        };
+      case "exec":
+        return { ...s, inputs: s.inputs.map(rc), outputs: s.outputs.map(rc) };
+      case "switch":
+        return {
+          ...s,
+          inputs: s.inputs.map(rc),
+          arms: s.arms.map((a) => ({ ...a, body: nested(a.body) })),
+          defaultBody: s.defaultBody ? nested(s.defaultBody) : null
+        };
+      case "spec":
+        return {
+          ...s,
+          inputs: s.inputs.map(rc),
+          outputs: s.outputs.map(rc),
+          branches: s.branches.map((b) => ({ ...b, body: nested(b.body) }))
+        };
+      default:
+        return s;
+    }
+  });
+}

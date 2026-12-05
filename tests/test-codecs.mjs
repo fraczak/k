@@ -14,6 +14,8 @@ import * as Utf16Codec from "../codecs/utf16.mjs";
 import * as IeeeCodec from "../codecs/ieee.mjs";
 import * as UnitCodec from "../codecs/unit.mjs";
 import { readBitsAt } from "../codecs/runtime/prefix-codec.mjs";
+import { BitDeque } from "../ktvm/bit-deque.mjs";
+import { decodeDequeToValue, encodePayloadToDeque } from "../ktvm/wire.mjs";
 import {
   valueToK,
   valueWithEnvelopeToK
@@ -49,6 +51,29 @@ assert.equal(typeof SDK.decodeWire, "function");
 assert.equal(typeof SDK.runCodecCLI, "function");
 assert.equal(typeof SDK.isMainEntrypoint, "function");
 assert.equal(typeof SDK.patternFromFilter, "function");
+
+// Labels can coincide with properties on Object.prototype.
+{
+  const unit = SDK.Value.product({});
+  const product = SDK.Value.product({ ["__proto__"]: unit, constructor: unit, hasOwnProperty: unit });
+  const cases = [
+    [product, [["closed-product", Object.keys(product.product).map(label => [label, 1])], ["closed-product", []]]],
+    [SDK.Value.variant("__proto__", unit), [["closed-union", [["__proto__", 1], ["other", 1]]], ["closed-product", []]]]
+  ];
+  for (const [value, schema] of cases) {
+    const wire = SDK.encodeToWire(value, schema);
+    for (const eager of [true, false]) {
+      assert.equal(JSON.stringify(SDK.decodeWire(wire, { eager }).value), JSON.stringify(value));
+    }
+    const deque = new BitDeque();
+    try {
+      encodePayloadToDeque(value, schema, deque);
+      assert.equal(JSON.stringify(decodeDequeToValue(deque, schema)), JSON.stringify(value));
+    } finally {
+      deque.release();
+    }
+  }
+}
 
 // 2. In-memory Enveloped Value Contract
 console.log("2. Verifying in-memory parse -> enveloped value (P, v)...");
