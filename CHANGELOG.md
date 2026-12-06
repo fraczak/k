@@ -37,7 +37,7 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   can handle a failed projection. Report a type error for incompatible closed
   input envelopes.
 - Document [standalone usage](DOCS/STANDALONE.md) and the
-  [polymorphic execution model](paper/compile_and_execute_poly_relation.tex).
+  polymorphic execution model in the [UVM paper](paper/uvm.tex).
 
 ## [9.2.0] — 2026-12-04 — UVM and Standalone Compilers
 

@@ -24,7 +24,7 @@ const SAMPLE_BUDGET_MS = Number(args.budgetMs ?? 4000);
 const RSS_CAP_KB = Number(args.rssCapMiB ?? 1536) * 1024;
 
 const { Value } = await load("Value.mjs");
-const { compileLibrary, loadLibrary, encodeObject, decodeObject } = await load("object.mjs");
+const { compileLibrary, loadLibrary } = await load("object.mjs");
 const { relationPatternPropertyList } = await load("kir.mjs");
 const { encodeToWire, decodeWire } = await load("codecs/runtime/prefix-codec.mjs");
 const codes = (await load("codes.mjs")).default;
@@ -113,8 +113,6 @@ async function buildWorkloadCases() {
       relation: workload === "identity" ? "ident" : "reverse",
       inPlist: plist,
       outPlist: plist,
-      sampleWire: cases[0].wire,
-      sampleExpected: cases[0].expected,
       cases
     };
   }
@@ -137,8 +135,6 @@ async function buildWorkloadCases() {
       relName: firstTc.relName,
       inPlist: firstTc.inputPattern,
       outPlist: firstTc.outputPattern,
-      sampleWire: cases[0].wire,
-      sampleExpected: cases[0].expected,
       cases
     };
   }
@@ -156,7 +152,7 @@ async function buildWorkloadCases() {
         expected: bitsLSB(x + y)
       };
     });
-    return { ...base, sampleWire: cases[0].wire, sampleExpected: cases[0].expected, cases };
+    return { ...base, cases };
   }
 
   const { parse: integer } = await load("codecs/int.mjs");
@@ -172,7 +168,7 @@ async function buildWorkloadCases() {
         expected: integer(String(x * y))
       };
     });
-    return { ...base, sampleWire: cases[0].wire, sampleExpected: cases[0].expected, cases };
+    return { ...base, cases };
   }
 
   if (workload === "square12" || workload === "square9") {
@@ -189,7 +185,7 @@ async function buildWorkloadCases() {
         expected: integer(String(b ** (1n << BigInt(reps))))
       };
     });
-    return { ...base, sampleWire: cases[0].wire, sampleExpected: cases[0].expected, cases };
+    return { ...base, cases };
   }
 
   if (workload === "json") {
@@ -210,7 +206,7 @@ async function buildWorkloadCases() {
         failureWire
       };
     });
-    return { ...base, sampleWire: cases[0].wire, sampleExpected: cases[0].expected, cases };
+    return { ...base, cases };
   }
 
   throw new Error(`Unknown workload '${workload}'`);
@@ -278,41 +274,6 @@ async function buildRunner(w, scratch) {
       clangOpt: "-O3"
     });
     return persistent(exe);
-  }
-
-  if (vm === "mixedvm") {
-    const { compileMixedVMTarget } = await load("mixedvm/targets/index.mjs");
-    const prefixMod = await load("codecs/runtime/prefix-codec.mjs");
-    const mainHash = w.lib.relAlias?.[w.relName || rel] || w.lib.main || rel;
-    const obj = w.lib.main != null ? w.lib : { ...w.lib, main: mainHash };
-    const inPat = prefixMod.decodeWireSpan ? prefixMod.decodeWireSpan(w.sampleWire).propertyList : w.inPlist;
-    const outPat = prefixMod.decodeWireSpan
-      ? prefixMod.decodeWireSpan(encodeToWire(w.sampleExpected)).propertyList
-      : w.outPlist;
-    let r;
-    try {
-      r = await compileMixedVMTarget(obj, inPat, {
-        target,
-        relation: mainHash,
-        inputWire: w.sampleWire,
-        outputPattern: w.outPlist
-      });
-    } catch {
-      r = await compileMixedVMTarget(obj, inPat, {
-        target,
-        relation: mainHash,
-        inputWire: w.sampleWire,
-        outputPattern: outPat
-      });
-    }
-    return {
-      wasmMemBytes: () => null,
-      run: async (b) => {
-        const res = await r.execute(b);
-        return { wire: res.status === "OK" ? res.wire : null, stats: res.stats };
-      },
-      close: () => r.close()
-    };
   }
 
   throw new Error(`Unknown vm '${vm}'`);

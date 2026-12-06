@@ -2,7 +2,7 @@
 /**
  * 4-Regime Head-to-Head Benchmark Runner (`harness/experiments/uvm-compare.mjs`).
  *
- * Compares `uvm`, `kvm`, `ktvm`, and `mixedvm` across both `llvm` (Native `-O3`)
+ * Compares `uvm`, `kvm`, and `ktvm` across both `llvm` (Native `-O3`)
  * and `wasm` (WebAssembly) on all 4 architectural regimes:
  *   1. Non-tail `append`-based `reverse` (N = 256, 1024, 10000) + opaque `identity` (512)
  *   2. Polymorphic structural lists (`Examples/poly.k` at L = 200 and L = 1000)
@@ -11,7 +11,7 @@
  *
  * Usage:
  *   node harness/experiments/uvm-compare.mjs [--regime 1|2|3|4] [--target llvm,wasm]
- *     [--vm uvm,kvm,ktvm,mixedvm] [--mixed-root /home/wojtek/gits/K/k] > results.json
+ *     [--vm uvm,kvm,ktvm] > results.json
  */
 
 import fs from "node:fs";
@@ -23,7 +23,6 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const uvmRoot = path.resolve(__dirname, "../..");
-const defaultMixedRoot = path.resolve(uvmRoot, "../k");
 const defaultAppendK = path.resolve(uvmRoot, "../benchmarks/419272c-six-targets/append.k");
 const cellScript = path.join(__dirname, "uvm-compare-cell.mjs");
 
@@ -32,8 +31,7 @@ const { values } = parseArgs({
     regime: { type: "string" },
     workload: { type: "string" },
     target: { type: "string", default: "llvm,wasm" },
-    vm: { type: "string", default: "uvm,kvm,ktvm,mixedvm" },
-    "mixed-root": { type: "string", default: defaultMixedRoot },
+    vm: { type: "string", default: "uvm,kvm,ktvm" },
     "append-k": { type: "string", default: defaultAppendK },
     samples: { type: "string", default: "7" },
     "exec-timeout-ms": { type: "string", default: "15000" },
@@ -45,7 +43,7 @@ const { values } = parseArgs({
 if (values.help) {
   console.error(
     "Usage: node harness/experiments/uvm-compare.mjs [--regime 1,2,3,4] [--workload name]\n" +
-    "  [--target llvm,wasm] [--vm uvm,kvm,ktvm,mixedvm] > results.json"
+    "  [--target llvm,wasm] [--vm uvm,kvm,ktvm] > results.json"
   );
   process.exit(0);
 }
@@ -86,7 +84,6 @@ const workloadFilter = values.workload
   ? new Set(values.workload.split(",").map((s) => s.trim()))
   : null;
 
-const mixedRoot = path.resolve(values["mixed-root"]);
 const appendK = path.resolve(values["append-k"]);
 const samples = Number(values.samples);
 const baseExecTimeoutMs = Number(values["exec-timeout-ms"]);
@@ -110,16 +107,8 @@ function killDescendantsAndSelf(pid) {
 
 function runSuiteCell({ vm, target, workload, sizes, execTimeoutMs }) {
   return new Promise((resolve) => {
-    const root = vm === "mixedvm" ? mixedRoot : uvmRoot;
-    if (vm === "mixedvm" && !fs.existsSync(path.join(mixedRoot, "mixedvm/targets/index.mjs"))) {
-      resolve(sizes.map((size) => ({
-        vm, target, workload, size, status: "SKIPPED", error: "mixedVM checkout not found"
-      })));
-      return;
-    }
-
     const payload = JSON.stringify({
-      root,
+      root: uvmRoot,
       vm,
       target,
       workload,

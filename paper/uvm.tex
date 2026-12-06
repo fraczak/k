@@ -5,16 +5,18 @@
 \usepackage{amsmath,amssymb}
 \usepackage{booktabs,tabularx}
 \usepackage{microtype}
-\usepackage[hidelinks]{hyperref}
+\usepackage[hidelinks,pdfusetitle]{hyperref}
 
-\title{UVM\@: A Unified Execution Model for K}
+\title{\texorpdfstring{uVM\@:}{uVM:} A Unified Execution Model for K}
 \author{Wojciech Fraczak}
 \date{December 2026 \quad Draft}
 
-\newcommand{\uvm}{UVM}
+\newcommand{\uvm}{uVM}
 \newcommand{\kvm}{kVM}
 \newcommand{\ktvm}{kTVM}
 \newcommand{\kwire}{\texttt{k-wire}}
+\newcommand{\List}[1]{\operatorname{List}(#1)}
+\newcommand{\Tree}[1]{\operatorname{Tree}(#1)}
 
 \begin{document}
 \maketitle
@@ -23,16 +25,19 @@
 K relations combine structural operations on products and variants with
 bit-stream transformations and ordered failure. Those operations benefit
 from different layouts for values and different ways of executing
-recursive code. The Unified Virtual Machine (\uvm) specializes a relation
-to a closed input schema and compiles it to C11, using one tagged value
-representation for wire spans, immediate values, packed buffers, and
-heap objects. Structural procedures compile to direct functions, loops,
-or explicit continuations. Fused transducer kernels execute
-synchronously over bit cursors. Backward liveness analysis places
-reference-count operations along both successful paths and failing
-alternatives. A preliminary comparison across structural, arithmetic,
-and parsing workloads illustrates how these choices interact on native
-and WebAssembly targets.
+recursive code. The Unified Virtual Machine (\uvm) compiles relations
+with closed layouts to C11, using one tagged value representation for
+wire spans, immediate values, packed buffers, and heap objects.
+Structural procedures compile to direct functions, loops, or explicit
+continuations. Fused transducer kernels execute synchronously over bit
+cursors. Backward liveness analysis places reference-count operations
+along successful paths and failing alternatives. A host adapter lets a
+compiled kernel serve supported polymorphic relations across input
+schemas. It binds each arriving envelope and routes opaque payloads
+through the kernel by handle. A list selector and a binary tree mirror
+illustrate the translation and its correctness conditions. We report
+preliminary native and WebAssembly measurements for the concrete
+execution path.
 \end{abstract}
 
 \section{The execution boundary}
@@ -49,20 +54,22 @@ encoding of each union ordinal.
 \kvm{} lowers structural operations to register code over pointer-linked
 values. \ktvm{} specializes a channel graph whose edges carry packed
 wire data and whose kernels can consume and produce several bits per
-transition \cite{ktvmpaper}. These approaches provide the starting
-points for \uvm. A list transformation can build ordinary cons cells,
-retain an unexamined input subtree as a span, and invoke a fused
-bit-stream kernel in the same execution. The representation choice
+transition \cite{ktvmpaper}. \uvm{} combines \kvm{}'s structural
+execution model with \ktvm{}'s packed-wire kernels. A list transformation
+can build ordinary cons cells, retain an unexamined input subtree as a
+span, and invoke a fused bit-stream kernel in the same execution. The representation choice
 belongs to the compiler and runtime. The source language and wire
 interface expose the same values and relation failures.
 
 \section{From a relation to C11}
 
-The compiler takes K source or a compiled object, an entry relation,
-and a closed input schema. It uses the existing \ktvm{} specializer
-to obtain a monomorphic module with concrete channel schemas. The
-optimizer simplifies that module and, when applicable, fuses kernels
-and builds transition tables. \uvm{} then uses the following stages.
+For a concrete entry, the compiler takes K source or a compiled object,
+an entry relation, and a closed input schema. It uses the existing
+\ktvm{} specializer to obtain a monomorphic module with concrete channel
+schemas. Supported polymorphic entries also use this pipeline, with a
+closed carrier layout (Section~\ref{sec:polymorphic}). The optimizer
+simplifies the module and, when applicable, fuses kernels and builds
+transition tables. \uvm{} then uses the following stages.
 
 \begin{enumerate}
   \item \textbf{Analyze schemas.} Intern closed schema graphs up to
@@ -83,8 +90,8 @@ and builds transition tables. \uvm{} then uses the following stages.
     Clang to a native executable or a freestanding WebAssembly module.
 \end{enumerate}
 
-The runtime checks the incoming header and iteratively validates the
-entire payload before evaluating the relation. The general header
+The kernel runtime checks the header of the frame it receives and
+iteratively validates the entire payload before evaluation. The general header
 path can accept a differently numbered schema graph that preserves the
 ordered wire structure. Validation checks even fields that the program
 never projects. Successful evaluation emits the output schema and
@@ -196,6 +203,217 @@ outputs through the same value representation it uses for structural
 operations. A lexical scratch mark lets the kernel reclaim temporary
 cursor and writer storage after handing off owned results.
 
+\section{Polymorphic entry points}
+\label{sec:polymorphic}
+
+\subsection{Binding a contract at the wire boundary}
+
+K derives a pattern graph with input and output roots for each relation.
+Shared nodes relate the schema constraints at the two boundaries
+\cite{klanguage}. For example, \verb|{.x x, .y y}| has the contract
+\[
+  \{x:X,\ y:Y,\ \ldots\} \rightharpoonup \{x:X,\ y:Y\}.
+\]
+An input envelope can supply the schemas for \(X\) and \(Y\) and can
+list additional fields. The contract constrains the output schemas.
+Evaluation determines which occurrences supply the values. For a list
+selector, substituting unit for each opaque element would give the same
+output skeleton when selecting two different positions. A handle
+identifies the particular occurrence selected by evaluation.
+
+An occurrence is \emph{opaque} when the compiled relation can carry,
+discard, or duplicate it as a whole. Consider a relation \(F\) with
+input and output patterns \(\mathrm{IN}[X,Y]\) and
+\(\mathrm{OUT}[X,Y]\). Suppose the kernel uses \(X\) and \(Y\) opaquely,
+the structure it inspects admits a fixed carrier layout, and the input
+envelope determines the required output schemas. On success the host
+adapter and compiled kernel take the following path.
+\[
+  (v,P)
+    \xrightarrow{\text{adapt input}}
+  (\widehat v;\sigma,M)
+    \xrightarrow{\widehat F}
+  (\widehat w;\sigma,M)
+    \xrightarrow{\text{restore output}}
+  (w,Q).
+\]
+
+\begin{enumerate}
+\item \textbf{Compile the carrier.} Replace each opaque position with a
+  closed handle schema \(H\) and compile \(\widehat F\) against the
+  closed carrier layouts using the C11 pipeline. The plan retains the
+  original input and output contract. \(X\) and \(Y\) remain distinct
+  schema parameters even when both use \(H\) in the kernel.
+
+\item \textbf{Bind and adapt the input.} Intersect the arriving envelope
+  \(P\), including its open markers, with the original input contract.
+  The intersection binds \(\sigma = \{X\mapsto T_X,Y\mapsto T_Y\}\) or
+  reports a schema error. Scan and validate the full payload using the
+  listed layout of \(P\). For each opaque payload, record its source
+  schema node and half-open bit span \([s,e)\) in a call-local table
+  \(M\), indexed by its handle. The host retains the input frame through
+  restoration. The carrier input \(\widehat v\) contains the retained
+  structure and the handles.
+
+\item \textbf{Evaluate the carrier.} Run \(\widehat F\) on
+  \(\widehat v\). The kernel can inspect the retained structure,
+  construct new structure, and route handles through it. The host
+  keeps \(\sigma\) and \(M\). Ordinary relation failure produces no
+  output frame.
+
+\item \textbf{Restore the output.} Derive the output envelope \(Q\)
+  from the bound contract. Walk the carrier result \(\widehat w\) and
+  emit its constructors under \(Q\). At an opaque position, resolve the
+  returned handle in \(M\). Equivalent wire layouts allow the adapter
+  to copy the recorded bits. For a different compatible layout the
+  adapter transcodes the span using its source and destination schemas.
+  Several output positions can use the same table entry.
+\end{enumerate}
+
+For the projection above, the input can supply \(x=a\) under \(T_X\),
+\(y=b\) under \(T_Y\), and additional fields. The adapter scans the extra
+fields and supplies handles \(h_0\) and \(h_1\) for the two payloads.
+The compiled projection returns those handles, and restoration emits
+\(\{x:a,y:b\}\) under \(\{x:T_X,y:T_Y\}\). An adapter handle indexes the
+original frame through \(M\). A borrowed span in the UVM value word
+indexes the frame currently being evaluated by the kernel, which is the
+carrier frame in this path.
+
+\subsection{Open products and unions}
+\label{sec:open-carriers}
+
+Replacing opaque positions leaves the problem of closing open structure.
+The projection discards unmentioned fields. A relation that returns a
+whole open product must preserve them. Its carrier adds a row handle
+whose table entry records each extra field by label, schema node, and
+bit span. Restoration merges saved and returned fields in the output
+layout's label order.
+
+A field listed by the contract may be absent from an arriving open
+product. The carrier can represent a listed field by a two-case union for
+absence or presence with a payload. The compiled projection tests for
+presence before accessing the payload. In
+\verb+< .x |found, {} |missing >+, an open input that omits \texttt{x}
+allows the first branch to fail and the second to return \texttt{missing}.
+A closed input envelope omitting the required field contradicts the
+contract before evaluation. The presence representation can also admit a
+missing field when an open envelope intersects a closed relation contract.
+
+Consider \verb+{}|b ?<(...) a, {} b, ...>+ as input to
+\verb|?<{} b, (...) c, ...> /b|. The intersection is
+\verb|<(...) a, {} b, (...) c, ...>|. The source layout lists
+\texttt{a} and \texttt{b}, so \texttt{b} occupies one bit, \texttt{1}.
+The adapter reads the tag under that layout and writes its ordinal in
+the carrier. The current carrier orders its reserved catch-all tag
+before the contract tags \texttt{b} and \texttt{c}, so the ordinal for
+\texttt{b} is written as \texttt{01}. A tag added before a listed tag
+can change the ordinal as well as the width. The test \verb|/b| returns
+unit for \texttt{b}. For an input tagged \texttt{a}, the adapter writes
+the catch-all tag and records the original variant by handle, and
+\verb|/b| fails. A closed input pattern listing only \texttt{a} and
+\texttt{b} fails the contract's \texttt{c} constraint before evaluation.
+
+Type derivation identifies the contract constraints. The body and its
+callees determine which operations the carrier must support, including
+across recursive calls. Structure outside the fixed carrier model may
+require schema-directed runtime operations or specialization to the
+arriving schema.
+
+\subsection{List selection and branching recursion}
+
+The list selector has contract
+\[
+  \{\texttt{indices}:\List{I},\ \texttt{xs}:\List{X}\}
+    \rightharpoonup \List{X},
+\]
+where \(I\) is the schema of zero-based indices. It inspects the list
+spines and indices and carries each element of type \(X\) opaquely. The
+initial prototype uses a terminated bit string as the handle identifier
+and instantiates \(X\) in the entry filter. The entry and its schemas
+are shown here. The definitions of \texttt{nth} and \texttt{select} are
+in \path{harness/experiments/uvm-opaque-list.mjs}.
+
+\begin{verbatim}
+index[] = < {} here, I next > = I;
+handle[] = < H 0, H 1, {} _ > = H;
+list[X] = < { X car, L cdr } cons, {} nil > = L;
+-- nth and select use list[X] at their boundaries.
+?{ list[index[]] indices, list[handle[]] xs } select
+\end{verbatim}
+
+If \(X\) binds to \(T\), the compiled selector returns the handles for
+the requested elements in order, with duplicates. The prototype writes
+one cons cell per returned handle and copies the recorded span into that
+cell. Both lists have schema \(\List{T}\), so it can reuse the input
+list header, including union alternatives absent from the result.
+
+In a binary tree mirror, the fork and leaf tags and both recursive
+children belong to the retained structure. A leaf payload is opaque.
+The kernel has carrier type \(\Tree{H} \rightharpoonup \Tree{H}\),
+with the two recursive calls and child swap of the source relation.
+In a fork, the left subtree follows the tag, and the right subtree
+begins at the offset reached after scanning the left subtree. A stack
+of pending children lets the adapter find both in a single traversal.
+The scanner records the offsets before and after each leaf payload.
+If a relation carries a whole subtree opaquely, the handle can denote
+that subtree's entire bit span.
+
+Let \(\ell\) denote a leaf and \(f\) a fork. In the tested frame the
+red, green, and blue payloads occupy \([3,5)\), \([6,8)\), and
+\([9,11)\), relative to the payload start. Adaptation and evaluation give
+\[
+\begin{aligned}
+  f(f(\ell(\mathrm{red}),\ell(\mathrm{green})),\ell(\mathrm{blue}))
+    &\mapsto f(f(\ell(h_0),\ell(h_1)),\ell(h_2)) \\
+    &\mapsto f(\ell(h_2),f(\ell(h_1),\ell(h_0))).
+\end{aligned}
+\]
+Restoration writes the fork and leaf tags and emits the original
+payloads in the order blue, green, red under the same tree envelope.
+
+\subsection{Correctness condition and implementation scope}
+
+Let \((\widehat v,M)\) be the adapted input under bindings \(\sigma\),
+and let \(F_\sigma\) be evaluation under the original bound contract.
+For each valid input in scope, the translation must satisfy
+\[
+  \operatorname{frame}_{Q}\bigl(F_\sigma(v)\bigr)
+    = \operatorname{restore}_{\sigma,M}\bigl(\widehat F(\widehat v)\bigr),
+\]
+where \(\operatorname{frame}_{Q}\) encodes the reference result under the
+derived output envelope \(Q\). Both framing and restoration propagate
+ordinary failure without emitting bytes. A simulation relates an opaque
+source value to the handle that denotes it in \(M\) and relates retained
+constructors through corresponding children. The proof obligation is to
+preserve that relation at each operation and recursive call boundary.
+
+For the selector, induction on an index shows both versions reach the
+same cell or fail at the end of the list. Induction on the list of indices
+then gives the same failure or the same ordered elements with duplicates.
+Each saved span is already encoded under \(T\). Boundary validation
+distinguishes a malformed payload from a valid out-of-range index. For
+the mirror, induction on the tree relates corresponding leaves and
+shows that both versions swap corresponding children at each fork.
+The handle at each output leaf therefore denotes the corresponding
+original payload. These arguments cover the two examples.
+
+The shared plan builder in \path{objects/polymorphic.mjs} selects the
+joint input and output pattern graph of a converged derivation. The
+adapter in \path{codecs/runtime/polymorphic-wire.mjs} derives the carrier
+layouts, and the compiler checks that the kernel uses those layouts.
+An opaque output schema must be linked to the input in the contract.
+An unused position can remain unbound on a particular call. The adapter
+expects canonical label order. Where adding presence would change a
+concrete code guard, the compiler uses a carrier that requires the
+listed fields to be present.
+
+Wasm artifacts embed the original contract in a custom section read by
+\path{k-wasm-run}. Native artifacts pair the executable with a contract
+file read by \path{k-native-run}. Both use the shared host adapter. The
+suite \path{tests/test-polymorphic-boundary.mjs} checks complete output
+frames, ordinary failure, and schema errors for kVM, kTVM, and UVM on
+native and WebAssembly targets.
+
 \section{Verification and preliminary measurements}
 
 The dedicated suite exercises the 56-bit immediate boundary, shared
@@ -214,8 +432,11 @@ callee outcomes and shared primitive operations. The link from that
 model to the full compiler and the emitted target code remains a
 verification obligation.
 
-Table~\ref{tab:results} gives representative measurements from the
-project's four-regime comparison. It used an eight-core Linux
+Table~\ref{tab:results} gives representative measurements for \uvm{},
+\kvm{}, and \ktvm{} across four workload regimes. The benchmark revision
+predates the shared handle adapter. It uses the concrete compilation path, including
+specialization of polymorphic source such as \texttt{split\_by} to a
+known input schema. The comparison used an eight-core Linux
 \texttt{aarch64} host, Clang \texttt{-O3}, and Node.js 22.23.1. The
 harness times calls to compiled runners on wire frames, with compilation
 recorded separately. For each completed configuration it checks the first
@@ -227,18 +448,18 @@ A sufficiently slow case can use its first measurement.
 \begin{table}[ht]
 \centering
 \small
-\begin{tabular}{@{}llrrrr@{}}
+\begin{tabular}{@{}llrrr@{}}
 \toprule
-Workload & Target & \uvm & \kvm & \ktvm & mixedVM \\
+Workload & Target & \uvm & \kvm & \ktvm \\
 \midrule
-Append-based reverse, $n=10{,}000$ & Native & 759.75 & RSS cap & Quota & 7,120.84 \\
-                                  & Wasm   & 623.50 & Stack & Quota & Stack \\
-Polymorphic \texttt{split\_by}, $n=1{,}000$ & Native & 0.72 & 1.38 & 8.92 & 6.10 \\
-                                           & Wasm   & 0.95 & 4,184.82 & 22.18 & 4.71 \\
-Repeated squaring, $987654321^{512}$ & Native & 190.59 & 2,837.85 & 1,128.21 & 9,168.98 \\
-                                    & Wasm   & 302.73 & 2,163.45 & 4,648.87 & 13,434.30 \\
-JSON parsing, 60 objects & Native & 1.84 & 4.65 & 27.70 & 17.81 \\
-                         & Wasm   & 3.64 & 98.59 & 165.10 & 27.50 \\
+Append-based reverse, $n=10{,}000$ & Native & 759.75 & RSS cap & Quota \\
+                                  & Wasm   & 623.50 & Stack & Quota \\
+Polymorphic \texttt{split\_by}, $n=1{,}000$ & Native & 0.72 & 1.38 & 8.92 \\
+                                           & Wasm   & 0.95 & 4,184.82 & 22.18 \\
+Repeated squaring, $987654321^{512}$ & Native & 190.59 & 2,837.85 & 1,128.21 \\
+                                    & Wasm   & 302.73 & 2,163.45 & 4,648.87 \\
+JSON parsing, 60 objects & Native & 1.84 & 4.65 & 27.70 \\
+                         & Wasm   & 3.64 & 98.59 & 165.10 \\
 \bottomrule
 \end{tabular}
 \caption{Reported runner latency in milliseconds. RSS cap is the
@@ -259,10 +480,326 @@ remain open to ablation experiments.
 
 The implementation and tests are in \texttt{uvm/} and
 \texttt{tests/test-uvm.mjs}. The comparison driver is
-\path{harness/experiments/uvm-compare.mjs}, with options to point to
-the mixedVM checkout (revision \texttt{8d65b97} in the reported run)
-and the append fixture. The experiment used the UVM implementation at
-revision \texttt{1d4530f}.
+\path{harness/experiments/uvm-compare.mjs}. Its \texttt{--append-k}
+option specifies the append fixture. The experiment used the \uvm{}
+implementation at revision \texttt{1d4530f}.
+
+\section{Outlook on foreign relations}
+
+The handles in Section~\ref{sec:polymorphic} let compiled K code carry
+values whose contents are unknown to it. The same separation suggests
+a foreign interface. A host could register a named opaque type such as
+$\mathsf{Image}$ and supply foreign relations with K contracts, such as
+$\mathsf{dimensions}:\mathsf{Image}\rightharpoonup
+\{\mathsf{width}:\mathsf{Nat},\,\mathsf{height}:\mathsf{Nat}\}$.
+K code could carry the foreign reference through ordinary products and
+unions. The implementation of \(\mathsf{dimensions}\), written in
+another language, could resolve the handle, inspect the image, and
+return ordinary K data.
+This extension would need rules for handle lifetime, conversion to
+portable \kwire{} data, and how foreign failures and effects interact
+with ordered choice.
+
+\subsection{Handles as live values}
+\label{sec:live-handles}
+
+The 64-bit value word could keep its four low-bit tags. A separate heap
+kind would identify a managed handle object, with a descriptor for its
+type and release operation. The referent could be a span in a retained
+input frame, a native object held by the embedding process, or an entry
+in a WebAssembly host table. The existing duplication and drop rules
+would govern the wrapper. Its last drop would release the referent
+according to the descriptor, including during cleanup of a failed branch.
+A handle exported beyond the call would need host-owned storage that
+survives the request arena.
+
+A value-level entry point could let the adapter pass these handles
+directly through the kernel, avoiding the encoding and decoding of
+handle identifiers in the internal carrier. The adapter would still
+bind the input schema, recode inspected structure, and restore the
+result at the wire boundary. Products and variants that contain handles
+could use the structural representation. Bit-stream operations require
+a wire view under a concrete layout. The adapter could restore a
+wire-backed handle as before. A foreign object would need an explicit
+conversion to K data before it could appear in a portable frame.
+Appendix~\ref{app:accelerators} develops this design for an accelerated
+image pipeline. Appendix~\ref{app:substitution} considers a second use
+of the foreign interface, selecting a hardware implementation of a
+relation already defined in K.
+
+\appendix
+\section{Device-resident images and accelerator-backed relations}
+\label{app:accelerators}
+
+This appendix proposes an embedding interface for images. The aim is to
+let K express composition, selection, and failure while image-specific
+hardware processes the pixels. An embedding could wrap an image supplied
+by a decoder, a camera, or a device API as a managed live value
+(Section~\ref{sec:live-handles}). Compiled K code would pass and select
+the handle. A registered foreign relation would submit the operation to
+the device that can access the image.
+
+\subsection{Image contracts and physical storage}
+
+An image can arrive as encoded bytes, such as PNG, or as a buffer that
+already contains decoded samples. PNG stores filtered and compressed
+image data, with metadata that affects how the samples are interpreted
+\cite{png}. A decoded pixel map has dimensions and a pixel format, such
+as four interleaved 8-bit channels in \texttt{RGBA8}. A device may store
+the same logical samples in a tiled texture or in several planes. The
+following interfaces give K different ways to access the picture.
+
+\begin{center}
+\begin{tabularx}{\linewidth}{@{}lX@{}}
+\toprule
+Form & Contract at the K boundary \\
+\midrule
+Encoded picture & A format tag and bytes, as ordinary K data. A decode
+  relation interprets the format and constructs an image. \\
+Host pixel map & A managed buffer with a pixel format, extent, and layout.
+  A foreign relation can process it on the CPU or transfer it to a device. \\
+Device image & A managed texture, buffer, or imported resource. Foreign
+  relations operate on the device resource and can return another handle. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+The handle's descriptor would identify the format, extent, color encoding
+and alpha convention, device and context, permitted uses, and owner. It
+would also carry the provider's resource reference and any readiness
+dependency. An operation such as \(\mathsf{dimensions}\) can return
+ordinary K metadata from that descriptor. The runtime would check type,
+context, and access at each foreign operation. Host imports would
+create references scoped to the embedding session. K could share an
+image through a product or variant while keeping its storage private
+to the provider. In the notation below, \(\mathsf{Image}(p,\ell)\)
+denotes an opaque image with pixel format \(p\) and locality \(\ell\).
+Dimensions remain checked descriptor fields.
+
+For a linear \texttt{RGBA8} buffer with positive width \(w\) and height
+\(h\), base byte offset \(o\), row stride \(s\), and buffer length
+\(B\), an importer would check
+\[
+  s \geq 4w, \qquad o+(h-1)s+4w \leq B.
+\]
+The offsets are nonnegative and the importer evaluates these bounds with
+checked arithmetic. The formula permits row padding. For a multiplane
+image, each plane needs its own bounds and subsampled extent. For a tiled
+device image, the provider validates the layout. An external producer
+would grant read access for the lifetime of the imported image or the
+importer would copy it into a stable buffer.
+
+\subsection{A thumbnail pipeline}
+
+Consider decoding a PNG, halving its width and height, converting it to
+an 8-bit grayscale image, and emitting a PNG thumbnail. The following
+sequence shows the host and device boundaries, with \(d\) standing for
+one accelerator context.
+\[
+\begin{aligned}
+  \mathsf{PNGBytes}
+    &\xrightarrow{\mathsf{decode}}
+      \mathsf{Image}(\mathrm{RGBA8},\mathrm{host})
+     \xrightarrow{\mathsf{upload}_d}
+      \mathsf{Image}(\mathrm{RGBA8},d) \\
+    &\xrightarrow{\mathsf{half}}
+      \mathsf{Image}(\mathrm{RGBA8},d)
+     \xrightarrow{\mathsf{gray}}
+      \mathsf{Image}(\mathrm{Gray8},d) \\
+    &\xrightarrow{\mathsf{readback}}
+      \mathsf{Image}(\mathrm{Gray8},\mathrm{host})
+     \xrightarrow{\mathsf{encode}}
+      \mathsf{PNGBytes}.
+\end{aligned}
+\]
+Each arrow denotes a proposed foreign relation. An embedding can resolve
+these relations to native calls or to a host dispatch interface for
+WebAssembly. The compiler would retain each foreign call as a typed
+operation on live values. The provider would select an implementation
+whose device and format capabilities meet that operation's contract.
+A CPU fallback, if supplied, would implement the same pixel semantics.
+For instance, a WebGPU backend can enqueue buffer-to-texture copies,
+compute work, and texture-to-buffer readback on a device queue
+\cite{webgpu}. The two transforms can execute in sequence on that queue
+with their intermediate image remaining on the device. A device-backed
+camera or decoder can also supply the first handle. A display or hardware
+encoder can consume the final handle if its import contract is met.
+
+For a reproducible reference case, take an opaque \(3840\times2160\)
+sRGB input with the top-left pixel at \((0,0)\).
+The \(\mathsf{half}\) relation averages each channel's encoded sample
+values over the nonoverlapping \(2\times2\) block whose top-left pixel
+is \((2x,2y)\), rounding by \(\lfloor(S+2)/4\rfloor\) for channel
+sum \(S\). It preserves full opacity. Given the resized red, green,
+and blue samples \(R,G,B\), the example grayscale relation writes
+\[
+  \left\lfloor\frac{54R+183G+19B+128}{256}\right\rfloor .
+\]
+This defines a byte-level reference test, including the order of the
+two rounding steps. A backend may combine the kernels if it preserves
+that result. A contract that specifies a different color conversion or
+filter would have its own reference.
+
+For separate host and device storage with tightly packed samples, the
+input upload accounts for about \(31.64\,\mathrm{MiB}\), and the final
+\(1920\times1080\) grayscale readback accounts for about
+\(1.98\,\mathrm{MiB}\). The intermediate
+\texttt{RGBA8} image occupies about \(7.91\,\mathrm{MiB}\). Keeping it
+resident avoids about \(15.82\,\mathrm{MiB}\) of host--device traffic
+relative to reading it back and uploading it again between the two
+transforms. These figures count logical sample bytes and omit padding,
+codec traffic, and device-local memory traffic.
+
+\subsection{Ownership, completion, and failure}
+
+There are two relevant lifetimes. K holds references to the live handle
+while routing it through products, variants, and calls. A submitted
+operation also holds references to the resources it will read or write.
+A result handle carries the completion dependency for its producer. A
+consumer on a compatible queue can depend on that work without a CPU
+readback. A CPU read must observe completion and follow the provider's
+mapping or readback protocol. A transfer to an incompatible consumer
+also depends on completion. Dropping the last K reference can release
+the wrapper immediately. The provider recycles the backing resource
+after its last in-flight use completes.
+
+A first interface can expose immutable image views and have transforms
+allocate fresh outputs. Reusing storage for an in-place transform would
+require proving that K references, external aliases, and already submitted
+commands cannot observe the write. A single K reference count covers only
+the first of these conditions. Imported resources need a provider-specific
+ownership and synchronization contract. For example, Linux DMA-BUF can
+share pixel buffer allocations between subsystems. A consumer needs a
+compatible format, memory layout, and per-plane offsets and strides
+\cite{dmabufpixels}. Fences can convey when asynchronous access has
+finished \cite{dmabuffences}. An import path may still require a copy or
+layout conversion depending on the two devices' capabilities.
+
+K's ordered choice needs a failure boundary. A relation can reject a
+malformed image or an out-of-range crop before submitting a command.
+A data-dependent predicate evaluated by a device must report its answer
+before K chooses the next alternative. A transform with a validated
+domain can return a pending image. An embedding that returns the live
+image also exposes its readiness and error status. A portable result
+waits for the images it materializes. Device loss at either boundary is
+an execution error. In a failing branch the runtime can discard pending
+pure results and defer resource release until the work finishes.
+External effects such as displaying a frame or writing a file need an
+explicit commitment point outside speculative evaluation.
+
+\subsection{A prototype and its checks}
+
+A first prototype would use the same image contracts with a CPU reference
+backend and one device backend. The CPU backend would establish the
+expected samples, including rounding, dimensions, and row padding. Tests
+would check invalid descriptors, an aliased input used by two consumers,
+drops before completion, and a failed alternative with work still in
+flight. A device test should compare the read-back bytes under the same
+contract and verify that backing allocations are released after the last
+completion, including when the image handle is discarded.
+
+The performance experiment would compare a pipeline that reads back the
+intermediate after each stage with one that keeps it on the device. It
+would record bytes transferred, peak live device memory, and latency
+through final completion. Decode, upload, execution, readback, and encode
+should be timed separately, with compilation or pipeline setup reported
+separately from steady-state calls. This would show when composing over
+handles avoids transfers and when the cost of getting pixels onto or off
+the accelerator dominates.
+
+\section{Hash-indexed implementations of K relations}
+\label{app:substitution}
+
+A foreign interface can also accelerate a relation whose semantics are
+fully defined in K. The K body supplies the reference behavior and a
+portable implementation. An embedding can load a table that associates
+the canonical hash of such a relation with implementations provided by
+the compiler, a native library, or a device. This lets the same K
+definition use a machine instruction on one target and its compiled
+body on another.
+
+\subsection{Registration and equivalence}
+
+K libraries already associate local aliases with canonical relation
+hashes. A table row would specify the reference hash, the accepted input
+and output patterns, the target and required capabilities, and a
+provider entry point with its calling convention and version. It could
+also supply a guard for a restricted domain. Two aliases that resolve
+to the same hash can use the same row. A change that yields a new hash
+requires a separate registration. The pattern and calling-convention
+checks let a provider cover a particular concrete specialization of a
+polymorphic relation.
+
+Write \(F_h\) for the K relation identified by hash \(h\), \(P\) for
+the provider in a compatible environment, and \(G\) for its domain
+guard. Its obligation on valid inputs is
+\[
+  G(x) \quad \Longrightarrow \quad P(x) \simeq F_h(x).
+\]
+Here \(\simeq\) means the same K value under the required output envelope
+or the same ordinary failure. The provider must preserve any behavior
+observable by the caller, including its interaction with ordered choice.
+The hash identifies the reference body. Equivalence on the registered
+domain is a separate obligation of the provider. Dispatch uses the
+compiled K body if no compatible row applies or the guard declines the
+input. A result of ordinary failure from an accepted call propagates as
+K failure.
+
+\subsection{Selection during compilation and execution}
+
+At compilation, resolve each eligible call to its canonical relation
+hash before inlining removes the call boundary. Match the table against
+the specialized input and output patterns and the target. For a fixed
+target the compiler could lower a matched call to a machine instruction
+or a statically linked routine. If the call site's constraints imply the
+provider guard, the compiler can discharge it at compile time. A portable
+artifact could reserve a dispatch slot carrying the hash, contract, and
+ABI version alongside the compiled K path, even when the build host has
+no such provider. At load time the host fills compatible slots from its
+table and leaves the K path available. A guard on actual operands can
+then select the provider at the call site.
+
+An artifact with a provider linked or inlined into its code would record
+that provider's identity and version in the build metadata and cache
+key. A late-bound slot would record its requirements, with the selected
+provider recorded by the embedding. The canonical K relation hash would
+remain the same in both cases. Provider selection changes how the
+relation executes. The original contract and body remain the reference
+for type checking and verification.
+
+\subsection{Example: binary64 multiplication}
+
+In \path{Examples/ieee-arithmetics.k}, the public name \texttt{mul}
+refers to \verb|float64_mul|. On two binary64 operands it returns a
+product with a \texttt{result} field and a \texttt{flags} tag. In
+particular, multiplying infinity by zero produces the library's
+canonical quiet NaN and the \texttt{invalid} tag. An alternative for
+that relation would have to produce the whole bundle. A provider for
+the separately defined result-only relation \verb|mul_float64| would
+register under that relation's hash.
+
+A provider can extract the sign, exponent, and fraction under the K
+schema, assemble the two binary64 words, and use native floating-point
+multiplication or WebAssembly \texttt{f64.mul} on a verified domain.
+It then reconstructs K values from the result bits. The numeric
+instruction supplies a floating-point result. The provider must also
+implement the library's flag policy and any required normalization. For
+example, the WebAssembly core numeric rules can permit multiple NaN bit
+patterns as arithmetic results~\cite{wasmnum}. A provider could use a
+guarded fast path for exactly representable products within the normal
+range and send other inputs to the K body. Extending the guard requires
+checking the reference rounding, signed zeros, subnormals, overflow,
+and NaN behavior on the added domain.
+
+A prototype could check raw result bits and exception tags against the
+K evaluator, with cases for boundary exponents, ties in rounding,
+signed zeros, infinities, and distinct NaN inputs. It should exercise
+both dispatch paths, including loading the same artifact without any
+provider. Runtime measurements should include the cost of dispatch and
+representation conversion. A single hardware instruction and an
+offloaded operation over a batch have different costs at that boundary.
+A K-defined batch operation could have its own registered provider, with
+the equivalence obligation covering the whole batch contract.
 
 \begin{thebibliography}{9}
 \bibitem{klanguage}
@@ -278,6 +815,28 @@ A. Reinking, N. Xie, L. de Moura, and D. Leijen.
 Perceus: Garbage free reference counting with reuse.
 In \emph{PLDI}, pages 96--111, 2021.
 \url{https://doi.org/10.1145/3453483.3454032}.
+
+\bibitem{png}
+World Wide Web Consortium.
+\emph{Portable Network Graphics (PNG) Specification (Third Edition)}.
+\url{https://www.w3.org/TR/png-3/}.
+
+\bibitem{webgpu}
+World Wide Web Consortium. \emph{WebGPU}.
+\url{https://www.w3.org/TR/webgpu/}.
+
+\bibitem{dmabufpixels}
+The Linux Kernel documentation. \emph{Exchanging pixel buffers}.
+\url{https://docs.kernel.org/userspace-api/dma-buf-alloc-exchange.html}.
+
+\bibitem{dmabuffences}
+The Linux Kernel documentation. \emph{Buffer Sharing and Synchronization (dma-buf)}.
+\url{https://docs.kernel.org/driver-api/dma-buf.html}.
+
+\bibitem{wasmnum}
+WebAssembly Community Group. \emph{WebAssembly Core Specification},
+Numerics.
+\url{https://webassembly.github.io/spec/core/exec/numerics.html}.
 \end{thebibliography}
 
 \end{document}

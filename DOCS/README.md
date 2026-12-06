@@ -23,6 +23,7 @@ The published [paper](https://zenodo.org/records/23652382) has a
 
 - [Compiler and runtime](ARCHITECTURE.md)
 - [Semantics and compiler verification](SEMANTICS.md)
+- [Design for foreign relations and accelerated K implementations](FOREIGN_RELATIONS_DESIGN.md)
 - [Contract derivation](TYPE_DERIVATION.md)
 - [KIR-P export](KIR_V1.md)
 - [kVM execution](KVM_EXECUTION_MODEL.md)
