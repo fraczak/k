@@ -3,7 +3,7 @@ import { checkCarrierInterface, planPolymorphicRelation } from "../objects/polym
 
 export function compilePolymorphicKVM(object, relation) {
   const plan = planPolymorphicRelation(object, relation);
-  const artifact = objectToKVMArtifact(object, plan.relation, plan.inputPattern);
+  const artifact = objectToKVMArtifact(plan.carrierObject, plan.relation, plan.inputPattern);
   checkCarrierInterface(plan, artifact.inputPattern, artifact.outputPattern);
 
   // The native driver compares the entry property lists directly. Use the

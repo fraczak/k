@@ -27,7 +27,7 @@ async function compileNativeKernel(engine, object, relation, outputPath) {
       const { compileKTVMToExecutable } = await import("../ktvm/llvm/index.mjs");
       const { checkCarrierInterface, planPolymorphicRelation } = await import("../objects/polymorphic.mjs");
       const plan = planPolymorphicRelation(object, relation);
-      const compiled = compileKIRToKTVM(object, plan.relation, plan.inputPattern);
+      const compiled = compileKIRToKTVM(plan.carrierObject, plan.relation, plan.inputPattern);
       checkCarrierInterface(plan, compiled.inputPlist, compiled.outputPlist);
       compileKTVMToExecutable(compiled.module, outputPath, {
         entry: compiled.entry,
@@ -39,7 +39,7 @@ async function compileNativeKernel(engine, object, relation, outputPath) {
       const { compileUVMExecutable } = await import("../uvm/index.mjs");
       const { planPolymorphicRelation } = await import("../objects/polymorphic.mjs");
       const plan = planPolymorphicRelation(object, relation);
-      await compileUVMExecutable(object, plan.inputPattern, outputPath, {
+      await compileUVMExecutable(plan.carrierObject, plan.inputPattern, outputPath, {
         relation: plan.relation,
         expectedOutputPattern: plan.outputPattern
       });
@@ -58,7 +58,7 @@ export async function compilePolymorphicNative(engine, object, relation, outputP
     const metadataPath = join(scratch, "contract.json");
     const plan = await compileNativeKernel(engine, object, relation, kernel);
     await writeFile(metadataPath, JSON.stringify({
-      version: 1,
+      version: plan.version,
       engine,
       executableHash: await executableHash(kernel),
       contract: plan.contract
@@ -103,13 +103,13 @@ export async function loadPolymorphicNative(executablePath) {
   const path = resolve(executablePath);
   const { version, engine, executableHash: expectedHash, contract } =
     JSON.parse(await readFile(path + ".kpoly.json", "utf8"));
-  if (version !== 1 || !ENGINES.has(engine) || typeof expectedHash !== "string") {
+  if ((version !== 1 && version !== 2) || !ENGINES.has(engine) || typeof expectedHash !== "string") {
     throw new TypeError("Invalid native polymorphic contract file");
   }
   if (await executableHash(path) !== expectedHash) {
     throw new TypeError("The native executable does not match its polymorphic contract file");
   }
-  const plan = buildPolymorphicPlan(contract);
+  const plan = buildPolymorphicPlan(contract, version);
   return {
     async execute(input) {
       const state = adaptPolymorphicInput(plan, input);

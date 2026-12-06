@@ -89,7 +89,7 @@ export async function compileUVMWasm(
   if (inputPattern == null) {
     const object = normalizeKObject(sourceOrObject);
     const plan = planPolymorphicRelation(object, options.relation);
-    const { wasmBytes, compiledStats } = await compileUVMWasm(object, plan.inputPattern, {
+    const { wasmBytes, compiledStats } = await compileUVMWasm(plan.carrierObject, plan.inputPattern, {
       clangOpt, ...options,
       relation: plan.relation,
       expectedOutputPattern: plan.outputPattern
@@ -126,7 +126,7 @@ export async function compileUVMTarget(
   if (inputPattern == null) {
     const object = normalizeKObject(sourceOrObject);
     const plan = planPolymorphicRelation(object, options.relation);
-    const carrier = await compileUVMTarget(object, plan.inputPattern, {
+    const carrier = await compileUVMTarget(plan.carrierObject, plan.inputPattern, {
       target, clang, clangOpt, ...options,
       relation: plan.relation,
       expectedOutputPattern: plan.outputPattern

@@ -133,6 +133,13 @@ A row handle records the extra fields by label, with a source schema and
 bit span for each. The carrier adds a field for the row handle alongside
 the fields the relation can use. Restoration merges the saved fields with
 the returned fields in the output layout's label order.
+A field listed by the relation may be absent from an arriving open
+product. Its carrier field is a two-case union that encodes absence or
+carries the present value. The compiled projection tests for presence
+before accessing the value. Absence produces ordinary failure, so an
+ordered alternative can still succeed. An open envelope can admit this
+case even against a closed relation contract. A closed input envelope
+that omits a required field contradicts the original contract.
 A test such as \verb|/a| constrains its input to a union that admits
 \texttt{a} and tests the actual tag at runtime. If the only test distinguishes \texttt{a}
 from every other tag, the carrier can use two cases and save the original
@@ -255,8 +262,9 @@ kTVM, and UVM on native code and WebAssembly.
 Wasm artifacts embed the original contract in a custom section read by
 \path{k-wasm-run}. Native artifacts store it in a contract file read by
 \path{k-native-run}. Both use the same host adapter. The implementation
-requires known carrier fields to be present at runtime and the schemas of
-opaque outputs to be bound by the input.
+uses the earlier carrier when adding presence would change a concrete
+code guard. Each opaque output position must be linked to the input in
+the contract. An unused position can remain unbound on a given call.
 
 \begin{thebibliography}{9}
 \bibitem{klanguage}

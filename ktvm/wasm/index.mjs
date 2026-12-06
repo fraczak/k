@@ -352,7 +352,8 @@ export async function compileObjectToKTVMWasm(
   { optimize = true, budgetBytes, validate = true, verifyTables = true } = {}
 ) {
   const plan = inputPlist == null ? planPolymorphicRelation(obj, relNameOrHash) : null;
-  let compiled = compileKIRToKTVM(obj, relNameOrHash, plan?.inputPattern ?? inputPlist, { validate });
+  let compiled = compileKIRToKTVM(plan?.carrierObject ?? obj, plan?.relation ?? relNameOrHash,
+    plan?.inputPattern ?? inputPlist, { validate });
   if (plan) checkCarrierInterface(plan, compiled.inputPlist, compiled.outputPlist);
   let optStats = null;
   if (optimize) {

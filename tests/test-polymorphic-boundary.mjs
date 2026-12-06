@@ -8,13 +8,18 @@ import { fileURLToPath } from "node:url";
 import { Value } from "../Value.mjs";
 import { decodeWire, encodeToWire } from "../codecs/runtime/prefix-codec.mjs";
 import { compilePolymorphicNative, loadPolymorphicNative } from "../backends/polymorphic-native.mjs";
+import { linkPolymorphicWasm } from "../backends/wasm/src/polymorphic.mjs";
 import {
   compilePolymorphicKVMWasm, instantiateWasmArtifact, KVMWasmRelationFailure
 } from "../backends/wasm/src/wasm.mjs";
-import { PolymorphicSchemaError } from "../codecs/runtime/polymorphic-wire.mjs";
+import { buildPolymorphicPlan, PolymorphicSchemaError } from "../codecs/runtime/polymorphic-wire.mjs";
+import { relationBoundaryPropertyList } from "../kir.mjs";
+import { BitDeque } from "../ktvm/bit-deque.mjs";
+import { frameEnvelopedWire } from "../ktvm/wire.mjs";
 import { compileObjectToKTVMWasm, instantiateKTVMWasm } from "../ktvm/wasm/index.mjs";
 import { objectToFunction } from "../object.mjs";
-import { compileUVMTarget, normalizeKObject } from "../uvm/index.mjs";
+import { compileUVMTarget, compileUVMWasm, normalizeKObject } from "../uvm/index.mjs";
+import { instantiateUVMWasm } from "../uvm/wasm.mjs";
 
 const unit = Value.product({});
 const unitNode = ["closed-product", []];
@@ -61,10 +66,11 @@ async function compileRunner(engine, target, object) {
   }
 }
 
-async function withRunner(engine, target, source, test) {
+async function withRunner(engine, target, source, test, { warmInput } = {}) {
   const object = normalizeKObject(source);
-  const runner = await compileRunner(engine, target, object);
   const reference = objectToFunction(object);
+  if (warmInput) reference(decodeWire(warmInput, { eager: true }).value);
+  const runner = await compileRunner(engine, target, object);
   try {
     await test(runner, reference);
   } finally {
@@ -80,6 +86,55 @@ async function assertWire(runner, input, expected) {
 }
 
 async function testBoundary(engine, target) {
+  const missingPattern = [["open-product", [["y", 1]]], unitNode];
+  const payload = new BitDeque(-1);
+  let missing;
+  let openEmpty;
+  try {
+    // Encoding a product value through encodeToWire would close its header.
+    missing = Buffer.from(frameEnvelopedWire(missingPattern, payload));
+    openEmpty = Buffer.from(frameEnvelopedWire([["open-product", []]], payload));
+  } finally {
+    payload.release();
+  }
+  const present = encodeToWire(Value.product({ x: variant("red") }), [
+    ["closed-product", [["x", 1]]], color(2), unitNode
+  ]);
+  const closedMissing = encodeToWire(Value.product({ y: unit }), [
+    ["closed-product", [["y", 1]]], unitNode
+  ]);
+  await withRunner(engine, target, "< .x |found, {} |missing >", async (runner, reference) => {
+    for (const input of [missing, present, missing]) {
+      const value = reference(decodeWire(input, { eager: true }).value);
+      await assertWire(runner, input, encodeToWire(value, value.pattern));
+    }
+    const result = await runner.execute(missing);
+    assert.deepEqual(decodeWire(result.wire, { eager: true }).pattern, [
+      ["open-union", [["found", 1], ["missing", 2]]], ["any", []], unitNode
+    ]);
+    assert.throws(() => reference(decodeWire(closedMissing).value), /does not intersect/);
+    await assert.rejects(async () => runner.execute(closedMissing), PolymorphicSchemaError);
+  }, { warmInput: missing });
+  await withRunner(engine, target, ".x", async (runner, reference) => {
+    assert.equal(reference(decodeWire(missing, { eager: true }).value), undefined);
+    const result = await runner.execute(missing);
+    assert.equal(result.status, "FAILED");
+    assert.equal(result.wire, null);
+  });
+  await withRunner(engine, target, "?{ X x } < .x |found, {} |missing >", async (runner, reference) => {
+    for (const input of [openEmpty, present]) {
+      const value = reference(decodeWire(input, { eager: true }).value);
+      await assertWire(runner, input, encodeToWire(value, value.pattern));
+    }
+    await assert.rejects(async () => runner.execute(encodeToWire(unit)), PolymorphicSchemaError);
+  });
+  await withRunner(engine, target, "pick = .x; < pick |found, {{} x} pick |missing >", async (runner, reference) => {
+    for (const input of [missing, present]) {
+      const value = reference(decodeWire(input, { eager: true }).value);
+      await assertWire(runner, input, encodeToWire(value, value.pattern));
+    }
+  });
+
   await withRunner(engine, target, "{.x x, .y y, .x copy}", async (runner) => {
     const inputPattern = [
       ["closed-product", [["extra", 1], ["x", 2], ["y", 4]]],
@@ -217,6 +272,16 @@ function cli(path, args, input) {
 try {
   for (const engine of engines) {
     for (const target of ["wasm", "native"]) await testBoundary(engine, target);
+  }
+
+  const oldObject = normalizeKObject(".x");
+  const oldPlan = buildPolymorphicPlan(relationBoundaryPropertyList(oldObject.rels[oldObject.main]), 1);
+  const oldKernel = await compileUVMWasm(oldObject, oldPlan.inputPattern);
+  const oldRunner = await instantiateUVMWasm(linkPolymorphicWasm(oldKernel.wasmBytes, oldPlan));
+  try {
+    await assertWire(oldRunner, encodeToWire(Value.product({ x: unit })), encodeToWire(unit));
+  } finally {
+    await oldRunner.close();
   }
 
   for (const engine of engines) {

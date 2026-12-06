@@ -291,7 +291,7 @@ function addPropertyListToPatternGraph(graph, propertyList) {
   return nodes[0];
 }
 
-function cloneRelation(rel) {
+export function cloneRelation(rel) {
   const clonedGraph = new TypePatternGraph(
     rel.typePatternGraph.registerCodeDef,
     rel.typePatternGraph.findCode
@@ -301,12 +301,20 @@ function cloneRelation(rel) {
   clonedGraph.edges = JSON.parse(JSON.stringify(rel.typePatternGraph.edges));
   clonedGraph.codeId = { ...rel.typePatternGraph.codeId };
 
-  return {
+  const def = JSON.parse(JSON.stringify(rel.def, function (key, value) {
+    if (typeof this.op === "string" && (key === "_compiledRun" || key === "_compiledConvergedRun")) {
+      return undefined;
+    }
+    return value;
+  }));
+  const result = {
     ...rel,
-    def: JSON.parse(JSON.stringify(rel.def)),
+    def,
     typePatternGraph: clonedGraph,
     typeDerivation: { ...(rel.typeDerivation || {}) }
   };
+  delete result._compiledRunRel;
+  return result;
 }
 
 function findCallSites(exp) {

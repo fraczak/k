@@ -80,8 +80,12 @@ node backends/bin/k-native-run.mjs "$out/uvm-poly" "$out/unit.wire" > "$out/ok.w
 
 The adapter supports converged contracts with fixed inspected structure
 and opaque payloads. It preserves extra fields when the relation returns
-an open product. It requires the fields in the carrier to be present in
-the incoming value and all opaque output schemas to be bound by the input.
+an open product. A projection of a missing field in an open product can
+fail inside the compiled relation, leaving an ordered alternative available.
+Schema checking still uses the original relation contract.
+A closed input schema that omits a required field
+is a schema error. When the carrier would change a concrete code guard,
+the compiler uses the earlier carrier, which requires listed fields.
 
 The native builds use Clang. UVM Wasm uses the bundled WebAssembly compiler
 on every platform.

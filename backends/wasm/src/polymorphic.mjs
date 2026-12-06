@@ -6,7 +6,7 @@ const SECTION = "k.polymorphic";
 const LEGACY_SECTION = "uvm.polymorphic";
 
 export function linkPolymorphicWasm(bytes, plan) {
-  return appendCustomSection(bytes, SECTION, JSON.stringify({ version: 1, contract: plan.contract }));
+  return appendCustomSection(bytes, SECTION, JSON.stringify({ version: plan.version, contract: plan.contract }));
 }
 
 export function readPolymorphicWasmPlan(module) {
@@ -17,6 +17,6 @@ export function readPolymorphicWasmPlan(module) {
   if (sections.length === 0) return null;
   if (sections.length !== 1) throw new TypeError("Expected one polymorphic Wasm contract section");
   const { version, contract } = JSON.parse(new TextDecoder().decode(sections[0]));
-  if (version !== 1) throw new TypeError("Unsupported polymorphic Wasm contract version");
-  return buildPolymorphicPlan(contract);
+  if (version !== 1 && version !== 2) throw new TypeError("Unsupported polymorphic Wasm contract version");
+  return buildPolymorphicPlan(contract, version);
 }

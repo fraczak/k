@@ -3,14 +3,15 @@ import {
   buildPolymorphicPlan, isPolymorphicAdapterLabel, UnsupportedPolymorphicRelationError
 } from "../codecs/runtime/polymorphic-wire.mjs";
 import { schemasEquivalent } from "../ktvm/schema.mjs";
+import { liftProductPresence } from "./product-presence.mjs";
 
 function checkDerivation(object, entry) {
-  const seen = new Set();
+  const relations = new Map();
   const pending = [entry];
   while (pending.length) {
     const { name, rel } = pending.pop();
-    if (seen.has(name)) continue;
-    seen.add(name);
+    if (relations.has(name)) continue;
+    relations.set(name, rel);
     if (rel.typeDerivation?.status !== "converged") {
       throw new UnsupportedPolymorphicRelationError(
         `Handle compilation requires converged type derivation for '${name}'`
@@ -38,12 +39,28 @@ function checkDerivation(object, entry) {
       }
     }
   }
+  return relations;
 }
 
 export function planPolymorphicRelation(object, relation) {
   const entry = resolveRelation(object, relation);
-  checkDerivation(object, entry);
-  return { ...buildPolymorphicPlan(relationBoundaryPropertyList(entry.rel)), relation: entry.name };
+  const relations = checkDerivation(object, entry);
+  const contract = relationBoundaryPropertyList(entry.rel);
+  const plan = buildPolymorphicPlan(contract);
+  if (!plan.presenceLabels.size) {
+    return { ...plan, version: 1, relation: entry.name, carrierObject: object };
+  }
+  const rels = { ...object.rels };
+  for (const [name, rel] of relations) {
+    const lifted = liftProductPresence(rel, plan.presenceLabels);
+    if (!lifted) {
+      // A concrete code guard checks the full value. Keep its existing
+      // carrier until that guard can verify field presence recursively.
+      return { ...buildPolymorphicPlan(contract, 1), relation: entry.name, carrierObject: object };
+    }
+    rels[name] = lifted;
+  }
+  return { ...plan, relation: entry.name, carrierObject: { ...object, rels } };
 }
 
 export function checkCarrierInterface(plan, input, output) {
