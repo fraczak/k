@@ -49,3 +49,22 @@ For **repeated execution**, the order below weighs the size of the observed cost
 For **time to first result after a native build**, investigate the build policy first. On identical generated JSON C, Clang took 9.91 / 9.84 s at `-O3` and 7.53 / 8.47 s at `-O1`. The eight-object `1` case was faster with `-O3` in both runs. Dividing the extra build time by the per-request saving gives about 20,700 requests in A and 3,200 in B. That spread makes a universal cutoff premature. Compare the existing compiler flags under the intended artifact lifetime or reuse a compiled artifact, and keep build time out of steady-state results.
 
 **Lower priority on these inputs.** The eight-object parser restored 16 bits across eight rollbacks, with a peak of two bits at the rolling-back site. Its other completed choice peaked at eight bits. The late-failure diagnostic remains a reason to measure replay on other inputs. The 4 KiB and default 64 KiB budgets both selected 4,096 table bytes for addition. A larger global budget has little basis here. Keep the existing tables as a control: disabling tables raised Wasm time on 128-bit multiplication in both runs.
+
+## UVM selection over opaque list elements
+
+```sh
+node harness/experiments/uvm-opaque-list.mjs --target wasm
+node harness/experiments/uvm-opaque-list.mjs --target llvm
+```
+
+The prototype compiles a K selector once per target. The JavaScript adapter
+checks the input's `list[X]` envelope, scans each element into a bit span, and
+passes the selector only index requests and integer handles. It uses the
+returned handles to assemble a list under the original envelope, including
+unused alternatives in the element schema. The checks cover reordering,
+duplication, nested elements, zero-bit elements, and invalid input.
+
+`compileOpaqueListSelector({ target })` returns a reusable runner whose
+`select(wire, indices)` accepts a list frame and zero-based indices. The
+compiled artifact runs the selection. The JavaScript adapter performs the
+envelope binding and wire adaptation for this prototype.

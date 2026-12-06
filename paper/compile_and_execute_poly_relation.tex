@@ -1,0 +1,148 @@
+\documentclass[10pt,a4paper]{article}
+\usepackage[margin=0.85in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb}
+\usepackage{microtype}
+\usepackage[hidelinks,pdfusetitle]{hyperref}
+
+\title{Compiling and Executing Polymorphic K Relations}
+\author{Wojciech Fraczak}
+\date{December 2026 \quad Draft}
+
+\newcommand{\kwire}{\texttt{k-wire}}
+\newcommand{\List}[1]{\operatorname{List}(#1)}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We want to compile a K relation once and run it on values whose concrete
+schemas become known when their wire frames arrive. We compile operations on
+known structure ahead of time and represent opaque values by handles into
+the input frame. At execution, the input envelope supplies the schema
+bindings, and the program returns the handles that determine the output
+values. We describe the conditions for this translation and demonstrate it
+with a list selector compiled to native code and WebAssembly.
+\end{abstract}
+
+\section{The problem}
+
+K derives a pattern graph with input and output roots for each relation. Shared nodes
+connect schema constraints across the two boundaries \cite{klanguage}.
+For example, \verb|{.x x, .y y}| has the contract
+\[
+  \{x:X,\ y:Y,\ \ldots\} \rightharpoonup \{x:X,\ y:Y\}.
+\]
+The input may have extra fields. The result has exactly \texttt{x} and
+\texttt{y}, with their schemas inherited from the input. A \kwire{}
+frame carries a pattern envelope followed by the bits of a value.
+The envelope can supply the concrete schemas for \(X\) and \(Y\). We want
+to defer this binding and still ship one executable. The current standalone
+UVM compiler specializes a relation through kTVM and fixes its layouts from
+a concrete input schema at build time \cite{ktvm}.
+
+The contract determines the types of the output positions. Evaluation
+determines which values occupy them. Suppose a relation takes an index and
+a list and returns a one-element list. If every element is replaced with
+unit, selecting the first element and selecting the second produce the
+same unit skeleton. The adapter needs the selected element's identity
+in addition to its schema. A handle preserves that identity through
+selection, reordering, and duplication.
+
+\section{Compilation and execution}
+
+Consider a selector with contract
+\[
+  \{ \texttt{indices}:\List{I},\ \texttt{xs}:\List{X} \}
+    \rightharpoonup \List{X},
+\]
+where \(I\) is the schema of zero-based indices. The selector traverses
+the list spine and moves elements into the result. It treats an element
+of type \(X\) as an indivisible value.
+
+\paragraph{Compile time.}
+Instantiate \(X\) with a closed handle schema \(H\), and compile the
+resulting relation once. In the prototype, \(H\) represents a nonnegative
+integer as a bit string with a terminator. These declarations and entry
+filter surround the selector definitions in the prototype.
+
+\begin{verbatim}
+index[] = < {} here, I next > = I;
+handle[] = < H 0, H 1, {} _ > = H;
+list[X] = < { X car, L cdr } cons, {} nil > = L;
+-- nth and select use list[X] at their boundaries.
+?{ list[index[]] indices, list[handle[]] xs } select
+\end{verbatim}
+
+\paragraph{Execution time.}
+Bind the source type \(X\) to the element schema \(T\) in the incoming
+list envelope. The compiled selector still operates on \(H\).
+Validate the full frame and locate the bit span of every element, including
+elements that will be discarded. Replace the element at position \(j\)
+with handle \(h_j\), and retain its span in a table for this request.
+Execute the compiled selector on the index list and the handle list.
+On success, emit one cons cell for each returned handle and copy that
+handle's span into the cell. The output header uses \(\List{T}\).
+For this selector the adapter can reuse the complete input list header,
+including union alternatives absent from the selected values.
+
+\section{Correctness condition}
+
+Let \(q\) be the list of requested indices, \(v\) the original list, \(h\)
+its list of handles, and \(M\) the table with \(M(h_j)=v_j\). Write \(F_T\)
+for the selector on elements of schema \(T\), and \(F_H\) for the same
+K relation instantiated with \(H\). The adapter should satisfy
+\[
+  F_T(q,v) = \operatorname{restore}_M\bigl(F_H(q,h)\bigr),
+\]
+where restoration acts elementwise on a result and propagates ordinary
+failure. The output is encoded with the bound schema \(\List{T}\).
+
+For the selector, induction on the requested index shows that both
+versions reach the same list cell or fail at the end of the list.
+Induction on \(q\) then gives the same failure or the same ordered
+sequence of selected elements, with duplicates. For a selected handle,
+the saved payload is already encoded under \(T\), so copying its bits
+under the same schema preserves the element. The boundary's validation
+handles malformed input separately from a valid request with an
+out-of-range index.
+
+A general translation needs a condition on the relation body as well
+as the contract. Operations that copy, discard, or route a value can
+carry its handle. Operations that inspect a field or test a tag need
+the corresponding structure to remain available. For example, \verb|/a|
+constrains its input to a union containing \texttt{a} and tests the
+actual tag at runtime. Recursive calls may use different schema
+instances. If one instance serves all calls, its representation must
+support the constructors and tests those calls perform. Type derivation
+identifies the available structure. An analysis of operations and
+calls determines which payloads can be represented by handles.
+
+\section{Prototype}
+
+The prototype at \path{harness/experiments/uvm-opaque-list.mjs} uses a
+JavaScript boundary adapter and the ordinary UVM compiler. The selector
+already runs as native code or WebAssembly. Each target reuses one
+compiled selector across lists of variants, nested lists, and zero-bit
+elements. Selecting indices \([2,0,2]\) from \([A,B,C]\) gives
+\([C,A,C]\). The checks compare complete output frames and cover empty
+lists, out-of-range indices, and a malformed element that the selection
+would discard.
+
+A self-contained artifact can include the same boundary adapter in the
+shared C runtime. The prototype supplies the handle instantiation
+explicitly. A compiler pass that establishes opacity from the relation
+body would allow the frontend to choose that instantiation automatically.
+
+\begin{thebibliography}{9}
+\bibitem{klanguage}
+W. Fraczak. \emph{K: the programming language}. Zenodo, 2026.
+\url{https://zenodo.org/records/23652382}.
+
+\bibitem{ktvm}
+W. Fraczak. \emph{kTVM: A Packed-Wire Execution Model and Compiler for K}.
+Zenodo, 2026. \url{https://zenodo.org/records/24653605}.
+\end{thebibliography}
+
+\end{document}
