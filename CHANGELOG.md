@@ -5,6 +5,20 @@ All notable changes to this project will be documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [9.3.0] — 2026-12-06 — Polymorphic Relation Compilation
+
+- Compile supported polymorphic relations once for kVM, kTVM, and UVM, then
+  bind each input wire envelope at execution time. Wasm artifacts embed the
+  relation contract for `k-wasm-run`. Native artifacts built with `--polymorphic`
+  carry a companion contract file for the new `k-native-run` command.
+- Use the shared wire adapter in `k` and both REPLs. The terminal and web REPLs
+  reuse compiled Wasm kernels when compatible input schemas change.
+- Preserve field absence in open product envelopes so an ordered alternative
+  can handle a failed projection. Report a type error for incompatible closed
+  input envelopes.
+- Document [standalone usage](DOCS/STANDALONE.md) and the
+  [polymorphic execution model](paper/compile_and_execute_poly_relation.tex).
+
 ## [9.2.0] — 2026-12-04 — UVM and Standalone Compilers
 
 - Add UVM with a shared C11 emitter for native and WebAssembly execution.
