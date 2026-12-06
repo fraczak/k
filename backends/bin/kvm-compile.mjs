@@ -4,13 +4,28 @@ import { patternToPropertyList, propertyListToPattern } from "../../codecs/runti
 import { objectToKVMArtifact, specializeKVM } from "../../kvm.mjs";
 import { runCompilerCLI } from "../../objects/compiler-cli.mjs";
 import { compileKVMToExecutable } from "../llvm/src/executable.mjs";
-import { compileWasmArtifactFromKVM } from "../wasm/src/wasm.mjs";
+import { compilePolymorphicKVMWasm, compileWasmArtifactFromKVM } from "../wasm/src/wasm.mjs";
+import { UnsupportedPolymorphicRelationError } from "../../codecs/runtime/polymorphic-wire.mjs";
+import { relationPatternPropertyList, resolveRelation } from "../../kir.mjs";
+import { isClosedPlist } from "../../ktvm/schema.mjs";
 
 function canonicalPattern(plist) {
   return patternToPropertyList(propertyListToPattern(plist));
 }
 
-await runCompilerCLI("kvm", (program, { target, outputPath, relation, inputPattern, isKVM }) => {
+await runCompilerCLI("kvm", async (program, { target, outputPath, relation, inputPattern, isKVM, polymorphic }) => {
+  if (polymorphic) return compilePolymorphicKVMWasm(program, relation);
+  if (target === "wasm" && !inputPattern && !isKVM) {
+    const { rel } = resolveRelation(program, relation);
+    if (!isClosedPlist(relationPatternPropertyList(rel, 0))) {
+      try {
+        return await compilePolymorphicKVMWasm(program, relation);
+      } catch (error) {
+        if (!(error instanceof UnsupportedPolymorphicRelationError)) throw error;
+        // Preserve the existing generic kVM path for relations outside the carrier subset.
+      }
+    }
+  }
   let kvm = isKVM ? program : objectToKVMArtifact(program, relation, inputPattern);
   if (isKVM && kvm.format === "k-vm" && relation) {
     kvm = { ...kvm, entry: relation, relation };

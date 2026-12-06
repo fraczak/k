@@ -176,9 +176,9 @@ export function dequeToPaddedBytes(deque) {
 }
 
 /**
- * Decode ONLY the k-wire envelope header prefix (`encode(pattern_value)`) without
- * running a JS DPDA over the payload bits. Returns `{ plist, headerBitLen, canonicalOrder }`
- * so Wasm/native runners can validate and stream the remaining payload bits directly.
+ * Decode the k-wire envelope header without reading the payload. The raw
+ * property list retains open markers. The layout property list treats
+ * the listed edges as the concrete wire layout.
  */
 export function splitWireHeaderOnly(buffer, { quota = null } = {}) {
   const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
@@ -204,7 +204,7 @@ export function splitWireHeaderOnly(buffer, { quota = null } = {}) {
     return [kind, edges];
   });
 
-  return { plist, headerBitLen, canonicalOrder };
+  return { plist, rawPlist, headerBitLen, canonicalOrder };
 }
 
 /**

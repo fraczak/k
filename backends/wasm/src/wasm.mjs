@@ -18,6 +18,7 @@ import {
 } from "@fraczak/k/backend-api.mjs";
 import { makeWireValidator } from "@fraczak/k/codecs/runtime/prefix-codec.mjs";
 import { intersectPropertyListPatterns } from "@fraczak/k/codecs/runtime/codec.mjs";
+import { adaptPolymorphicInput, restorePolymorphicOutput } from "@fraczak/k/codecs/runtime/polymorphic-wire.mjs";
 import { propertyListToFilter } from "@fraczak/k/codecs/runtime/show-value.mjs";
 import { parse } from "@fraczak/k/index.mjs";
 import { compileTypes } from "@fraczak/k/compiler.mjs";
@@ -25,6 +26,8 @@ import codes from "@fraczak/k/codes.mjs";
 import { cloneSubpattern, withPattern } from "@fraczak/k/Value.mjs";
 import { lowerToWasm, getTagEntries, resetTagIds } from "./kvm2wasm.mjs";
 import { appendCustomSection } from "./custom-section.mjs";
+import { compilePolymorphicKVM } from "../../polymorphic-kvm.mjs";
+import { linkPolymorphicWasm, readPolymorphicWasmPlan } from "./polymorphic.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const runtimeWat = fs.readFileSync(path.join(__dirname, "../runtime.wat"), "utf8");
@@ -33,6 +36,12 @@ let wabtPromise;
 const METADATA_SECTION = "k.metadata";
 const ARTIFACT_FORMAT = "k-wasm";
 const ARTIFACT_VERSION = 1;
+
+export class KVMWasmRelationFailure extends Error {
+  constructor() {
+    super("Wasm relation execution failed (returned false)");
+  }
+}
 
 class OutOfMemoryError extends Error {
   constructor(message) {
@@ -578,6 +587,11 @@ async function compileWasmArtifactFromKVM(kvmInput, options = {}) {
   return appendCustomSection(await compileWat(fullWat), METADATA_SECTION, JSON.stringify(metadata));
 }
 
+export async function compilePolymorphicKVMWasm(object, relation) {
+  const { kvm, plan } = compilePolymorphicKVM(object, relation);
+  return linkPolymorphicWasm(await compileWasmArtifactFromKVM(kvm), plan);
+}
+
 async function compileWasmArtifactFromObject(
   object,
   { entry = null, inputEnvelopePattern = null } = {}
@@ -953,6 +967,7 @@ function writeValueToArena(exports, value, pattern, patternNodeId, arenaValues, 
 async function instantiateWasmArtifact(wasmBuffer) {
   const module = wasmBuffer instanceof WebAssembly.Module ? wasmBuffer : await WebAssembly.compile(wasmBuffer);
   const metadata = metadataFromModule(module);
+  const plan = readPolymorphicWasmPlan(module);
   const instance = await WebAssembly.instantiate(module);
   const exports = instance.exports;
   const tags = createTagRegistry(metadata.tags);
@@ -963,7 +978,7 @@ async function instantiateWasmArtifact(wasmBuffer) {
     ? makeWireValidator(metadata.outputPattern)
     : null;
 
-  function execute(inputBuffer, options = {}) {
+  function executeCarrier(inputBuffer, options = {}) {
     const t0 = process.hrtime.bigint();
     if (validateIdentityWire?.(inputBuffer)) {
       const validated = process.hrtime.bigint();
@@ -1007,7 +1022,7 @@ async function instantiateWasmArtifact(wasmBuffer) {
     }
     if (result[1] !== 1) {
       if (exports.arena_reset) exports.arena_reset(mark);
-      throw new Error("Wasm relation execution failed (returned false)");
+      throw new KVMWasmRelationFailure();
     }
     const t3 = process.hrtime.bigint();
     const output = readArenaValue(exports, wasmPtr(result[0]), outputPattern, 0, metadata.outputPattern, arenaValues, tags);
@@ -1032,7 +1047,39 @@ async function instantiateWasmArtifact(wasmBuffer) {
     return outWire;
   }
 
+  function execute(inputBuffer, options = {}) {
+    if (!plan) return executeCarrier(inputBuffer, options);
+    const start = process.hrtime.bigint();
+    const state = adaptPolymorphicInput(plan, inputBuffer);
+    const adapted = process.hrtime.bigint();
+    const result = executeCarrier(state.wire, options);
+    const executed = process.hrtime.bigint();
+    const wire = restorePolymorphicOutput(plan, state, options.trace ? result.outputWire : result);
+    if (!options.trace) return wire;
+    const decodeNs = Number(adapted - start);
+    const encodeNs = Number(process.hrtime.bigint() - executed);
+    return {
+      outputWire: wire,
+      trace: {
+        ...result.trace,
+        decodeNs: result.trace.decodeNs + decodeNs,
+        encodeNs: result.trace.encodeNs + encodeNs,
+        totalNs: result.trace.totalNs + decodeNs + encodeNs
+      }
+    };
+  }
+
   function executeValue(inputValue, options = {}) {
+    if (plan) {
+      try {
+        const result = execute(encodeToWire(inputValue), options);
+        const { value: output } = decodeWire(options.trace ? result.outputWire : result);
+        return options.trace ? { output, trace: result.trace } : output;
+      } catch (error) {
+        if (error instanceof KVMWasmRelationFailure) return undefined;
+        throw error;
+      }
+    }
     const t0 = process.hrtime.bigint();
     const valuePattern = inputValue?.pattern || null;
     if (valuePattern && !isMonomorphicPattern(metadata.inputPattern)) {

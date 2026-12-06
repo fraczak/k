@@ -87,7 +87,7 @@ function deriveClosedPattern(rootTypeName, rootTypeInfo, resolveType) {
   });
 }
 
-function exportPatternGraph(typePatternGraph, rootPatternId) {
+function exportPatternGraph(typePatternGraph, rootPatternId, outputPatternId = null) {
   const tpg = typePatternGraph;
   const cache = new Map();
 
@@ -163,7 +163,15 @@ function exportPatternGraph(typePatternGraph, rootPatternId) {
     return exportFromPattern(ref);
   }
 
-  const rootNode = exportFromPattern(rootPatternId);
+  const input = exportFromPattern(rootPatternId);
+  // A joint root keeps shared input/output representatives in one property list.
+  const rootNode = outputPatternId == null ? input : {
+    kind: NODE_KIND.CLOSED_PRODUCT,
+    edges: [
+      { label: "input", target: input },
+      { label: "output", target: exportFromPattern(outputPatternId) }
+    ]
+  };
 
   const discovered = [];
   const assigned = new Map();

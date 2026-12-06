@@ -85,6 +85,11 @@ try {
     assert.equal(run("k-print", [], wasmOutput).toString().trim(), '"ok"', `${engine} Wasm`);
   }
 
+  const polymorphic = path.join(scratch, "poly-native");
+  run("uvm-compile", ["--polymorphic", "{} |ok", "-o", polymorphic]);
+  const adapted = run("k-native-run", [polymorphic], integer);
+  assert.equal(run("k-print", [], adapted).toString().trim(), '"ok"');
+
   const { decodeObject } = await import(pathToFileURL(path.join(packageDir, "object.mjs")));
   const { compileObjectToKTVMWasm, instantiateKTVMWasm } = await import(
     pathToFileURL(path.join(packageDir, "ktvm/wasm/index.mjs"))

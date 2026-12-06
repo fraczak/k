@@ -17,6 +17,8 @@ function helpText(engine, acceptsKVM) {
     "  --target native|wasm       Output target (default: native, alias: llvm).",
     "  -o, --output path          Output path, or pass it as the second positional argument.",
     "  --input-pattern JSON|file  Specialize against a k-wire pattern property list.",
+    "  --polymorphic              Compile with the runtime wire adapter.",
+    "                             Run native output with k-native-run and its contract file.",
     "  --relation name            Entry relation (default: object's main).",
     "  --lib file                 Load one .k or .klib library when compiling source.",
     "  --use spec                 Import an alias from the library (repeatable).",
@@ -32,7 +34,9 @@ async function readPattern(argument) {
   return plist;
 }
 
-export async function runCompilerCLI(engine, compile, { acceptsKVM = false, requiresClosedInput = false } = {}) {
+export async function runCompilerCLI(engine, compile, {
+  acceptsKVM = false, requiresClosedInput = false
+} = {}) {
   try {
     const { values, positionals } = parseArgs({
       allowPositionals: true,
@@ -41,6 +45,7 @@ export async function runCompilerCLI(engine, compile, { acceptsKVM = false, requ
         target: { type: "string", default: "native" },
         output: { type: "string", short: "o" },
         "input-pattern": { type: "string" },
+        polymorphic: { type: "boolean" },
         relation: { type: "string" },
         lib: { type: "string", multiple: true },
         use: { type: "string", multiple: true }
@@ -73,19 +78,33 @@ export async function runCompilerCLI(engine, compile, { acceptsKVM = false, requ
 
     let relation = values.relation;
     let inputPattern = await readPattern(values["input-pattern"]);
+    if (values.polymorphic && (isKVM || inputPattern)) {
+      throw new Error("--polymorphic requires K source or an object without --input-pattern");
+    }
     if (!isKVM) {
       if (!relation && !program.main) throw new Error("Select a library entry with --relation");
       const entry = resolveRelation(program, relation);
       relation = entry.name;
-      if (requiresClosedInput) {
+      if (values.polymorphic && target === "native") {
+        const { compilePolymorphicNative } = await import("../backends/polymorphic-native.mjs");
+        await compilePolymorphicNative(engine, program, relation, outputPath);
+        return;
+      }
+      if (requiresClosedInput && !values.polymorphic) {
+        const explicitPattern = inputPattern !== null;
         inputPattern ??= relationPatternPropertyList(entry.rel, 0);
         if (!isClosedPlist(inputPattern)) {
-          throw new Error(`${engine} requires a closed input schema. Supply it with --input-pattern.`);
+          if (target !== "wasm" || explicitPattern) {
+            throw new Error(`${engine} requires a closed input schema. Supply it with --input-pattern.`);
+          }
+          inputPattern = null;
         }
       }
     }
 
-    const output = await compile(program, { target, outputPath, relation, inputPattern, isKVM });
+    const output = await compile(program, {
+      target, outputPath, relation, inputPattern, isKVM, polymorphic: values.polymorphic
+    });
     if (target === "wasm") await writeFile(outputPath, output);
   } catch (error) {
     console.error(`${engine}-compile: ${error.message}`);

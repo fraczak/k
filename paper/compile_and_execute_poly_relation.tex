@@ -12,6 +12,7 @@
 
 \newcommand{\kwire}{\texttt{k-wire}}
 \newcommand{\List}[1]{\operatorname{List}(#1)}
+\newcommand{\Tree}[1]{\operatorname{Tree}(#1)}
 
 \begin{document}
 \maketitle
@@ -20,10 +21,12 @@
 We want to compile a K relation once and run it on values whose concrete
 schemas become known when their wire frames arrive. We compile operations on
 known structure ahead of time and represent opaque values by handles into
-the input frame. At execution, the input envelope supplies the schema
-bindings, and the program returns the handles that determine the output
-values. We describe the conditions for this translation and demonstrate it
-with a list selector compiled to native code and WebAssembly.
+the input frame. The input adapter derives concrete schema bindings and
+replaces opaque occurrences with handles. The compiled relation chooses
+the output structure and the handles it contains. The output adapter
+restores their original values and emits a concrete wire frame. We state
+the conditions for this translation and illustrate it with a list selector
+and a binary tree mirror compiled to native code and WebAssembly.
 \end{abstract}
 
 \section{The problem}
@@ -38,9 +41,9 @@ The input may have extra fields. The result has exactly \texttt{x} and
 \texttt{y}, with their schemas inherited from the input. A \kwire{}
 frame carries a pattern envelope followed by the bits of a value.
 The envelope can supply the concrete schemas for \(X\) and \(Y\). We want
-to defer this binding and still ship one executable. The current standalone
-UVM compiler specializes a relation through kTVM and fixes its layouts from
-a concrete input schema at build time \cite{ktvm}.
+to defer this binding and still ship one executable. The concrete UVM
+compilation path specializes a relation through kTVM and fixes its layouts
+from the input schema at build time \cite{ktvm}.
 
 The contract determines the types of the output positions. Evaluation
 determines which values occupy them. Suppose a relation takes an index and
@@ -50,22 +53,150 @@ same unit skeleton. The adapter needs the selected element's identity
 in addition to its schema. A handle preserves that identity through
 selection, reordering, and duplication.
 
-\section{Compilation and execution}
+\section{From a polymorphic relation to a wire result}
 
-Consider a selector with contract
+Write \(F\) for a relation with input pattern \(\mathrm{IN}[X,Y]\) and
+output pattern \(\mathrm{OUT}[X,Y]\). An occurrence is \emph{opaque} if
+execution can carry, discard, or duplicate the entire value without
+inspecting its contents. Assume first that \(X\) and \(Y\) are used only
+opaquely, that the remaining structure has a fixed representation, and
+that the arriving input envelope determines the concrete output schema.
+Under these conditions one call follows this sequence.
+
+\[
+  (v,P)
+    \xrightarrow{\ \text{adapt input}\ }
+  (\widehat v\mid\sigma,M)
+    \xrightarrow{\ \widehat F\ }
+  (\widehat w\mid\sigma,M)
+    \xrightarrow{\ \text{restore output}\ }
+  (w,Q).
+\]
+
+\begin{enumerate}
+\item \textbf{Compile once.} Replace the opaque parts with a closed
+  handle schema \(H\) (\verb|handle[]| in the prototype). Compile a
+  relation \(\widehat F\) with closed carrier patterns
+  \(\widehat{\mathrm{IN}}\) and \(\widehat{\mathrm{OUT}}\). When the only
+  open parts are the opaque parameters, these patterns are
+  \(\mathrm{IN}[H,H]\) and \(\mathrm{OUT}[H,H]\). The adapter plans
+  retain the original pattern constraints and record which structure to
+  keep, which positions hold handles, and which original schema belongs
+  at each output position. \(X\) and \(Y\) remain distinct schema
+  parameters even when both use the same carrier \(H\).
+
+\item \textbf{Bind the patterns and adapt the input.} On arrival of
+  \(v\mathrel{?}P\), match the envelope \(P\), preserving its open markers,
+  against the original input contract and its shared constraints.
+  This gives bindings \(\sigma = \{X\mapsto T_X,Y\mapsto T_Y\}\) or a
+  schema error. Scan and validate the full payload with the unrefined
+  wire layout from \(P\). The input adapter plan decides what to keep.
+  For each retained opaque occurrence, put the source schema node and its
+  half-open bit span
+  \([s,e)\) in a request-local table \(M\), indexed by a fresh handle \(h\).
+  Keep the input frame available until restoration. The adapted value
+  \(\widehat v\) contains the retained structure and these handles. Several
+  values with the same concrete schema can have distinct handles.
+
+\item \textbf{Run the compiled relation.} Evaluate \(\widehat F\) on
+  \(\widehat v\) with the closed carrier layouts. The executable can
+  inspect the retained structure, construct new structure, and route
+  handles into it. The adapter keeps \(\sigma\) and \(M\) for the call.
+  A successful result \(\widehat w\) contains the output structure and
+  the handles chosen by evaluation. Ordinary relation failure propagates
+  without an output frame.
+
+\item \textbf{Restore the result.} Derive the concrete output schema
+  \(Q\) from the original relation and the input bindings, giving
+  \(\mathrm{OUT}[T_X,T_Y]\) in this case. Walk \(\widehat w\) with the
+  output adapter plan and emit its constructors under \(Q\). At each
+  handle position, look up the entry in \(M\) and restore the value under
+  the schema required there. Equivalent wire layouts allow the adapter
+  to copy the recorded bits directly. A different compatible layout
+  requires decoding under the source schema and encoding under the
+  destination schema. Prefix the resulting bits with the envelope \(Q\).
+  The same entry can supply several output positions.
+\end{enumerate}
+
+For the projection \verb|{.x x, .y y}|, a concrete product can supply
+\(x=a\) under \(T_X\), \(y=b\) under \(T_Y\), and additional fields.
+The adapter consumes the extra fields and builds \(\{x:h_0,y:h_1\}\)
+for the closed entry. The projection returns those two handles in its
+closed output product. Restoration emits \(\{x:a,y:b\}\) with envelope
+\(\{x:T_X,y:T_Y\}\).
+
+\paragraph{When the substitution is valid.}
+Replacing opaque parameters with \(H\) leaves a separate closure problem
+for open products and unions. The projection above drops extra fields.
+A relation that returns the whole open product must preserve them.
+A row handle records the extra fields by label, with a source schema and
+bit span for each. The carrier adds a field for the row handle alongside
+the fields the relation can use. Restoration merges the saved fields with
+the returned fields in the output layout's label order.
+A test such as \verb|/a| constrains its input to a union that admits
+\texttt{a} and tests the actual tag at runtime. If the only test distinguishes \texttt{a}
+from every other tag, the carrier can use two cases and save the original
+variant as an opaque value in the second case when it may reach the output.
+Type derivation identifies the constraints. Analysis of the body and its
+callees identifies the operations the carrier must support, including
+across calls to a polymorphically recursive relation. Structure that
+cannot be represented in a fixed carrier needs another mechanism, such as
+schema-directed runtime operations or specialization to the arriving schema.
+
+\paragraph{An open union at the input.}
+Consider the value \verb+{}|b ?<(...) a, {} b, ...>+ and the
+relation \verb|?<{} b, (...) c, ...> /b|. Unifying the two open patterns
+yields \verb|<(...) a, {} b, (...) c, ...>|. Both require a unit payload
+for \texttt{b}, and the open input can acquire the constraint on
+\texttt{c}. The original wire layout encodes \texttt{b} as \texttt{1}.
+The refined three-tag layout encodes it as \texttt{01}. A tag added
+before \texttt{b} can also change its ordinal. The adapter resolves the
+original tag to a label and re-encodes it for the closed entry
+\verb|?<{} b, {} other> /b|, where \texttt{b} is \texttt{0}.
+The \texttt{b} case returns unit and \texttt{other} gives ordinary relation failure.
+This example needs no payload handles. A closed input pattern listing only
+\texttt{a} and \texttt{b} fails the contract's \texttt{c} constraint before
+evaluation, even when the selected tag is \texttt{b}.
+
+\section{Recursive structure}
+
+A binary tree has two recursive children per fork. In a mirror operation
+the fork and leaf tags and the positions of both children belong to the
+retained structure. The payload at a leaf is opaque. The compiled mirror
+has type \(\Tree{H} \rightharpoonup \Tree{H}\), with the same two recursive
+calls and child swap as the source relation.
+
+In the input wire, the left subtree follows the fork tag. The right
+subtree begins at the bit offset reached after scanning the left subtree.
+A stack of pending children lets the scanner discover both in a single
+traversal. At a leaf the scanner records the offsets before and after
+scanning the payload. If the relation merely transports a whole subtree,
+its entire span can be the opaque occurrence.
+
+Let \(\ell\) denote a leaf and \(f\) a fork. In the tested wire frame,
+red, green, and blue occupy bit ranges \([3,5)\), \([6,8)\), and
+\([9,11)\) relative to the payload start. The adapter and mirror produce
+\[
+  f(f(\ell(\mathrm{red}),\ell(\mathrm{green})),\ell(\mathrm{blue}))
+    \;\mapsto\;
+  f(f(\ell(h_0),\ell(h_1)),\ell(h_2))
+    \;\mapsto\;
+  f(\ell(h_2),f(\ell(h_1),\ell(h_0))).
+\]
+Restoration emits the new fork and leaf tags and writes the original
+payloads in the order blue, green, red. The tree envelope is unchanged.
+
+\section{List selection}
+
+The list selector has contract
 \[
   \{ \texttt{indices}:\List{I},\ \texttt{xs}:\List{X} \}
     \rightharpoonup \List{X},
 \]
-where \(I\) is the schema of zero-based indices. The selector traverses
-the list spine and moves elements into the result. It treats an element
-of type \(X\) as an indivisible value.
-
-\paragraph{Compile time.}
-Instantiate \(X\) with a closed handle schema \(H\), and compile the
-resulting relation once. In the prototype, \(H\) represents a nonnegative
-integer as a bit string with a terminator. These declarations and entry
-filter surround the selector definitions in the prototype.
+where \(I\) is the schema of zero-based indices. The selector observes
+the list spine and treats each element of type \(X\) as opaque. The
+prototype uses a terminated bit string for the handle identifier and
+instantiates \(X\) at the entry filter.
 
 \begin{verbatim}
 index[] = < {} here, I next > = I;
@@ -75,65 +206,57 @@ list[X] = < { X car, L cdr } cons, {} nil > = L;
 ?{ list[index[]] indices, list[handle[]] xs } select
 \end{verbatim}
 
-\paragraph{Execution time.}
-Bind the source type \(X\) to the element schema \(T\) in the incoming
-list envelope. The compiled selector still operates on \(H\).
-Validate the full frame and locate the bit span of every element, including
-elements that will be discarded. Replace the element at position \(j\)
-with handle \(h_j\), and retain its span in a table for this request.
-Execute the compiled selector on the index list and the handle list.
-On success, emit one cons cell for each returned handle and copy that
-handle's span into the cell. The output header uses \(\List{T}\).
-For this selector the adapter can reuse the complete input list header,
-including union alternatives absent from the selected values.
+The input adapter binds \(X\) to the incoming element schema \(T\) and
+gives each element a handle. The compiled selector traverses the handle
+list using the requested indices. The output adapter writes one cons cell
+per returned handle and copies the recorded span into that cell. Both
+lists have schema \(\List{T}\), so it can reuse the complete input list
+header, including union alternatives absent from the selected values.
 
 \section{Correctness condition}
 
-Let \(q\) be the list of requested indices, \(v\) the original list, \(h\)
-its list of handles, and \(M\) the table with \(M(h_j)=v_j\). Write \(F_T\)
-for the selector on elements of schema \(T\), and \(F_H\) for the same
-K relation instantiated with \(H\). The adapter should satisfy
+Let \((\widehat v,M)\) be the adapted input under bindings \(\sigma\) and
+let \(F_\sigma\) denote evaluation at the original bound schemas. For
+each valid input in scope, the translation must satisfy
 \[
-  F_T(q,v) = \operatorname{restore}_M\bigl(F_H(q,h)\bigr),
+  F_\sigma(v)
+    = \operatorname{restore}_{\sigma,M}\bigl(\widehat F(\widehat v)\bigr),
 \]
-where restoration acts elementwise on a result and propagates ordinary
-failure. The output is encoded with the bound schema \(\List{T}\).
+with the same ordinary failure on either side and with successful results
+encoded under the output schema derived for \(F_\sigma\). A simulation
+proof relates an opaque source value to the handle that denotes it in
+\(M\), and relates retained constructors through their corresponding
+children. Each translated operation must preserve that relation, including
+at recursive call boundaries.
 
 For the selector, induction on the requested index shows that both
 versions reach the same list cell or fail at the end of the list.
-Induction on \(q\) then gives the same failure or the same ordered
-sequence of selected elements, with duplicates. For a selected handle,
-the saved payload is already encoded under \(T\), so copying its bits
-under the same schema preserves the element. The boundary's validation
-handles malformed input separately from a valid request with an
-out-of-range index.
+Induction on the list of indices then gives the same failure or the same
+ordered sequence of elements, with duplicates. Each saved payload is
+already encoded under \(T\), so copying its bits preserves the element.
+Boundary validation distinguishes malformed input from a valid request
+with an out-of-range index.
 
-A general translation needs a condition on the relation body as well
-as the contract. Operations that copy, discard, or route a value can
-carry its handle. Operations that inspect a field or test a tag need
-the corresponding structure to remain available. For example, \verb|/a|
-constrains its input to a union containing \texttt{a} and tests the
-actual tag at runtime. Recursive calls may use different schema
-instances. If one instance serves all calls, its representation must
-support the constructors and tests those calls perform. Type derivation
-identifies the available structure. An analysis of operations and
-calls determines which payloads can be represented by handles.
+For the mirror, induction on the tree shows that both versions reach
+corresponding leaves and swap corresponding children at every fork. The
+handle at each output leaf therefore denotes the payload of the
+corresponding original leaf.
 
-\section{Prototype}
+\section{Implementation}
 
-The prototype at \path{harness/experiments/uvm-opaque-list.mjs} uses a
-JavaScript boundary adapter and the ordinary UVM compiler. The selector
-already runs as native code or WebAssembly. Each target reuses one
-compiled selector across lists of variants, nested lists, and zero-bit
-elements. Selecting indices \([2,0,2]\) from \([A,B,C]\) gives
-\([C,A,C]\). The checks compare complete output frames and cover empty
-lists, out-of-range indices, and a malformed element that the selection
-would discard.
+The first experiment, \path{harness/experiments/uvm-opaque-list.mjs},
+instantiates the handle type explicitly. The shared implementation in
+\path{codecs/runtime/polymorphic-wire.mjs} builds the carrier from a joint
+input and output pattern graph. It uses unconstrained nodes of converged
+derivations as opaque positions. The compiler checks the carrier layouts
+against the adapter plan. The tests compare complete frames across kVM,
+kTVM, and UVM on native code and WebAssembly.
 
-A self-contained artifact can include the same boundary adapter in the
-shared C runtime. The prototype supplies the handle instantiation
-explicitly. A compiler pass that establishes opacity from the relation
-body would allow the frontend to choose that instantiation automatically.
+Wasm artifacts embed the original contract in a custom section read by
+\path{k-wasm-run}. Native artifacts store it in a contract file read by
+\path{k-native-run}. Both use the same host adapter. The implementation
+requires known carrier fields to be present at runtime and the schemas of
+opaque outputs to be bound by the input.
 
 \begin{thebibliography}{9}
 \bibitem{klanguage}

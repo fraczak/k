@@ -1,4 +1,6 @@
 import { Buffer } from "node:buffer";
+import { adaptPolymorphicInput, restorePolymorphicOutput } from "../codecs/runtime/polymorphic-wire.mjs";
+import { readPolymorphicWasmPlan } from "../backends/wasm/src/polymorphic.mjs";
 
 export const STAT_EXPORTS = [
   ["stat_heap_allocs", "heapAllocs"],
@@ -26,15 +28,17 @@ export function decodeExecutionOutcome(status, wire, stats) {
 }
 
 export async function instantiateUVMWasm(wasmBytes) {
-  const instance = wasmBytes instanceof WebAssembly.Module
-    ? await WebAssembly.instantiate(wasmBytes)
-    : (await WebAssembly.instantiate(wasmBytes)).instance;
+  const module = wasmBytes instanceof WebAssembly.Module ? wasmBytes : await WebAssembly.compile(wasmBytes);
+  const plan = readPolymorphicWasmPlan(module);
+  const instance = await WebAssembly.instantiate(module);
   const ex = instance.exports;
 
   return {
-    exports: ex,
+    ...(plan ? {} : { exports: ex }),
     execute(wireBuffer) {
-      const buf = Buffer.isBuffer(wireBuffer) ? wireBuffer : Buffer.from(wireBuffer);
+      const state = plan && adaptPolymorphicInput(plan, wireBuffer);
+      const input = state ? state.wire : wireBuffer;
+      const buf = Buffer.isBuffer(input) ? input : Buffer.from(input);
       const ptr = ex.uvm_prepare(buf.length) >>> 0;
       if (!ptr) throw new RangeError("UVM Wasm input frame exceeds limit");
       new Uint8Array(ex.memory.buffer, ptr, buf.length).set(buf);
@@ -47,7 +51,11 @@ export async function instantiateUVMWasm(wasmBytes) {
         const raw = ex[`uvm_${fn}`]();
         stats[key] = fn === "live_rc_objects" ? (raw | 0) : (raw >>> 0);
       }
-      return decodeExecutionOutcome(status, wire, stats);
+      const result = decodeExecutionOutcome(status, wire, stats);
+      if (plan && result.status === "OK") {
+        result.wire = restorePolymorphicOutput(plan, state, result.wire);
+      }
+      return result;
     },
     async close() {}
   };

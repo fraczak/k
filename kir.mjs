@@ -532,6 +532,11 @@ export function relationPatternPropertyList(rel, index) {
   return expPatternPropertyList(rel, rel.def, index);
 }
 
+export function relationBoundaryPropertyList(rel) {
+  const [input, output] = rel.def.patterns;
+  return patternToPropertyList(exportPatternGraph(rel.typePatternGraph, input, output));
+}
+
 function expPatternPropertyList(rel, exp, index) {
   const patternId = exp?.patterns?.[index];
   if (patternId == null) return null;

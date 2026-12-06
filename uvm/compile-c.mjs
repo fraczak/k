@@ -2,6 +2,7 @@ import { compileObjectBuffer, decodeObject } from "../object.mjs";
 import { patternToPropertyList } from "../codecs/runtime/pattern-json.mjs";
 import { compileObjectToKTVM } from "../ktvm/lower-kir.mjs";
 import { optimizeKTVM } from "../ktvm/optimize/index.mjs";
+import { schemasEquivalent } from "../ktvm/schema.mjs";
 import { compileMonoModuleToUVMC } from "./codegen-c.mjs";
 
 export function normalizeInputPlist(inputPattern) {
@@ -42,7 +43,8 @@ export function generateUVMC(
     budgetBytes = undefined,
     validate = true,
     verifyTables = true,
-    runtimeHeader = undefined
+    runtimeHeader = undefined,
+    expectedOutputPattern = null
   } = {}
 ) {
   const kObj = normalizeKObject(sourceOrObject);
@@ -50,6 +52,9 @@ export function generateUVMC(
   const entryRel = relation || kObj.main || "__main__";
 
   const lowered = compileObjectToKTVM(kObj, entryRel, inPlist, { validate });
+  if (expectedOutputPattern && !schemasEquivalent(lowered.outputPlist, 0, expectedOutputPattern, 0)) {
+    throw new TypeError("UVM handle compilation inferred an output that differs from the closed adapter plan");
+  }
   let opt;
   try {
     opt = optimizeKTVM(lowered.module, {

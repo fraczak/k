@@ -46,15 +46,42 @@ Use inline K source, a `.k` file, or a compiled `.ko` object. Use
 `kvm-compile` can also read a `.kvm` artifact. For source on stdin,
 pass `-` or omit the source while specifying `-o`.
 
-kTVM and UVM specialize to a closed input schema. The compiler uses
-the entry contract when it is closed, as in `?{}` above. To specialize an
-open contract, pass a JSON pattern property list or a filename with
-`--input-pattern`. That option also specializes kVM input.
+All three compilers accept `--input-pattern` to specialize against a JSON
+pattern property list or a file containing one. kTVM and UVM use a closed
+entry contract as the default input schema, as in `?{}` above.
 
 ```sh
 node uvm/bin/uvm-compile.mjs --target=wasm \
   --input-pattern '[["closed-product",[]]]' '{} |ok' -o "$out/uvm.wasm"
 ```
+
+## Reuse a compiled relation across input schemas
+
+The Wasm compilers for kVM, kTVM, and UVM can compile a closed kernel over
+handles and embed the original polymorphic contract in the module.
+`k-wasm-run` loads the contract and adapts each input frame. Compilation
+can select this path from an open entry contract. Pass `--polymorphic`
+to request it explicitly. For example, this relation ignores its input
+and returns `ok` for any valid frame.
+
+```sh
+node uvm/bin/uvm-compile.mjs --target=wasm '{} |ok' -o "$out/uvm.wasm"
+```
+
+For native output, pass `--polymorphic` and keep the executable with
+its `.kpoly.json` contract file. Invoke the pair with `k-native-run`,
+which uses the same adapter. The executable contains the compiled
+kernel and receives input in the closed carrier layout.
+
+```sh
+node uvm/bin/uvm-compile.mjs --polymorphic '{} |ok' -o "$out/uvm-poly"
+node backends/bin/k-native-run.mjs "$out/uvm-poly" "$out/unit.wire" > "$out/ok.wire"
+```
+
+The adapter supports converged contracts with fixed inspected structure
+and opaque payloads. It preserves extra fields when the relation returns
+an open product. It requires the fields in the carrier to be present in
+the incoming value and all opaque output schemas to be bound by the input.
 
 The native builds use Clang. UVM Wasm uses the bundled WebAssembly compiler
 on every platform.

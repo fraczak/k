@@ -1,8 +1,8 @@
 /**
  * Public Compiler & Execution API for UVM (`uvm/index.mjs`).
  *
- * Compiles K source or `.ko` objects specialized against a concrete input schema
- * into standalone C11 and builds either:
+ * Compiles K source or `.ko` objects to C11. A null input pattern selects
+ * the host adapter for compileUVMTarget and compileUVMWasm. Targets are:
  *   - Native `-O3` executables / persistent IPC runners (`target: "llvm"`)
  *   - Freestanding WebAssembly modules (`target: "wasm"`)
  */
@@ -14,8 +14,11 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
+import { linkPolymorphicWasm } from "../backends/wasm/src/polymorphic.mjs";
 import { PersistentExecutable } from "../harness/persistent.mjs";
-import { generateUVMC } from "./compile-c.mjs";
+import { generateUVMC, normalizeKObject } from "./compile-c.mjs";
+import { adaptPolymorphicInput, restorePolymorphicOutput } from "../codecs/runtime/polymorphic-wire.mjs";
+import { planPolymorphicRelation } from "../objects/polymorphic.mjs";
 import { compileWithBundledToolchain } from "./wasm-toolchain.mjs";
 import { decodeExecutionOutcome, instantiateUVMWasm, STAT_EXPORTS, UVM_WASM_LINKER_FLAGS } from "./wasm.mjs";
 
@@ -83,6 +86,19 @@ export async function compileUVMWasm(
   inputPattern,
   { clangOpt = "-O3", ...options } = {}
 ) {
+  if (inputPattern == null) {
+    const object = normalizeKObject(sourceOrObject);
+    const plan = planPolymorphicRelation(object, options.relation);
+    const { wasmBytes, compiledStats } = await compileUVMWasm(object, plan.inputPattern, {
+      clangOpt, ...options,
+      relation: plan.relation,
+      expectedOutputPattern: plan.outputPattern
+    });
+    return {
+      compiledStats,
+      wasmBytes: linkPolymorphicWasm(wasmBytes, plan)
+    };
+  }
   const generated = generateUVMC(sourceOrObject, inputPattern, options);
   const wasmBytes = await compileWithBundledToolchain(generated.cSource, UVM_WASM_LINKER_FLAGS, clangOpt);
   return { wasmBytes, compiledStats: generated.stats };
@@ -106,6 +122,25 @@ export async function compileUVMTarget(
       clangOpt, ...options
     });
     return { compiledStats, ...await instantiateUVMWasm(wasmBytes) };
+  }
+  if (inputPattern == null) {
+    const object = normalizeKObject(sourceOrObject);
+    const plan = planPolymorphicRelation(object, options.relation);
+    const carrier = await compileUVMTarget(object, plan.inputPattern, {
+      target, clang, clangOpt, ...options,
+      relation: plan.relation,
+      expectedOutputPattern: plan.outputPattern
+    });
+    return {
+      compiledStats: carrier.compiledStats,
+      async execute(inputWire) {
+        const state = adaptPolymorphicInput(plan, inputWire);
+        const result = await carrier.execute(state.wire);
+        if (result.status !== "OK") return result;
+        return { ...result, wire: restorePolymorphicOutput(plan, state, result.wire) };
+      },
+      close: carrier.close
+    };
   }
   const generated = generateUVMC(sourceOrObject, inputPattern, options);
   const scratch = await mkdtemp(join(tmpdir(), "k-uvm-target-"));

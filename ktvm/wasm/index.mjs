@@ -7,6 +7,9 @@
 
 import { compileKTVMToWat, encodeHeaderBitsForPlist } from "./lower-wasm.mjs";
 import { appendCustomSection } from "../../backends/wasm/src/custom-section.mjs";
+import { linkPolymorphicWasm, readPolymorphicWasmPlan } from "../../backends/wasm/src/polymorphic.mjs";
+import { adaptPolymorphicInput, restorePolymorphicOutput } from "../../codecs/runtime/polymorphic-wire.mjs";
+import { checkCarrierInterface, planPolymorphicRelation } from "../../objects/polymorphic.mjs";
 import { validateModule } from "../validator.mjs";
 import { specializeKTVM } from "../specialize.mjs";
 import { optimizeKTVM } from "../optimize/index.mjs";
@@ -137,6 +140,8 @@ export async function instantiateKTVMWasm(input, { quota = null } = {}) {
   const wasm = input.wasmBytes ?? input;
   const module = wasm instanceof WebAssembly.Module ? wasm : await WebAssembly.compile(wasm);
   const artifact = input.wasmBytes ? input : readArtifactMetadata(module);
+  const plan = readPolymorphicWasmPlan(module);
+  if (plan) checkCarrierInterface(plan, artifact.inPlist, artifact.outPlist);
   const instance = await WebAssembly.instantiate(module);
   const exports = instance.exports;
   const {
@@ -213,7 +218,7 @@ export async function instantiateKTVMWasm(input, { quota = null } = {}) {
    * Fast path: exact header prefix match -> zero JS decode/copy, straight into Wasm!
    * Fallback path: structurally equivalent reordered header -> splitEnvelopedWire!
    */
-  function executeWire(wireBuffer, { decodeValue = false, quota: runQuota = null } = {}) {
+  function executeCarrier(wireBuffer, { decodeValue = false, quota: runQuota = null } = {}) {
     const activeLimits = {
       maxSteps: runQuota?.maxSteps ?? defaultMaxSteps,
       maxNodes: runQuota?.maxNodes ?? defaultMaxNodes,
@@ -314,6 +319,20 @@ export async function instantiateKTVMWasm(input, { quota = null } = {}) {
     throw new Error("kTVM Wasm output exceeded maximum I/O buffer capacity");
   }
 
+  function executeWire(inputWire, options = {}) {
+    if (!plan) return executeCarrier(inputWire, options);
+    const state = adaptPolymorphicInput(plan, inputWire);
+    const result = executeCarrier(state.wire, { ...options, decodeValue: false });
+    if (result.status !== "OK") return result;
+    const wire = restorePolymorphicOutput(plan, state, result.wire);
+    return {
+      ...result,
+      wire,
+      outputPlist: state.outputPattern,
+      value: options.decodeValue ? decodeWire(wire, { eager: true }).value : null
+    };
+  }
+
   return {
     artifact,
     exports,
@@ -332,7 +351,9 @@ export async function compileObjectToKTVMWasm(
   inputPlist,
   { optimize = true, budgetBytes, validate = true, verifyTables = true } = {}
 ) {
-  let compiled = compileKIRToKTVM(obj, relNameOrHash, inputPlist, { validate });
+  const plan = inputPlist == null ? planPolymorphicRelation(obj, relNameOrHash) : null;
+  let compiled = compileKIRToKTVM(obj, relNameOrHash, plan?.inputPattern ?? inputPlist, { validate });
+  if (plan) checkCarrierInterface(plan, compiled.inputPlist, compiled.outputPlist);
   let optStats = null;
   if (optimize) {
     const opt = optimizeKTVM(compiled.module, {
@@ -350,6 +371,7 @@ export async function compileObjectToKTVMWasm(
   });
   return {
     ...wasmArtifact,
+    wasmBytes: plan ? linkPolymorphicWasm(wasmArtifact.wasmBytes, plan) : wasmArtifact.wasmBytes,
     ktvmModule: compiled.module,
     optStats
   };
