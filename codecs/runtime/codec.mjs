@@ -470,7 +470,7 @@ function intersectPropertyListPatterns(left, right) {
   return patternToPropertyList(exportPatternGraph(compressed.typePatternGraph, compressed.remapping[root]));
 }
 
-function refinePatternForValue(pattern, value) {
+function refinePatternForValue(pattern, value, { preserveOpenProducts = false } = {}) {
   const base = normalizePattern(pattern);
   const occurrences = new Map();
   const extraEdges = new Map();
@@ -644,7 +644,7 @@ function refinePatternForValue(pattern, value) {
     }
 
     if (baseNode.kind === NODE_KIND.CLOSED_PRODUCT || baseNode.kind === NODE_KIND.OPEN_PRODUCT) {
-      result.kind = NODE_KIND.CLOSED_PRODUCT;
+      if (!preserveOpenProducts) result.kind = NODE_KIND.CLOSED_PRODUCT;
       const values = occurrences.get(patternNodeId) || [];
       const explicit = new Map(baseNode.edges.map((edge) => [edge.label, edge.target]));
       let labels = [...explicit.keys()].sort();

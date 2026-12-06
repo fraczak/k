@@ -7,6 +7,9 @@ import k from "./index.mjs";
 import { DEFAULT_REPL_ENGINE, resolveEngine } from "./repl-engines.mjs";
 import { isClosedPlist } from "./ktvm/schema.mjs";
 import { splitWireHeaderOnly } from "./ktvm/wire.mjs";
+import { KTVMSchemaError } from "./ktvm/ast.mjs";
+import { UnsupportedPolymorphicRelationError } from "./codecs/runtime/polymorphic-wire.mjs";
+import { relationBoundaryPropertyList, resolveRelation } from "./kir.mjs";
 import {
   decodeWire,
   encodeToWire
@@ -15,11 +18,14 @@ import {
   compileLibrary,
   compileObject,
   decodeObject,
+  hydrateObject,
+  isHydratedObject,
   objectToFunction,
   loadLibrary
 } from "./object.mjs";
 
 const ENGINES = ["js-interpreter", "uvm-wasm", "uvm-native"];
+const UNDEFINED_RESULT = "k expression evaluated to undefined; cannot encode undefined output value";
 
 function helpText() {
   const prog = argv[1] || "k.mjs";
@@ -117,9 +123,7 @@ function parseArguments(args) {
 
 function executeInterpreter(executable, inputWire) {
   const result = executable(decodeWire(inputWire).value);
-  if (result === undefined) {
-    throw new Error("k expression evaluated to undefined; cannot encode undefined output value");
-  }
+  if (result === undefined) throw new Error(UNDEFINED_RESULT);
   return encodeToWire(result, result.pattern);
 }
 
@@ -132,6 +136,31 @@ async function executeUVM(object, inputWire, inputPattern, target) {
   } finally {
     await runner.close();
   }
+}
+
+async function executeWire(executable, inputWire, target, explicitEngine) {
+  const { plist, rawPlist } = splitWireHeaderOnly(inputWire);
+  const object = isHydratedObject(executable) ? executable : hydrateObject(executable);
+  const { rel } = resolveRelation(object);
+  const closedInput = isClosedPlist(rawPlist);
+  const interpreter = () => executeInterpreter(objectToFunction(object), inputWire);
+  if (!closedInput || !isClosedPlist(relationBoundaryPropertyList(rel))) {
+    try {
+      const wire = await executeUVM(object, inputWire, null, target);
+      if (wire !== null) return wire;
+      throw new Error(explicitEngine ? "k expression failed in UVM (undefined result)" : UNDEFINED_RESULT);
+    } catch (error) {
+      if (!(error instanceof UnsupportedPolymorphicRelationError || error instanceof KTVMSchemaError)) throw error;
+      if (!closedInput) {
+        if (explicitEngine) throw error;
+        return interpreter();
+      }
+    }
+  }
+  const wire = await executeUVM(object, inputWire, plist, target);
+  if (wire !== null) return wire;
+  if (!explicitEngine) return interpreter();
+  throw new Error("k expression failed in UVM (undefined result)");
 }
 
 async function main(args) {
@@ -170,20 +199,8 @@ async function main(args) {
   if (engine === "js-interpreter") {
     stdout.write(executeInterpreter(executable, inputWire));
   } else {
-    const { plist } = splitWireHeaderOnly(inputWire);
-    if (!explicitEngine && !isClosedPlist(plist)) {
-      stdout.write(executeInterpreter(objectToFunction(executable), inputWire));
-    } else {
-      const target = engine === "uvm-native" ? "llvm" : "wasm";
-      const wire = await executeUVM(executable, inputWire, plist, target);
-      if (wire !== null) {
-        stdout.write(wire);
-      } else if (!explicitEngine) {
-        stdout.write(executeInterpreter(objectToFunction(executable), inputWire));
-      } else {
-        throw new Error("k expression failed in UVM (undefined result)");
-      }
-    }
+    const target = engine === "uvm-native" ? "llvm" : "wasm";
+    stdout.write(await executeWire(executable, inputWire, target, explicitEngine));
   }
 }
 

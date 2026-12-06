@@ -4,6 +4,8 @@ import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { decodeWire } from "../codecs/runtime/prefix-codec.mjs";
+import { PRESENCE_RELATION, presenceFixtures } from "./helpers/polymorphic-presence.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(__dirname, "..");
@@ -891,6 +893,54 @@ if (chromiumBin) {
     assert.equal(uvmCheck.protocol, "file:");
     assert.match(uvmCheck.output[0], /int\.mjs: 11/, JSON.stringify(uvmCheck));
     assert.match(uvmCheck.output[1], /int\.mjs: 12/, JSON.stringify(uvmCheck));
+
+    const fixtures = presenceFixtures();
+    const schema = (wire) => decodeWire(wire, { eager: true }).pattern;
+    const engines = ["uvm-wasm", "kvm-wasm", "ktvm-wasm"];
+    const names = ["missing", "present", "missing"];
+    const presenceChecks = await evaluateAsync(`(async () => {
+      const state = window.kRepl.getState();
+      const unit = window.Value.product({});
+      const inputs = {
+        missing: window.Value.product({ y: unit }, ${JSON.stringify(schema(fixtures.missing))}),
+        present: window.Value.product({ x: window.Value.variant("red", unit) },
+          ${JSON.stringify(schema(fixtures.present))}),
+        closedMissing: window.Value.product({ y: unit }, ${JSON.stringify(schema(fixtures.closedMissing))})
+      };
+      window.kRepl.registerCodec(state, { parse: (name) => inputs[name] }, "presence.mjs");
+      await window.kRepl.executeCommand(${JSON.stringify("lookupPresence = " + PRESENCE_RELATION + ";")});
+      const checks = [];
+      const errors = () => Array.from(document.querySelectorAll(".entry-line.line-error"));
+      for (const engine of ${JSON.stringify(engines)}) {
+        await window.kRepl.executeCommand(":engine " + engine);
+        const results = [];
+        for (const name of ${JSON.stringify(names)}) {
+          await window.kRepl.executeCommand(":input presence.mjs " + name);
+          await window.kRepl.executeCommand("lookupPresence");
+          results.push({
+            engine: state.lastTiming?.engine, compileMs: state.lastTiming?.backendCompileMs,
+            tag: state.value.tag, pattern: state.value.pattern
+          });
+        }
+        await window.kRepl.executeCommand(":input presence.mjs closedMissing");
+        const errorCount = errors().length;
+        await window.kRepl.executeCommand("lookupPresence");
+        checks.push({ results, errors: errors().slice(errorCount).map((line) => line.textContent) });
+      }
+      return checks;
+    })()`);
+    for (const [engineIndex, engine] of engines.entries()) {
+      const { results, errors } = presenceChecks[engineIndex];
+      assert.deepEqual(results.map(({ tag }) => tag), ["missing", "found", "missing"]);
+      for (const [index, name] of names.entries()) {
+        const result = results[index];
+        assert.equal(result.engine, engine);
+        assert.deepEqual(result.pattern, schema(fixtures.expected(fixtures[name])));
+        if (index === 0) assert.ok(result.compileMs > 0);
+        else assert.equal(result.compileMs, 0);
+      }
+      assert.match(errors.join("\n"), /contradicts the relation contract/);
+    }
 
     ws.close();
     console.log("   Browser execution verified successfully!");

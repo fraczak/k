@@ -16,7 +16,7 @@ import { promisify } from "node:util";
 
 import { linkPolymorphicWasm } from "../backends/wasm/src/polymorphic.mjs";
 import { PersistentExecutable } from "../harness/persistent.mjs";
-import { generateUVMC, normalizeKObject } from "./compile-c.mjs";
+import { generateUVMC, generateUVMWasmC, normalizeKObject } from "./compile-c.mjs";
 import { adaptPolymorphicInput, restorePolymorphicOutput } from "../codecs/runtime/polymorphic-wire.mjs";
 import { planPolymorphicRelation } from "../objects/polymorphic.mjs";
 import { compileWithBundledToolchain } from "./wasm-toolchain.mjs";
@@ -86,22 +86,12 @@ export async function compileUVMWasm(
   inputPattern,
   { clangOpt = "-O3", ...options } = {}
 ) {
-  if (inputPattern == null) {
-    const object = normalizeKObject(sourceOrObject);
-    const plan = planPolymorphicRelation(object, options.relation);
-    const { wasmBytes, compiledStats } = await compileUVMWasm(plan.carrierObject, plan.inputPattern, {
-      clangOpt, ...options,
-      relation: plan.relation,
-      expectedOutputPattern: plan.outputPattern
-    });
-    return {
-      compiledStats,
-      wasmBytes: linkPolymorphicWasm(wasmBytes, plan)
-    };
-  }
-  const generated = generateUVMC(sourceOrObject, inputPattern, options);
+  const generated = generateUVMWasmC(sourceOrObject, inputPattern, options);
   const wasmBytes = await compileWithBundledToolchain(generated.cSource, UVM_WASM_LINKER_FLAGS, clangOpt);
-  return { wasmBytes, compiledStats: generated.stats };
+  return {
+    wasmBytes: generated.plan ? linkPolymorphicWasm(wasmBytes, generated.plan) : wasmBytes,
+    compiledStats: generated.stats
+  };
 }
 
 export async function compileUVMTarget(

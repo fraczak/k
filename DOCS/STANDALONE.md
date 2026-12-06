@@ -57,6 +57,10 @@ node uvm/bin/uvm-compile.mjs --target=wasm \
 
 ## Reuse a compiled relation across input schemas
 
+The `k` command uses the polymorphic UVM adapter for open envelopes and
+polymorphic relations. Concrete specialization remains available when the
+input envelope is closed.
+
 The Wasm compilers for kVM, kTVM, and UVM can compile a closed kernel over
 handles and embed the original polymorphic contract in the module.
 `k-wasm-run` loads the contract and adapts each input frame. Compilation

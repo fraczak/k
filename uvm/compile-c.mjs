@@ -1,8 +1,10 @@
-import { compileObjectBuffer, decodeObject } from "../object.mjs";
+import { compileObjectBuffer, decodeObject, hydrateObject, isHydratedObject } from "../object.mjs";
 import { patternToPropertyList } from "../codecs/runtime/pattern-json.mjs";
+import { UnsupportedPolymorphicRelationError } from "../codecs/runtime/polymorphic-wire.mjs";
 import { compileObjectToKTVM } from "../ktvm/lower-kir.mjs";
 import { optimizeKTVM } from "../ktvm/optimize/index.mjs";
 import { schemasEquivalent } from "../ktvm/schema.mjs";
+import { planPolymorphicRelation } from "../objects/polymorphic.mjs";
 import { compileMonoModuleToUVMC } from "./codegen-c.mjs";
 
 export function normalizeInputPlist(inputPattern) {
@@ -28,7 +30,7 @@ export function normalizeKObject(sourceOrObject) {
     return decodeObject(sourceOrObject);
   }
   if (sourceOrObject && sourceOrObject.format === "k-object") {
-    return sourceOrObject;
+    return isHydratedObject(sourceOrObject) ? sourceOrObject : hydrateObject(sourceOrObject);
   }
   throw new TypeError("UVM expected K source string, .ko Buffer, or decoded k-object");
 }
@@ -53,7 +55,9 @@ export function generateUVMC(
 
   const lowered = compileObjectToKTVM(kObj, entryRel, inPlist, { validate });
   if (expectedOutputPattern && !schemasEquivalent(lowered.outputPlist, 0, expectedOutputPattern, 0)) {
-    throw new TypeError("UVM handle compilation inferred an output that differs from the closed adapter plan");
+    throw new UnsupportedPolymorphicRelationError(
+      "UVM handle compilation inferred an output that differs from the closed adapter plan"
+    );
   }
   let opt;
   try {
@@ -83,4 +87,16 @@ export function generateUVMC(
     verifyTables: false, // already verified by optimizeKTVM above
     runtimeHeader
   });
+}
+
+export function generateUVMWasmC(sourceOrObject, inputPattern, options = {}) {
+  if (inputPattern != null) return generateUVMC(sourceOrObject, inputPattern, options);
+  const object = normalizeKObject(sourceOrObject);
+  const plan = planPolymorphicRelation(object, options.relation);
+  const generated = generateUVMC(plan.carrierObject, plan.inputPattern, {
+    ...options,
+    relation: plan.relation,
+    expectedOutputPattern: plan.outputPattern
+  });
+  return { ...generated, plan };
 }

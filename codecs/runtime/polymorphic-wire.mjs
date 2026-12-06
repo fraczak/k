@@ -200,7 +200,9 @@ export function adaptPolymorphicInput(plan, input) {
   try {
     bound = intersectPropertyListPatterns(plan.contract, jointInput(cursor.rawPlist));
   } catch (cause) {
-    throw new PolymorphicSchemaError(`Input envelope contradicts the relation contract: ${cause.message}`, { cause });
+    throw new PolymorphicSchemaError(
+      `Type Error: Input envelope contradicts the relation contract: ${cause.message}`, { cause }
+    );
   }
   const outputPattern = subPlist(bound, bound[0][1][1][1]);
   const handles = [];
@@ -256,7 +258,9 @@ export function adaptPolymorphicInput(plan, input) {
         const missing = edges.filter(([label]) => !sourceLabels.has(label));
         const openEnvelope = cursor.rawPlist[source][0] === "open-product";
         if (missing.some(([label]) => !openEnvelope || !plan.presenceLabels.has(label))) {
-          throw new TypeError("The handle adapter cannot represent a missing input product field");
+          throw new UnsupportedPolymorphicRelationError(
+            "The handle adapter cannot represent a missing input product field"
+          );
         }
         const carriesRow = plan.carrier[task.contract][1].some(([label]) => label === ROW_LABEL);
         const row = carriesRow ? new Map() : null;

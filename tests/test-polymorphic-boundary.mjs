@@ -14,12 +14,11 @@ import {
 } from "../backends/wasm/src/wasm.mjs";
 import { buildPolymorphicPlan, PolymorphicSchemaError } from "../codecs/runtime/polymorphic-wire.mjs";
 import { relationBoundaryPropertyList } from "../kir.mjs";
-import { BitDeque } from "../ktvm/bit-deque.mjs";
-import { frameEnvelopedWire } from "../ktvm/wire.mjs";
 import { compileObjectToKTVMWasm, instantiateKTVMWasm } from "../ktvm/wasm/index.mjs";
 import { objectToFunction } from "../object.mjs";
 import { compileUVMTarget, compileUVMWasm, normalizeKObject } from "../uvm/index.mjs";
 import { instantiateUVMWasm } from "../uvm/wasm.mjs";
+import { PRESENCE_RELATION, presenceFixtures } from "./helpers/polymorphic-presence.mjs";
 
 const unit = Value.product({});
 const unitNode = ["closed-product", []];
@@ -86,24 +85,8 @@ async function assertWire(runner, input, expected) {
 }
 
 async function testBoundary(engine, target) {
-  const missingPattern = [["open-product", [["y", 1]]], unitNode];
-  const payload = new BitDeque(-1);
-  let missing;
-  let openEmpty;
-  try {
-    // Encoding a product value through encodeToWire would close its header.
-    missing = Buffer.from(frameEnvelopedWire(missingPattern, payload));
-    openEmpty = Buffer.from(frameEnvelopedWire([["open-product", []]], payload));
-  } finally {
-    payload.release();
-  }
-  const present = encodeToWire(Value.product({ x: variant("red") }), [
-    ["closed-product", [["x", 1]]], color(2), unitNode
-  ]);
-  const closedMissing = encodeToWire(Value.product({ y: unit }), [
-    ["closed-product", [["y", 1]]], unitNode
-  ]);
-  await withRunner(engine, target, "< .x |found, {} |missing >", async (runner, reference) => {
+  const { missing, openEmpty, present, closedMissing } = presenceFixtures();
+  await withRunner(engine, target, PRESENCE_RELATION, async (runner, reference) => {
     for (const input of [missing, present, missing]) {
       const value = reference(decodeWire(input, { eager: true }).value);
       await assertWire(runner, input, encodeToWire(value, value.pattern));
@@ -296,6 +279,19 @@ try {
       assert.deepEqual(cli("backends/wasm/bin/k-wasm-run.mjs", [wasm], wire), expected);
       assert.deepEqual(cli("backends/bin/k-native-run.mjs", [native], wire), expected);
     }
+  }
+
+  const fixtures = presenceFixtures();
+  for (const flags of [[], ["--engine=uvm-wasm"], ["--engine=uvm-native"]]) {
+    const args = [...flags, PRESENCE_RELATION];
+    for (const name of ["missing", "openEmpty", "present"]) {
+      const input = fixtures[name];
+      assert.deepEqual(cli("k.mjs", args, input), fixtures.expected(input), `${flags[0] ?? "default"}: ${name}`);
+    }
+    const rejected = spawnSync(process.execPath, ["k.mjs", ...args], { cwd: root, input: fixtures.closedMissing });
+    assert.equal(rejected.status, 1);
+    assert.equal(rejected.stdout.length, 0);
+    assert.match(rejected.stderr.toString(), /missing required field 'x'|contradicts the relation contract/);
   }
 
   const native = join(scratch, "uvm");

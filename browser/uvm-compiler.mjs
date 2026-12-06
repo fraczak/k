@@ -1,5 +1,6 @@
 import runtimeHeader from "../uvm/runtime/uvm_runtime.h";
-import { generateUVMC } from "../uvm/compile-c.mjs";
+import { linkPolymorphicWasm } from "../backends/wasm/src/polymorphic.mjs";
+import { generateUVMWasmC } from "../uvm/compile-c.mjs";
 import { instantiateUVMWasm, UVM_WASM_LINKER_FLAGS } from "../uvm/wasm.mjs";
 
 let worker;
@@ -31,12 +32,12 @@ function startCompilerWorker() {
 }
 
 export async function compileUVMTarget(object, inputPattern) {
-  const { cSource } = generateUVMC(object, inputPattern, { runtimeHeader });
+  const { cSource, plan } = generateUVMWasmC(object, inputPattern, { runtimeHeader });
   const toolchain = worker ? undefined : startCompilerWorker();
   const wasmBytes = await new Promise((resolve, reject) => {
     const id = nextId++;
     pending.set(id, { resolve, reject });
     worker.postMessage({ id, cSource, toolchain, linkerFlags: UVM_WASM_LINKER_FLAGS });
   });
-  return instantiateUVMWasm(wasmBytes);
+  return instantiateUVMWasm(plan ? linkPolymorphicWasm(wasmBytes, plan) : wasmBytes);
 }

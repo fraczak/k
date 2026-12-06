@@ -20,6 +20,12 @@ Evaluated values print in native k notation followed by the carried envelope.
 Loaded codecs add external renderings when they recognize the value. Timing
 shows compilation and execution costs for the selected engine.
 
+The terminal and web REPLs reuse compiled polymorphic relations within a
+session. When a compatible input envelope changes, the selected Wasm
+engine binds the new schema and runs the same kernel. A projection of an
+absent field in an open input can fail into the next ordered alternative.
+An incompatible closed schema raises a type error.
+
 ## Commands
 
 | Command | Purpose |

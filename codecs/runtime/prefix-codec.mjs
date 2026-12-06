@@ -331,7 +331,7 @@ function isClosedPropertyList(propertyList) {
   return true;
 }
 
-function preparePatternAndValue(value, propertyList) {
+function preparePatternAndValue(value, propertyList, options) {
   const valuePattern = propertyList || value.pattern;
   if (valuePattern && isClosedPropertyList(valuePattern)) {
     const basePattern = propertyListToPattern(valuePattern);
@@ -348,7 +348,7 @@ function preparePatternAndValue(value, propertyList) {
   const coercedValue = valuePattern
     ? coerceValueForPattern(basePattern, value)
     : value;
-  const refinedPattern = refinePatternForValue(basePattern, coercedValue);
+  const refinedPattern = refinePatternForValue(basePattern, coercedValue, options);
   return {
     coercedValue,
     refinedPattern,
@@ -542,8 +542,8 @@ function patternFromKValue(value) {
   return propertyList;
 }
 
-function encodeToWire(value, propertyList) {
-  const { coercedValue, refinedPattern, propertyList: encodedPattern } = preparePatternAndValue(value, propertyList);
+function encodeToWire(value, propertyList, options) {
+  const { coercedValue, refinedPattern, propertyList: encodedPattern } = preparePatternAndValue(value, propertyList, options);
   const writer = new BitWriter();
   encodeNode(writer, patternToKValue(encodedPattern), CORE_PATTERN_PATTERN, 0);
   encodeNode(writer, coercedValue, refinedPattern, 0);

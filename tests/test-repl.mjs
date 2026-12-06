@@ -21,6 +21,8 @@ import {
 } from "../repl.mjs";
 import { decodeObject, objectToFunction } from "../object.mjs";
 import { Value } from "../Value.mjs";
+import { decodeWire, encodeToWire } from "../codecs/runtime/prefix-codec.mjs";
+import { PRESENCE_RELATION, presenceFixtures } from "./helpers/polymorphic-presence.mjs";
 
 const state = createState();
 
@@ -626,6 +628,33 @@ assert.match(output[1], /\(ktvm-wasm\)/);
   await evaluateInput(":input int.mjs 10", state);
   output = await evaluateInput("inc", state);
   assert.match(output[0], /int\.mjs: 11/);
+}
+
+// Load two schemas into the same session and reuse the compiled relation.
+{
+  const fixtures = presenceFixtures();
+  for (const engine of ["uvm-wasm", "kvm-wasm", "ktvm-wasm"]) {
+    const presenceState = createState({ engine });
+    registerCodec(presenceState, {
+      parse(name) { return decodeWire(fixtures[name], { eager: true }).value; }
+    }, "presence.mjs");
+    await evaluateInput(`lookup = ${PRESENCE_RELATION};`, presenceState);
+    for (const [index, name] of ["missing", "present", "missing"].entries()) {
+      await evaluateInput(`:input presence.mjs ${name}`, presenceState);
+      await evaluateInput("lookup", presenceState);
+      assert.equal(presenceState.lastTiming.engine, engine);
+      assert.deepEqual(encodeToWire(presenceState.value), fixtures.expected(fixtures[name]));
+      if (index === 0) assert.ok(presenceState.lastTiming.backendCompileMs > 0);
+      else assert.equal(presenceState.lastTiming.backendCompileMs, 0);
+    }
+    await evaluateInput(":input presence.mjs closedMissing", presenceState);
+    await assert.rejects(() => evaluateInput("lookup", presenceState), /contradicts the relation contract/);
+
+    await evaluateInput("lookup = {} |updated;", presenceState);
+    await evaluateInput(":input presence.mjs missing", presenceState);
+    await evaluateInput("lookup", presenceState);
+    assert.equal(presenceState.value.tag, "updated");
+  }
 }
 
 // Verify open product projection in wasm engine

@@ -9,10 +9,12 @@ import { argv, exit, stdin, stdout } from "node:process";
 
 import { annotate, parse } from "./index.mjs";
 import run, { constrainWithPattern, run_rel } from "./run.mjs";
-import { compileWasmArtifactFromObject, instantiateWasmArtifact } from "./backends/wasm/src/wasm.mjs";
+import {
+  compilePolymorphicKVMWasm, compileWasmArtifactFromObject, instantiateWasmArtifact, KVMWasmRelationFailure
+} from "./backends/wasm/src/wasm.mjs";
 import { compileObjectToKTVMWasm, instantiateKTVMWasm } from "./ktvm/wasm/index.mjs";
 import { KTVMSchemaError } from "./ktvm/ast.mjs";
-import { relationPatternPropertyList, specializeObjectRelations } from "./kir.mjs";
+import { relationBoundaryPropertyList, relationPatternPropertyList, specializeObjectRelations } from "./kir.mjs";
 import { compareLabels, isClosedPlist } from "./ktvm/schema.mjs";
 import { decodeEnvelopedWireToValue, encodeValueToEnvelopedWire } from "./ktvm/wire.mjs";
 import {
@@ -20,6 +22,8 @@ import {
   resolveEngine
 } from "./repl-engines.mjs";
 import { exportPatternGraph } from "./codecs/runtime/codec.mjs";
+import { encodeToWire } from "./codecs/runtime/prefix-codec.mjs";
+import { UnsupportedPolymorphicRelationError } from "./codecs/runtime/polymorphic-wire.mjs";
 import { patternToPropertyList } from "./codecs/runtime/pattern-json.mjs";
 import codes from "./codes.mjs";
 import { Value, isProduct, isVariant, withPattern } from "./Value.mjs";
@@ -42,6 +46,7 @@ import {
   resolvePatternCanonicalInfo as canonicalPatternInfo
 } from "./canonical-pattern.mjs";
 import {
+  buildRelTypeDerivations,
   compileObject,
   compileLibrary,
   decodeLibrary,
@@ -82,6 +87,12 @@ const CODEC_COMMAND_NAMES = ["load", "unload", "list"];
 const PATH_COMMANDS = new Set(["klib", "ko", "load"]);
 const INPUT_TYPE_NAME = "__input__";
 const initialCodes = codes.dump();
+const MAX_POLYMORPHIC_RUNNERS = 8;
+const KTVM_REPL_QUOTA = {
+  maxSteps: 1_000_000_000,
+  maxNodes: 2_000_000,
+  maxBitDequeBytes: 256 * 1024 * 1024
+};
 
 function formatDuration(ms) {
   if (ms < 1000) {
@@ -112,6 +123,7 @@ function createState(options = {}) {
     codecs: {},
     loadedFiles: new Set(),
     pendingInput: null,
+    polymorphicRunners: new Map(),
     meta: {},
     value: emptyValue(),
     lastResult: null,
@@ -1550,6 +1562,83 @@ function expressionObject(annotated, state) {
   };
 }
 
+async function compilePolymorphicReplRunner(annotated, state) {
+  const object = expressionObject(annotated, state);
+  // The reusable carrier requires convergence of the original relation.
+  // Concrete specialization computes its own derivation for the current schema.
+  const derivations = buildRelTypeDerivations(object.rels, object.compileStats);
+  object.rels = Object.fromEntries(Object.entries(object.rels).map(([name, relation]) => [
+    name, { ...relation, typeDerivation: derivations[name] }
+  ]));
+  switch (state.engine) {
+    case "uvm-wasm": {
+      const { compileUVMTarget } = await import("./uvm/index.mjs");
+      const runner = await compileUVMTarget(object, null, { target: "wasm" });
+      return async (wire) => (await runner.execute(wire)).wire;
+    }
+    case "ktvm-wasm": {
+      const artifact = await compileObjectToKTVMWasm(object, object.main, null);
+      const runner = await instantiateKTVMWasm(artifact, { quota: KTVM_REPL_QUOTA });
+      return (wire) => runner.executeWire(wire).wire;
+    }
+    case "kvm-wasm": {
+      const artifact = await compilePolymorphicKVMWasm(object);
+      const runner = await instantiateWasmArtifact(artifact);
+      return (wire) => {
+        try {
+          return runner.execute(wire);
+        } catch (error) {
+          if (error instanceof KVMWasmRelationFailure) return null;
+          throw error;
+        }
+      };
+    }
+  }
+}
+
+async function executeExpressionWithPolymorphicWasm(annotated, state) {
+  const main = annotated.rels.__main__;
+  const relationId = annotated.relAlias.__main__;
+  const input = state.value ?? emptyValue();
+  if (!main || !relationId) return null;
+  const contract = relationBoundaryPropertyList(main);
+  if (isClosedPlist(input.pattern) && isClosedPlist(contract)) return null;
+  // The original input envelope is part of the request. Binding it in
+  // expressionInput would add fields before the wire adapter sees the value.
+  const inputWire = encodeToWire(input, input.pattern, { preserveOpenProducts: true });
+  const key = JSON.stringify([state.engine, relationId, contract]);
+  const cache = state.polymorphicRunners;
+  const cached = cache.get(key);
+  const compileStart = performance.now();
+  const pending = cached ?? compilePolymorphicReplRunner(annotated, state);
+  cache.delete(key);
+  cache.set(key, pending);
+  if (cache.size > MAX_POLYMORPHIC_RUNNERS) cache.delete(cache.keys().next().value);
+
+  let execute;
+  try {
+    execute = await pending;
+  } catch (error) {
+    if (cache.get(key) === pending) cache.delete(key);
+    if (error instanceof UnsupportedPolymorphicRelationError || error instanceof KTVMSchemaError) return null;
+    throw error;
+  }
+  const executeStart = performance.now();
+  const backendCompileMs = cached ? 0 : executeStart - compileStart;
+  let outputWire;
+  try {
+    outputWire = await execute(inputWire);
+  } catch (error) {
+    if (error instanceof UnsupportedPolymorphicRelationError) return null;
+    throw error;
+  }
+  return {
+    result: outputWire == null ? undefined : decodeEnvelopedWireToValue(outputWire).value,
+    backendCompileMs,
+    executeMs: performance.now() - executeStart
+  };
+}
+
 async function executeExpressionWithKVMWasm(annotated, state) {
   const mainRel = annotated.rels.__main__;
   if (!mainRel) return { result: undefined, backendCompileMs: 0, executeMs: 0 };
@@ -1614,13 +1703,7 @@ async function executeExpressionWithKTVM(annotated, state) {
     validate: true,
     verifyTables: true
   });
-  const runner = await instantiateKTVMWasm(artifact, {
-    quota: {
-      maxSteps: 1_000_000_000,
-      maxNodes: 2_000_000,
-      maxBitDequeBytes: 256 * 1024 * 1024
-    }
-  });
+  const runner = await instantiateKTVMWasm(artifact, { quota: KTVM_REPL_QUOTA });
   const backendCompileMs = performance.now() - backendCompileStart;
 
   const inputWire = encodeValueToEnvelopedWire(inputValue, inputPlist);
@@ -1726,12 +1809,17 @@ async function runSnippet(input, state, options = {}) {
   try {
     if (state.engine === "js-interpreter") {
       execRes = executeExpressionWithJs(annotated, state);
-    } else if (state.engine === "ktvm-wasm") {
-      execRes = await executeExpressionWithKTVM(annotated, state);
-    } else if (state.engine === "uvm-wasm") {
-      execRes = await executeExpressionWithUVM(annotated, state);
     } else {
-      execRes = await executeExpressionWithKVMWasm(annotated, state);
+      execRes = await executeExpressionWithPolymorphicWasm(annotated, state);
+      if (!execRes) {
+        if (state.engine === "ktvm-wasm") {
+          execRes = await executeExpressionWithKTVM(annotated, state);
+        } else if (state.engine === "uvm-wasm") {
+          execRes = await executeExpressionWithUVM(annotated, state);
+        } else {
+          execRes = await executeExpressionWithKVMWasm(annotated, state);
+        }
+      }
     }
   } catch (error) {
     throw remapError(error, lineOffset);

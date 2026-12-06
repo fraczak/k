@@ -1080,6 +1080,7 @@ function extractAliasesFromObjectBuffer(buffer) {
 }
 
 export {
+  buildRelTypeDerivations,
   compileObject,
   compileObjectBuffer,
   compileLibrary,
@@ -1089,6 +1090,7 @@ export {
   decodeObject,
   decodeLibrary,
   hydrateObject,
+  isHydratedObject,
   loadLibrary,
   runObject,
   runConvergedObject,
