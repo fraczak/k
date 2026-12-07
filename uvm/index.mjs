@@ -8,6 +8,7 @@
  */
 
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,19 +16,66 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import { linkPolymorphicWasm } from "../backends/wasm/src/polymorphic.mjs";
+import { appendCustomSection } from "../backends/wasm/src/custom-section.mjs";
 import { PersistentExecutable } from "../harness/persistent.mjs";
 import { generateUVMC, generateUVMWasmC, normalizeKObject } from "./compile-c.mjs";
 import { adaptPolymorphicInput, restorePolymorphicOutput } from "../codecs/runtime/polymorphic-wire.mjs";
 import { planPolymorphicRelation } from "../objects/polymorphic.mjs";
 import { compileWithBundledToolchain } from "./wasm-toolchain.mjs";
-import { decodeExecutionOutcome, instantiateUVMWasm, STAT_EXPORTS, UVM_WASM_LINKER_FLAGS } from "./wasm.mjs";
+import { decodeExecutionOutcome, instantiateUVMWasm, STAT_EXPORTS, UVM_WASM_LINKER_FLAGS, UVM_WASM_PROVIDER_FLAGS } from "./wasm.mjs";
+import { WIRE_PROVIDER_SECTION, normalizeWireProviderPolicy } from "./wire-providers.mjs";
+import { LIVE_MANIFEST_SECTION } from "./live-layout.mjs";
+import { generateUVMLiveC } from "./live-codegen.mjs";
+import { generateUVMLivePolymorphicC } from "./live-polymorphic-compile.mjs";
+import { UVM_LIVE_LINKER_FLAGS } from "./live-wasm.mjs";
 
 export { generateUVMC, normalizeInputPlist, normalizeKObject } from "./compile-c.mjs";
+export { generateUVMLiveC };
+export { generateUVMLivePolymorphicC };
+export { createUVMLiveSession } from "./live-session.mjs";
+export { instantiateUVMLiveWasm } from "./live-wasm.mjs";
+export { bindUVMLivePolymorphic, instantiateUVMLivePolymorphicWasm } from "./live-polymorphic.mjs";
+
+async function compileLiveCToWasm({ cSource, manifest }, clangOpt) {
+  const compiled = await compileWithBundledToolchain(cSource, UVM_LIVE_LINKER_FLAGS, clangOpt);
+  return {
+    manifest,
+    wasmBytes: appendCustomSection(compiled, LIVE_MANIFEST_SECTION, JSON.stringify(manifest))
+  };
+}
+
+export function compileUVMLiveWasm(source, input, { clangOpt = "-O3", ...options } = {}) {
+  return compileLiveCToWasm(generateUVMLiveC(source, input, options), clangOpt);
+}
+
+export async function compileUVMLivePolymorphicWasm(source, { clangOpt = "-O3", ...options } = {}) {
+  const generated = generateUVMLivePolymorphicC(source, options);
+  const { wasmBytes, manifest } = await compileLiveCToWasm(generated, clangOpt);
+  return { wasmBytes: linkPolymorphicWasm(wasmBytes, generated.plan), manifest };
+}
 
 const execFileAsync = promisify(execFile);
 const runtimeDir = fileURLToPath(new URL("./runtime", import.meta.url));
 
 const SERVER_HEADER_BYTES = (1 + STAT_EXPORTS.length) * 4;
+const MAX_CACHED_HOSTED_WASM = 8;
+const hostedWasmCache = new Map();
+
+async function compileHostedWasm(key, build) {
+  let pending = hostedWasmCache.get(key);
+  if (!pending) pending = build();
+  hostedWasmCache.delete(key);
+  hostedWasmCache.set(key, pending);
+  if (hostedWasmCache.size > MAX_CACHED_HOSTED_WASM) {
+    hostedWasmCache.delete(hostedWasmCache.keys().next().value);
+  }
+  try {
+    return Buffer.from(await pending);
+  } catch (error) {
+    if (hostedWasmCache.get(key) === pending) hostedWasmCache.delete(key);
+    throw error;
+  }
+}
 
 async function compileNativeC(
   cSource,
@@ -67,6 +115,9 @@ export async function compileUVMExecutable(
     ...options
   } = {}
 ) {
+  if (normalizeWireProviderPolicy(options.wireProviderHashes).length) {
+    throw new TypeError("UVM native wire providers use the generated C embedding API");
+  }
   const generated = generateUVMC(sourceOrObject, inputPattern, options);
   const scratch = await mkdtemp(join(tmpdir(), "k-uvm-exe-"));
   try {
@@ -87,10 +138,24 @@ export async function compileUVMWasm(
   { clangOpt = "-O3", ...options } = {}
 ) {
   const generated = generateUVMWasmC(sourceOrObject, inputPattern, options);
-  const wasmBytes = await compileWithBundledToolchain(generated.cSource, UVM_WASM_LINKER_FLAGS, clangOpt);
+  const flags = generated.providerManifest
+    ? [...UVM_WASM_LINKER_FLAGS, ...UVM_WASM_PROVIDER_FLAGS] : UVM_WASM_LINKER_FLAGS;
+  const policy = normalizeWireProviderPolicy(options.wireProviderHashes);
+  const artifactCacheKey = policy.length ? createHash("sha256")
+    .update(JSON.stringify([policy, generated.providerManifest, flags, clangOpt]))
+    .update("\0")
+    .update(generated.cSource)
+    .digest("hex") : null;
+  const build = () => compileWithBundledToolchain(generated.cSource, flags, clangOpt);
+  let wasmBytes = artifactCacheKey ? await compileHostedWasm(artifactCacheKey, build) : await build();
+  if (generated.providerManifest) {
+    wasmBytes = appendCustomSection(wasmBytes, WIRE_PROVIDER_SECTION, JSON.stringify(generated.providerManifest));
+  }
   return {
     wasmBytes: generated.plan ? linkPolymorphicWasm(wasmBytes, generated.plan) : wasmBytes,
-    compiledStats: generated.stats
+    compiledStats: generated.stats,
+    ...(artifactCacheKey ? { artifactCacheKey } : {}),
+    ...(generated.providerManifest ? { providerManifest: generated.providerManifest } : {})
   };
 }
 
@@ -101,6 +166,8 @@ export async function compileUVMTarget(
     target = "llvm",
     clang = process.env.CLANG || process.env.CC || "clang",
     clangOpt = "-O3",
+    providers = [],
+    capabilities = [],
     ...options
   } = {}
 ) {
@@ -111,7 +178,10 @@ export async function compileUVMTarget(
     const { wasmBytes, compiledStats } = await compileUVMWasm(sourceOrObject, inputPattern, {
       clangOpt, ...options
     });
-    return { compiledStats, ...await instantiateUVMWasm(wasmBytes) };
+    return { compiledStats, ...await instantiateUVMWasm(wasmBytes, { providers, capabilities }) };
+  }
+  if (providers.length || normalizeWireProviderPolicy(options.wireProviderHashes).length) {
+    throw new TypeError("UVM native wire providers use the generated C embedding API");
   }
   if (inputPattern == null) {
     const object = normalizeKObject(sourceOrObject);

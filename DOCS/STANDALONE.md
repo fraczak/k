@@ -114,3 +114,116 @@ Compiled artifacts do not differ between modes; `--trusted` is purely an
 invocation-time ingress policy. See
 [wire ingress validation](../codecs/WIRE_FORMAT.md#ingress-validation-safe-and-trusted-modes)
 for the exact boundary guarantees and per-engine behavior.
+
+## Host a closed relation with optional providers
+
+The uVM embedding API can substitute a provider for a K-defined relation at an
+exact closed wire contract. Pass its canonical hash in `wireProviderHashes` to
+`compileUVMWasm` or `generateUVMC`. The resulting manifest gives each slot's hash,
+input and output layouts, ABI version, and calling convention.
+
+For Wasm, call `instantiateUVMWasm(wasmBytes, { providers, capabilities })`. Each
+provider row supplies the slot's `hash`, `input`, and `output`, plus an implementation
+`id`, `version`, `target: "wasm"`, `abiVersion`, `callingConvention`, and an
+`invoke(inputWire, slot)` callback. A callback can return `{ status: "OK", wire }`,
+`{ status: "FAILED" }`, or `{ status: "DECLINED" }`. Its optional Boolean `guard`
+receives the same arguments. A decline tries the next matching row and finally
+the K body. Ordinary failure from an accepted row follows the enclosing K relation's
+failure continuation. Faults and invalid results raise an embedding error.
+
+For native, compile the generated C together with the host application. The
+[C embedding header](../uvm/runtime/wire-provider.h) declares the slot query,
+registry constructor, and wire entry point. Build rows using the manifest's
+canonical layout keys. Both targets accept an empty registry and retain their
+bindings for the lifetime of the instance.
+
+The exact-normal binary64 multiplication provider supplies a row for the
+`mul` definition in `Examples/ieee-arithmetics.k`. Import
+`IEEE_MUL_HASH` and `createUVMIeeeMulWasmProvider` from
+`@fraczak/k/uvm/ieee-mul-provider.mjs`. Compile the closed artifact with that
+hash in `wireProviderHashes` and pass the row to `instantiateUVMWasm`.
+For native, link `generateUVMIeeeMulNativeC()` with the generated relation
+and use one owner from [ieee-mul-native.h](../uvm/runtime/ieee-mul-native.h)
+per instance. The provider admits signed normal powers of two whose exact
+product is also normal. Other inputs take the compiled K path.
+[Equivalence argument](FOREIGN_RELATIONS_DESIGN.md#equivalence-on-the-exact-normal-domain)
+
+## Host a live relation
+
+A live entry can take and return typed host references without a portable
+k-wire frame. Describe an opaque leaf with `["opaque", "namespace/Type@1"]`
+inside a closed property list. Products and variants use the usual K field
+and tag layouts. A successful result owns its returned references, and the
+embedding releases each when it is finished with it.
+
+```js
+import { compileUVMLiveWasm, instantiateUVMLiveWasm } from "@fraczak/k/uvm/index.mjs";
+
+const type = "example/Image@1";
+const { wasmBytes } = await compileUVMLiveWasm(
+  "{ () first, () second } .first", [["opaque", type]]
+);
+const vm = await instantiateUVMLiveWasm(wasmBytes);
+const image = vm.session.adopt(type, { width: 4, height: 2 });
+const result = vm.execute(image);
+vm.session.release(image);
+console.log(vm.session.borrow(result.value, type).width); // 4
+vm.session.release(result.value);
+vm.close();
+```
+
+Declare a required operation in the compiler's `imports` option with an
+`id`, `input`, and `output`. Provide a matching Wasm binding with
+`abiVersion: 1` and `invoke(value, host)`. Its argument references are valid
+for the call. The host can borrow their resources with `host.borrow`, adopt
+fresh result resources with `host.adopt`, or take an independent reference
+with `host.retain`. Return `{ status: "OK", value }` or `{ status: "FAILED" }`.
+Recursive live definitions can declare a closed `input` and `output` in the
+compiler's `signatures` option.
+
+Native applications can compile `generateUVMLiveC` output with
+`uvm/runtime/live-session.c` and include
+[live-session.h](../uvm/runtime/live-session.h). Each call begins a host request
+and acquires the input leases for it. After a successful return, validate the
+output words against the manifest and commit the staged exports. The native
+entry aborts its request on failure. The Wasm embedding also aborts the request
+after a guest trap and closes the trapped instance.
+
+### Suspend and resume a live request
+
+Declare `maySuspend: true` on the import and its binding if the provider can
+submit work whose outcome is needed by K. In Wasm, the binding returns
+`{ status: "WAIT" }` and `execute` returns `{ status: "WAIT", ticket }`. The
+instance stays busy while the host waits outside Wasm. Use
+`resume(ticket, { status: "OK", value })` to deliver a contract-checked result,
+`resume(ticket, { status: "FAILED" })` to take the K failure continuation, or
+`resume(ticket, { status: "HOST_ERROR", error })` to terminate the request with
+a provider error. A resumed request may return another ticket. Use
+`cancel(ticket)` to abandon the suspended request. Each valid ticket can be
+consumed once by its issuing instance.
+
+Native hosts set `may_suspend = 1` in the corresponding
+[`UVMLiveContract`](../uvm/runtime/live-abi.h). The callback returns
+`UVM_LIVE_WAIT` with zero result words. Use `uvm_live_instance_start`,
+`uvm_live_instance_resume`, and `uvm_live_instance_cancel` to manage the
+ticket. Completion arguments and the active arena belong to the original
+request until it completes or is cancelled. A provider retains independent
+references for queued work until completion or safe cancellation. The host
+releases those references even when their guest ticket has expired.
+
+### Adapt a polymorphic wire input
+
+For a polymorphic wire caller, `compileUVMLivePolymorphicWasm` produces a
+live carrier and attaches the polymorphic contract. Open it with
+`instantiateUVMLivePolymorphicWasm` and pass the original k-wire frame to
+`execute`. The adapter checks the envelope, represents opaque payloads as
+leases on the input frame, and restores the output under its bound schema.
+The direct compile path currently handles structural carriers. The framed
+path also supports relations that need compiled wire operations.
+
+The CPU provider exposes `half` and `gray` through
+`@fraczak/k/uvm/cpu-images.mjs`. In Node, the companion
+`@fraczak/k/uvm/cpu-png.mjs` module exposes `decodePNG` and `encodePNG` with
+portable K byte lists at the image boundary. It accepts noninterlaced
+8-bit grayscale and fully opaque RGBA images with the sRGB convention.
+An invalid PNG gives ordinary K failure. [PNG specification](https://www.w3.org/TR/png-3/)

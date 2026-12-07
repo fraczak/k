@@ -15,6 +15,7 @@ const ROW_LABEL = "\u0000uvmRow";
 const UNIT = ["closed-product", []];
 export const ABSENT_LABEL = "\u0000uvmAbsent";
 export const PRESENT_LABEL = "\u0000uvmPresent";
+export const POLYMORPHIC_SPAN_TYPE = "k.uvm/WireSpan@1";
 
 export function isPolymorphicAdapterLabel(label) {
   return HANDLE_LABELS.includes(label) || label === OTHER_LABEL || label === ROW_LABEL ||
@@ -126,6 +127,14 @@ export function buildPolymorphicPlan(contract, version = 2) {
     inputPattern: subPlist(carrier, input),
     outputPattern: subPlist(carrier, output)
   };
+}
+
+export function liveCarrierLayout(plan, root) {
+  return subPlist(plan.carrier, root).map(([kind, edges]) =>
+    kind === "closed-union" && edges.length === HANDLE_LABELS.length &&
+      edges.every(([label], index) => label === HANDLE_LABELS[index])
+      ? ["opaque", POLYMORPHIC_SPAN_TYPE] : [kind, edges]
+  );
 }
 
 function appendSpan(bits, wire, start, end) {
@@ -246,9 +255,14 @@ function readTag(cursor, node) {
   return edges[ordinal];
 }
 
-function writeTag(bits, edges, label) {
+function tagOrdinal(edges, label) {
   const ordinal = edges.findIndex(([candidate]) => candidate === label);
   if (ordinal < 0) throw new TypeError(`Output layout cannot represent variant '${label}'`);
+  return ordinal;
+}
+
+function writeTag(bits, edges, label) {
+  const ordinal = tagOrdinal(edges, label);
   const width = choiceWidth(edges.length);
   if (width) bits.pushBits(ordinal, width);
   return edges[ordinal][1];
@@ -269,7 +283,7 @@ function readFrame(wire, trusted = false) {
   return { wire, rawPlist, layout: plist, fixedBits, pos: headerBitLen };
 }
 
-export function adaptPolymorphicInput(plan, input, options = {}) {
+function scanPolymorphicInput(plan, input, writer, options = {}) {
   const trusted = Boolean(options?.trusted);
   if (!(input instanceof Uint8Array)) throw new TypeError("Expected k-wire bytes");
   if (input.byteLength >= 0x10000000) throw new RangeError("k-wire frame exceeds handle adapter input limit");
@@ -286,97 +300,106 @@ export function adaptPolymorphicInput(plan, input, options = {}) {
   const handles = [];
   const active = new Map();
   const tasks = [{ source: 0, contract: plan.input }];
-  const bits = new BitDeque(-1);
 
   function save(entry) {
-    writeHandle(bits, handles.length);
+    writer.handle(handles.length);
     handles.push(entry);
   }
 
-  try {
-    while (tasks.length) {
-      const task = tasks.pop();
-      const { source } = task;
-      if (task.writeRow) {
-        save({ fields: task.writeRow });
-        continue;
-      }
-      if (task.presence !== undefined) {
-        bits.pushBits(task.presence ? 1 : 0, 1);
-        if (!task.presence) continue;
-      }
-      if (task.leave) {
-        if (task.previous === undefined) active.delete(source);
-        else active.set(source, task.previous);
-        continue;
-      }
-      const start = cursor.pos;
-      if (task.contract === undefined) {
-        const span = scanOpaqueOrExtra(cursor, source, trusted, tasks);
-        task.row?.set(task.label, span);
-        continue;
-      }
-      const [kind, edges] = plan.contract[task.contract];
-      if (kind === "any") {
-        save(scanOpaqueOrExtra(cursor, source, trusted, tasks));
-        continue;
-      }
+  while (tasks.length) {
+    const task = tasks.pop();
+    const { source } = task;
+    if (task.writeRow) {
+      save({ fields: task.writeRow });
+      continue;
+    }
+    if (task.presence !== undefined) {
+      writer.ordinal(task.presence ? 1 : 0, 1);
+      if (!task.presence) continue;
+    }
+    if (task.leave) {
+      if (task.previous === undefined) active.delete(source);
+      else active.set(source, task.previous);
+      continue;
+    }
+    const start = cursor.pos;
+    if (task.contract === undefined) {
+      const span = scanOpaqueOrExtra(cursor, source, trusted, tasks);
+      task.row?.set(task.label, span);
+      continue;
+    }
+    const [kind, edges] = plan.contract[task.contract];
+    if (kind === "any") {
+      save(scanOpaqueOrExtra(cursor, source, trusted, tasks));
+      continue;
+    }
 
-      const previous = active.get(source);
-      if (previous === start) throw new TypeError("Unguarded zero-bit cycle in k-wire payload");
-      active.set(source, start);
-      tasks.push({ leave: true, source, previous });
+    const previous = active.get(source);
+    if (previous === start) throw new TypeError("Unguarded zero-bit cycle in k-wire payload");
+    active.set(source, start);
+    tasks.push({ leave: true, source, previous });
 
-      const [sourceKind, sourceEdges] = cursor.layout[source];
-      if (sourceKind !== closeKind(kind)) throw new TypeError("Input value has incompatible wire layout");
-      if (sourceKind === "closed-product") {
-        const required = new Map(edges);
-        const sourceLabels = new Set(sourceEdges.map(([label]) => label));
-        const missing = edges.filter(([label]) => !sourceLabels.has(label));
-        const openEnvelope = cursor.rawPlist[source][0] === "open-product";
-        if (missing.some(([label]) => !openEnvelope || !plan.presenceLabels.has(label))) {
-          throw new UnsupportedPolymorphicRelationError(
-            "The handle adapter cannot represent a missing input product field"
-          );
+    const [sourceKind, sourceEdges] = cursor.layout[source];
+    if (sourceKind !== closeKind(kind)) throw new TypeError("Input value has incompatible wire layout");
+    if (sourceKind === "closed-product") {
+      const required = new Map(edges);
+      const sourceLabels = new Set(sourceEdges.map(([label]) => label));
+      const missing = edges.filter(([label]) => !sourceLabels.has(label));
+      const openEnvelope = cursor.rawPlist[source][0] === "open-product";
+      if (missing.some(([label]) => !openEnvelope || !plan.presenceLabels.has(label))) {
+        throw new UnsupportedPolymorphicRelationError(
+          "The handle adapter cannot represent a missing input product field"
+        );
+      }
+      const carriesRow = plan.carrier[task.contract][1].some(([label]) => label === ROW_LABEL);
+      const row = carriesRow ? new Map() : null;
+      const fields = sourceEdges.map(([label, target]) => [
+        label, {
+          source: target, contract: required.get(label), row, label,
+          presence: required.has(label) && plan.presenceLabels.has(label) ? true : undefined
         }
-        const carriesRow = plan.carrier[task.contract][1].some(([label]) => label === ROW_LABEL);
-        const row = carriesRow ? new Map() : null;
-        const fields = sourceEdges.map(([label, target]) => [
-          label, {
-            source: target, contract: required.get(label), row, label,
-            presence: required.has(label) && plan.presenceLabels.has(label) ? true : undefined
-          }
-        ]);
-        for (const [label] of missing) fields.push([label, { presence: false }]);
-        if (missing.length) fields.sort(([a], [b]) => compareLabels(a, b));
-        if (row) insertRowField(fields, { writeRow: row });
-        for (let i = fields.length - 1; i >= 0; i--) {
-          tasks.push(fields[i][1]);
-        }
+      ]);
+      for (const [label] of missing) fields.push([label, { presence: false }]);
+      if (missing.length) fields.sort(([a], [b]) => compareLabels(a, b));
+      if (row) insertRowField(fields, { writeRow: row });
+      for (let i = fields.length - 1; i >= 0; i--) {
+        tasks.push(fields[i][1]);
+      }
+    } else {
+      const [label, target] = readTag(cursor, source);
+      const child = edges.find(([tag]) => tag === label);
+      const carrierEdges = plan.carrier[task.contract][1];
+      if (child) {
+        writer.ordinal(tagOrdinal(carrierEdges, label), choiceWidth(carrierEdges.length));
+        tasks.push({ source: target, contract: child[1] });
       } else {
-        const [label, target] = readTag(cursor, source);
-        const child = edges.find(([tag]) => tag === label);
-        const carrierEdges = plan.carrier[task.contract][1];
-        if (child) {
-          writeTag(bits, carrierEdges, label);
-          tasks.push({ source: target, contract: child[1] });
-        } else {
-          writeTag(bits, carrierEdges, OTHER_LABEL);
-          const payloadSpan = scanOpaqueOrExtra(cursor, target, trusted, tasks);
-          save({ source, start, end: payloadSpan.end });
-        }
+        writer.ordinal(tagOrdinal(carrierEdges, OTHER_LABEL), choiceWidth(carrierEdges.length));
+        const payloadSpan = scanOpaqueOrExtra(cursor, target, trusted, tasks);
+        save({ source, start, end: payloadSpan.end });
       }
     }
-    if (!trusted) checkPadding(cursor);
-    return {
-      wire: frameEnvelopedWire(plan.inputPattern, bits),
-      source: cursor,
-      handles,
-      outputPattern
-    };
+  }
+  if (!trusted) checkPadding(cursor);
+  return { source: cursor, handles, outputPattern };
+}
+
+export function adaptPolymorphicInput(plan, input, options = {}) {
+  const bits = new BitDeque(-1);
+  try {
+    const state = scanPolymorphicInput(plan, input, {
+      ordinal: (ordinal, width) => { if (width) bits.pushBits(ordinal, width); },
+      handle: id => writeHandle(bits, id)
+    }, options);
+    return { ...state, wire: frameEnvelopedWire(plan.inputPattern, bits) };
   } finally {
     bits.release();
   }
+}
+
+export function adaptPolymorphicInputWords(plan, input, options = {}) {
+  const words = [];
+  const append = item => words.push(BigInt(item));
+  return { ...scanPolymorphicInput(plan, input, { ordinal: append, handle: append }, options), words };
 }
 
 function restoreSpan(bits, state, span, dstLayout, dst, equivalent) {
@@ -416,10 +439,9 @@ function rowFields(cursor, sourceEdges, index, handles) {
   return row;
 }
 
-export function restorePolymorphicOutput(plan, state, wire) {
+function restorePolymorphicWithReader(plan, state, reader) {
   const dstLayout = state.outputPattern.map(([kind, edges]) => [closeKind(kind), edges]);
   const equivalent = new Map();
-  const cursor = readFrame(wire);
   const tasks = [{ output: 0, contract: plan.output, source: 0 }];
   const bits = new BitDeque(-1);
   try {
@@ -430,12 +452,12 @@ export function restorePolymorphicOutput(plan, state, wire) {
         continue;
       }
       if (task.skipRow) {
-        readHandle(cursor, state.handles);
+        reader.handle();
         continue;
       }
       let sourceNode = task.source;
       if (task.presence) {
-        const [tag, payload] = readTag(cursor, sourceNode);
+        const [tag, payload] = reader.tag(sourceNode);
         if (tag !== PRESENT_LABEL) {
           throw new TypeError(`Output layout requires absent field '${task.label}'`);
         }
@@ -444,11 +466,11 @@ export function restorePolymorphicOutput(plan, state, wire) {
       const [kind, edges] = plan.contract[task.contract];
       const [, dstEdges] = dstLayout[task.output];
       if (kind === "any") {
-        restoreSpan(bits, state, readHandle(cursor, state.handles), dstLayout, task.output, equivalent);
+        restoreSpan(bits, state, reader.handle(), dstLayout, task.output, equivalent);
       } else if (closeKind(kind) === "closed-product") {
-        const [, sourceEdges] = cursor.layout[sourceNode];
+        const [, sourceEdges] = reader.layout[sourceNode];
         const rowIndex = sourceEdges.findIndex(([label]) => label === ROW_LABEL);
-        const row = rowIndex < 0 ? null : rowFields(cursor, sourceEdges, rowIndex, state.handles);
+        const row = rowIndex < 0 ? null : reader.row(sourceEdges, rowIndex);
         const fields = [];
         for (let i = 0; i < dstEdges.length; i++) {
           const [label, output] = dstEdges[i];
@@ -471,9 +493,9 @@ export function restorePolymorphicOutput(plan, state, wire) {
           tasks.push(fields[i][1]);
         }
       } else {
-        const [label, source] = readTag(cursor, sourceNode);
+        const [label, source] = reader.tag(sourceNode);
         if (label === OTHER_LABEL) {
-          restoreSpan(bits, state, readHandle(cursor, state.handles), dstLayout, task.output, equivalent);
+          restoreSpan(bits, state, reader.handle(), dstLayout, task.output, equivalent);
         } else {
           const output = writeTag(bits, dstEdges, label);
           const child = edges.find(([tag]) => tag === label);
@@ -481,9 +503,70 @@ export function restorePolymorphicOutput(plan, state, wire) {
         }
       }
     }
-    checkPadding(cursor);
+    reader.finish();
     return Buffer.from(frameEnvelopedWire(state.outputPattern, bits));
   } finally {
     bits.release();
   }
+}
+
+export function restorePolymorphicOutput(plan, state, wire) {
+  const cursor = readFrame(wire);
+  return restorePolymorphicWithReader(plan, state, {
+    layout: cursor.layout,
+    tag: node => readTag(cursor, node),
+    handle: () => readHandle(cursor, state.handles),
+    row: (edges, index) => rowFields(cursor, edges, index, state.handles),
+    finish: () => checkPadding(cursor)
+  });
+}
+
+export function restorePolymorphicOutputWords(plan, state, words, handles) {
+  const layout = liveCarrierLayout(plan, plan.output);
+  let position = 0;
+  function readWord() {
+    if (position >= words.length) throw new TypeError("Truncated live carrier output");
+    const word = words[position++];
+    if (typeof word !== "bigint" || word < 0n || word > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new TypeError("Invalid live carrier output word");
+    }
+    return Number(word);
+  }
+  function handle() {
+    const span = handles[readWord()];
+    if (!span) throw new TypeError("Invalid live carrier output lease");
+    return span;
+  }
+  function tag(node) {
+    const edge = layout[node][1][readWord()];
+    if (!edge) throw new TypeError("Invalid live carrier variant ordinal");
+    return edge;
+  }
+  function skip(root) {
+    const pending = [root];
+    while (pending.length) {
+      const node = pending.pop();
+      const [kind, edges] = layout[node];
+      if (kind === "opaque") handle();
+      else if (kind === "closed-union") pending.push(tag(node)[1]);
+      else for (let i = edges.length - 1; i >= 0; i--) pending.push(edges[i][1]);
+    }
+  }
+  return restorePolymorphicWithReader(plan, state, {
+    layout, handle, tag,
+    row(edges, index) {
+      const saved = position;
+      try {
+        for (let i = 0; i < index; i++) skip(edges[i][1]);
+        const row = handle().fields;
+        if (!row) throw new TypeError("Expected a live product row lease");
+        return row;
+      } finally {
+        position = saved;
+      }
+    },
+    finish() {
+      if (position !== words.length) throw new TypeError("Extra words after live carrier output");
+    }
+  });
 }

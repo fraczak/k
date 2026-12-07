@@ -3,6 +3,11 @@ import { createHash } from "node:crypto";
 const BASE56_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz";
 const BASE56_BASE = BigInt(BASE56_ALPHABET.length);
 const SHA256_BASE56_LENGTH = 45;
+const FULL_HASH = new RegExp(`^@[${BASE56_ALPHABET}]{${SHA256_BASE56_LENGTH - 1}}$`);
+
+export function isFullHash(value) {
+  return typeof value === "string" && value.length === SHA256_BASE56_LENGTH && FULL_HASH.test(value);
+}
 function encodeBase56(bytes) {
   let value = 0n;
   for (const byte of bytes) {

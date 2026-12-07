@@ -9,6 +9,7 @@ import { exportPatternGraph } from "./codecs/runtime/codec.mjs";
 import { patternToPropertyList } from "./codecs/runtime/pattern-json.mjs";
 import { propertyListToFilter } from "./codecs/runtime/show-value.mjs";
 import { TypePatternGraph } from "./TypePatternGraph.mjs";
+import { isFullHash } from "./hash.mjs";
 
 const KIR_FORMAT = "k-ir";
 const KIR_VERSION = 1;
@@ -213,7 +214,22 @@ function normalizeRelations(rels = {}) {
   return Object.fromEntries(sortedEntries(rels).map(([name, rel]) => [name, normalizeRelation(rel)]));
 }
 
-export function objectToKIRP(object) {
+export function relationSourceHash(object, name) {
+  const hash = object.relationOrigins?.[name] ?? object.relAlias?.[name];
+  if (isFullHash(hash)) return hash;
+  return isFullHash(name) ? name : null;
+}
+
+function relationOrigins(object) {
+  const entries = [];
+  for (const name of Object.keys(object.rels || {})) {
+    const hash = relationSourceHash(object, name);
+    if (hash) entries.push([name, hash]);
+  }
+  return Object.fromEntries(entries);
+}
+
+export function objectToKIRP(object, { includeRelationOrigins = false } = {}) {
   if (object?.format !== "k-object") {
     throw new Error("KIR-P export requires a k object");
   }
@@ -229,7 +245,8 @@ export function objectToKIRP(object) {
     rels: normalizeRelations(object.rels || {}),
     relAlias: clone(object.relAlias || {}),
     compileStats: clone(object.compileStats || {}),
-    meta: clone(object.meta || {})
+    meta: clone(object.meta || {}),
+    ...(includeRelationOrigins ? { relationOrigins: relationOrigins(object) } : {})
   };
 }
 
@@ -402,10 +419,14 @@ export function specializeObjectRelations(object, entryRelationName = null, inpu
   const baseRels = Object.fromEntries(
     Object.entries(object.rels || {}).map(([name, rel]) => [name, cloneRelation(rel)])
   );
+  const origins = Object.assign(Object.create(null), relationOrigins(object));
   for (const [aliasName, hash] of Object.entries(object.relAlias || {})) {
     if (!baseRels[aliasName]) {
       const match = Object.entries(baseRels).find(([k]) => object.relAlias?.[k] === hash);
-      if (match) baseRels[aliasName] = match[1];
+      if (match) {
+        baseRels[aliasName] = match[1];
+        if (origins[match[0]]) origins[aliasName] = origins[match[0]];
+      }
     }
   }
 
@@ -508,6 +529,7 @@ export function specializeObjectRelations(object, entryRelationName = null, inpu
     specializedCounts.set(target.name, count);
     specializedRels.set(specKey, specName);
     newRels[specName] = candidateRel;
+    if (origins[target.name]) origins[specName] = origins[target.name];
     return specName;
   }
 
@@ -532,7 +554,8 @@ export function specializeObjectRelations(object, entryRelationName = null, inpu
   return {
     ...object,
     rels: resultRels,
-    relAlias: resultRelAlias
+    relAlias: resultRelAlias,
+    relationOrigins: { ...origins }
   };
 }
 
@@ -563,7 +586,7 @@ export function retypeObjectRelationForBackend(object, relationName, inputPatter
   const target = resolveRelation(object, relationName);
   const specializedObject = specializeObjectRelations(object, target.name, inputPattern);
   const specializedRel = resolveRelation(specializedObject, target.name);
-  const kir = objectToKIRP(specializedObject);
+  const kir = objectToKIRP(specializedObject, options);
 
   return {
     relation: target.name,

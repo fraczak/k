@@ -1175,15 +1175,15 @@ function annotatePerceusBlock(stmts, liveAfter) {
   return live;
 }
 
-export function planProcs(mod, schemaInfo) {
+export function planProcs(mod, schemaInfo, { providerProcs = [] } = {}) {
   const { schemaNodes } = schemaInfo;
-  const handoffTargets = new Set();
+  const boxedProcs = new Set(providerProcs);
   for (const k of mod.kernels || []) {
     for (const b of k.blocks || []) {
-      if (b.term?.op === "handoff") handoffTargets.add(b.term.target);
+      if (b.term?.op === "handoff") boxedProcs.add(b.term.target);
     }
   }
-  const { procs, entryName } = unboxProductPorts(mod.procs || [], schemaInfo.entryName, schemaInfo, handoffTargets);
+  const { procs, entryName } = unboxProductPorts(mod.procs || [], schemaInfo.entryName, schemaInfo, boxedProcs);
 
   const chanSchemasMap = new Map();
   for (const p of procs) {

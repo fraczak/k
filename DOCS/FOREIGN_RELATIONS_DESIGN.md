@@ -26,7 +26,7 @@ references, and a public source declaration syntax can be developed separately. 
 compiler still needs scoped declarations for foreign types and relations. The first
 implementation supplies them through a host-loaded manifest.
 
-### Current implementation
+### Starting point
 
 - The existing adapter in [`objects/polymorphic.mjs`](../objects/polymorphic.mjs) and
   [`codecs/runtime/polymorphic-wire.mjs`](../codecs/runtime/polymorphic-wire.mjs) binds
@@ -320,8 +320,69 @@ K significand product, exponent arithmetic, rounding, and flags. A bit-vector pr
 can separate the fixed significand calculation from exponent and sign arithmetic.
 Include both result exponent bounds and an admitted sum above the 11-bit exponent
 field's range in differential fixtures, for example `2^700 × 2^300`. Use
-`(1 + 2^-52) × 1.5` as an excluded halfway case. Keep the provider disabled until the
-equivalence argument is in place.
+`(1 + 2^-52) × 1.5` as an excluded halfway case.
+
+#### Equivalence on the exact-normal domain
+
+The following argument is for `float64_mul` with canonical hash
+`@kwmDMb489DShJZU3qcV9CPSX9PxULbHL7QcP8P2SBghb`, exported as `mul`. It uses the
+[K multiplication definition](../Examples/ieee-arithmetics.k#L6971).
+
+1. The guard excludes zeros, subnormals, infinities, and NaNs. The special
+   cases in `float64_mul` fail and the finite arm runs. `xor_sign` computes the
+   product sign. Both calls to `sig56_from_float64` take the normal path,
+   setting bit 55 and setting the remaining bits to zero.
+2. In `sig56_mul_unsigned`, the addend starts at the zero-extended first
+   significand and shifts left once per bit of the second. The accumulator
+   starts at zero. All selects before bit 55 keep it zero. The final select
+   adds $2^{55} \ll 55 = 2^{110}$, which fits the 112-bit accumulator. Bit
+   111 is zero, so the normalization mux selects `sig56_from_sig112_shift55`
+   and the unchanged preliminary exponent. That shift maps bit 110 to bit
+   55. Every low bit involved in sticky, guard, and round is zero.
+3. Each `full_adder` implements the single-bit sum and carry of the two
+   operands plus the incoming carry. The 11-bit chain in `exp11_add_cin`
+   therefore computes addition modulo 2048 when projected to `.sum`.
+   `exp11_sub_sum` inverts the second operand and adds one, which implements
+   subtraction modulo 2048. The preliminary exponent is thus
+   $(E_x + E_y - 1023) \bmod 2048$, even when the first addition loses a
+   carry. The guard places the mathematical difference between 1 and 2046,
+   so its residue is the required biased exponent.
+4. In `round_sig56` the guard, round, and sticky bits make both increment
+   and inexact zero. The speculative addition of the unit in the last
+   place computes $2^{55} + 8$, so its carry is also zero. The rounding
+   muxes retain the significand and exponent, and `frac52_from_sig56`
+   extracts a zero fraction. The exponent is neither all ones nor zero.
+   Overflow, underflow, and inexact are all zero and `flags_mul_from_bits`
+   selects `none`.
+
+The mathematical product of the two signed powers of two is an exactly
+representable normal binary64 value with those fields. It is independent of
+the rounding direction on a native target with IEEE binary64 `double` and
+IEEE multiplication. Wasm `f64.mul` also returns the exact representable
+product. A provider on this domain returns that value and the single `none`
+flag, using the registered closed bundle layout.
+[WebAssembly multiplication](https://webassembly.github.io/spec/core/exec/numerics.html#op-fmul)
+
+The [guarded multiplication experiment](../harness/experiments/uvm-guarded-ieee.mjs)
+verifies the four admitted inputs and six guard misses in P4 on native and
+Wasm. It compares the exact output frame against the K evaluator and against
+the same artifact with an empty registry. Both integrations record one
+accepted call on a hit or one K fallback on a miss. The separate
+`mul_float64` hash does not match the `mul` slot.
+
+On ARM64 with Node.js 22.23.1, an initial run measured the median of five
+batches of 32 admitted calls. The native build used `-O2` and the Wasm build
+used the bundled toolchain with `-O3`.
+
+| Target | Late-bound provider per call | K fallback per call |
+| --- | ---: | ---: |
+| Native | 1.35 µs | 5.15 ms |
+| Wasm | 2.76 ms | 8.84 ms |
+
+These are end-to-end timings for the closed entry. The native binding
+transfers the frame directly. The Wasm host binding includes K value
+decoding and encoding in JavaScript, alongside the `f64.mul` kernel in a
+separate Wasm module. Fixed-target lowering avoids that host round trip.
 
 Standards conformance of the K library is a separate question. A semantic correction
 changes the canonical hash and requires fresh provider validation. Any later guard

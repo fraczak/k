@@ -507,6 +507,7 @@ function inlineSmallAcyclicProcs(
     allowExec = false,
     allowSpecCallee = true,
     onlyInSpec = false,
+    noInline = new Set(),
     seqBox = { seq: 0 }
   } = {}
 ) {
@@ -579,7 +580,7 @@ function inlineSmallAcyclicProcs(
   const updatedProcs = new Map((mod.procs || []).map((p) => [p.name, cloneAst(p)]));
 
   const canInline = (calleeName) => {
-    if (calleeName === mod.entry) return false;
+    if (calleeName === mod.entry || noInline.has(calleeName)) return false;
     if (!isNonCyclic(calleeName)) return false;
     const callee = updatedProcs.get(calleeName);
     if (!callee || hasSpecialOps(callee.body, { allowExec })) return false;
@@ -4687,6 +4688,7 @@ export function simplifyProcs(
     extractLoops = true,
     strictAccumulators = true,
     dce = true,
+    noInline = new Set(),
     maxInlineStmts = 48,
     maxSingleUseStmts = 160,
     maxProcStmts = 800
@@ -4721,6 +4723,7 @@ export function simplifyProcs(
       maxInlineStmts,
       maxSingleUseStmts,
       maxProcStmts,
+      noInline,
       seqBox: inlineSeqBox
     });
     cur = r.module;
@@ -4763,6 +4766,7 @@ export function simplifyProcs(
         allowExec: false,
         allowSpecCallee: false,
         onlyInSpec: true,
+        noInline,
         seqBox: inlineSeqBox
       });
       if (r2.inlinedCalls === 0) break;

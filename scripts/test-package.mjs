@@ -13,7 +13,10 @@ assert.equal(manifest.version, expected.version);
 for (const file of ["parser.mjs", "valueParser.mjs", "core.k", "LICENSE",
   "backends/wasm/runtime.wat", "backends/llvm/runtime/krt.c",
   "ktvm/wasm/runtime.wat", "ktvm/llvm/runtime.h", "uvm/runtime/uvm_runtime.h",
-  "uvm/runtime/stdio.c", "uvm/runtime/server.c"]) {
+  "uvm/runtime/stdio.c", "uvm/runtime/server.c", "uvm/runtime/wire-provider.h",
+  "uvm/runtime/live-abi.h", "uvm/runtime/live-runtime.h", "uvm/runtime/live-continuation.h", "uvm/runtime/live-session.h",
+  "uvm/runtime/live-session.c", "uvm/runtime/ieee-mul.h", "uvm/runtime/ieee-mul-native.h",
+  "uvm/runtime/ieee-mul-native-runtime.h"]) {
   assert.ok(fs.existsSync(path.join(packageDir, file)), file);
 }
 assert.ok(!fs.existsSync(path.join(packageDir, "browser/vfs-data.mjs")),
@@ -100,6 +103,68 @@ try {
   const ktvmRes = ktvmRunner.executeWire(unit, { decodeValue: true });
   assert.equal(ktvmRes.status, "OK");
   assert.equal(ktvmRes.value.tag, "ok");
+
+  const {
+    compileUVMWasm, normalizeKObject, compileUVMLiveWasm, instantiateUVMLiveWasm,
+    compileUVMLivePolymorphicWasm, instantiateUVMLivePolymorphicWasm
+  } = await import(pathToFileURL(path.join(packageDir, "uvm/index.mjs")));
+  const { instantiateUVMWasm } = await import(pathToFileURL(path.join(packageDir, "uvm/wasm.mjs")));
+  const { encodeToWire } = await import(pathToFileURL(path.join(packageDir, "codecs/runtime/prefix-codec.mjs")));
+  const { Value } = await import(pathToFileURL(path.join(packageDir, "Value.mjs")));
+  const hosted = normalizeKObject("constant = {} |ok; constant");
+  const hostedArtifact = await compileUVMWasm(hosted, [["closed-product", []]], {
+    wireProviderHashes: [hosted.relAlias.constant]
+  });
+  const { abiVersion, callingConvention, slots } = hostedArtifact.providerManifest;
+  const output = encodeToWire(k.compile("{} |ok")(k.fromObject({})), slots[0].output);
+  const runner = await instantiateUVMWasm(hostedArtifact.wasmBytes, { providers: [{
+    ...slots[0], id: "package-smoke", version: "1", target: "wasm", abiVersion, callingConvention,
+    invoke: () => ({ status: "OK", wire: output })
+  }] });
+  try {
+    const result = runner.execute(unit);
+    assert.equal(result.stats.providerAccepted, 1);
+    assert.equal(run("k-print", [], result.wire).toString().trim(), '"ok"');
+  } finally {
+    await runner.close();
+  }
+
+  const imageType = "example/Image@1";
+  const liveArtifact = await compileUVMLiveWasm("{ () left, () right } .right", [["opaque", imageType]]);
+  const live = await instantiateUVMLiveWasm(liveArtifact.wasmBytes);
+  const image = { width: 4, height: 2 };
+  const handle = live.session.adopt(imageType, image);
+  const liveResult = live.execute(handle);
+  assert.equal(liveResult.status, "OK");
+  live.session.release(handle);
+  assert.equal(live.session.borrow(liveResult.value, imageType), image);
+  live.session.release(liveResult.value);
+  live.close();
+
+  const waitingImport = { id: "package/wait@1", input: [["closed-product", []]],
+    output: [["closed-product", []]], maySuspend: true };
+  const waiting = await compileUVMLiveWasm("awaitResult", waitingImport.input, { imports: { awaitResult: waitingImport } });
+  const suspendable = await instantiateUVMLiveWasm(waiting.wasmBytes, { bindings: [{
+    ...waitingImport, abiVersion: 1, invoke: () => ({ status: "WAIT" })
+  }] });
+  const paused = suspendable.execute(Value.product({}));
+  assert.equal(paused.status, "WAIT");
+  assert.equal(suspendable.resume(paused.ticket, { status: "OK", value: Value.product({}) }).status, "OK");
+  suspendable.close();
+
+  const liveProjection = await compileUVMLivePolymorphicWasm(".x");
+  const direct = await instantiateUVMLivePolymorphicWasm(liveProjection.wasmBytes);
+  const projected = direct.execute(encodeToWire(Value.product({ x: Value.product({}) })));
+  assert.equal(projected.status, "OK");
+  assert.deepEqual(projected.wire, unit);
+  direct.close();
+
+  const { createUVMIeeeMulWasmProvider } = await import(pathToFileURL(path.join(packageDir, "uvm/ieee-mul-provider.mjs")));
+  const { encodeNumberToValue } = await import(pathToFileURL(path.join(packageDir, "codecs/ieee.mjs")));
+  const ieeeMultiply = await createUVMIeeeMulWasmProvider();
+  const pair = (x, y) => encodeToWire(Value.product({ x: encodeNumberToValue(x), y: encodeNumberToValue(y) }), ieeeMultiply.input);
+  assert.equal(ieeeMultiply.invoke(pair(-2, 4)).status, "OK");
+  assert.equal(ieeeMultiply.invoke(pair(1, 1.5)).status, "DECLINED");
 
   console.log(`Package ${manifest.name}@${manifest.version}: API, ${Object.keys(manifest.bin).length} CLIs, codecs, objects, and all three native and Wasm compilers passed on ${process.version}`);
 } finally {

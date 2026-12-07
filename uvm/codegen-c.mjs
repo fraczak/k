@@ -11,13 +11,13 @@ import { fileURLToPath } from "node:url";
 import { unpackInt32Base64, cloneAst } from "../ktvm/ast.mjs";
 import { compareLabels } from "../ktvm/schema.mjs";
 import { validateModule } from "../ktvm/validator.mjs";
-import { analyzeSchemas, encodeTagWireBits } from "./schema-analyze.mjs";
+import { analyzeSchemas, encodePatternHeaderBits, encodeTagWireBits } from "./schema-analyze.mjs";
 import { planProcs, getStmtInputUses, getStmtOutputs } from "./plan-procs.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 let _runtimeHeaderCache = null;
 
-function getRuntimeHeader() {
+export function getRuntimeHeader() {
   if (_runtimeHeaderCache === null) {
     _runtimeHeaderCache = fs.readFileSync(path.join(__dirname, "runtime", "uvm_runtime.h"), "utf8");
   }
@@ -29,7 +29,7 @@ function sanitizeIdent(raw) {
   return /^[A-Za-z_]/.test(s) ? s : `u_${s}`;
 }
 
-function formatByteArrayWithGuard(bytes, guardZeros = 16) {
+export function formatByteArrayWithGuard(bytes, guardZeros = 16) {
   const total = (bytes ? bytes.length : 0) + guardZeros;
   const padded = new Uint8Array(Math.max(1, total));
   if (bytes && bytes.length > 0) padded.set(bytes, 0);
@@ -244,7 +244,8 @@ export function compileMonoModuleToUVMC(
     entry = null,
     validate = true,
     verifyTables = true,
-    runtimeHeader
+    runtimeHeader,
+    providerSlots = null
   } = {}
 ) {
   if (mod.layer !== "mono") {
@@ -256,7 +257,8 @@ export function compileMonoModuleToUVMC(
 
   const schemaInfo = analyzeSchemas(mod, { entry });
   const { schemaNodes, tagStrings, internTag, internSchemaExpr } = schemaInfo;
-  const procPlan = planProcs(mod, schemaInfo);
+  const hosted = Boolean(providerSlots?.byProc.size);
+  const procPlan = planProcs(mod, schemaInfo, { providerProcs: providerSlots?.byProc.keys() });
   const { procs, procByName } = procPlan;
 
   for (const p of procs) {
@@ -325,6 +327,61 @@ export function compileMonoModuleToUVMC(
   dataDecls.push(`const uint8_t UVM_IN_HDR_BYTES[] = ${formatByteArrayWithGuard(schemaInfo.inHeader.bytes)};`);
   dataDecls.push(`const uint8_t UVM_OUT_HDR_BYTES[] = ${formatByteArrayWithGuard(schemaInfo.outHeader.bytes)};`);
   dataDecls.push(`const int32_t UVM_OUT_HDR_BITS = ${schemaInfo.outHeader.bitLen};`);
+
+  const providerHeaders = new Map();
+  if (hosted) {
+    for (const slot of providerSlots.manifest.slots) {
+      const input = encodePatternHeaderBits(slot.input);
+      const output = encodePatternHeaderBits(slot.output);
+      const inputName = `UVM_PROVIDER_IN_${slot.index}`;
+      const outputName = `UVM_PROVIDER_OUT_${slot.index}`;
+      dataDecls.push(`static const uint8_t ${inputName}[] = ${formatByteArrayWithGuard(input.bytes)};`);
+      dataDecls.push(`static const uint8_t ${outputName}[] = ${formatByteArrayWithGuard(output.bytes)};`);
+      providerHeaders.set(slot.index, { inputName, outputName, inBits: input.bitLen, outBits: output.bitLen });
+    }
+    const encoder = new TextEncoder();
+    const manifestBytes = encoder.encode(JSON.stringify(providerSlots.manifest));
+    const cSlots = providerSlots.manifest.slots.map(slot => {
+      const inputKey = `UVM_PROVIDER_INPUT_KEY_${slot.index}`;
+      const outputKey = `UVM_PROVIDER_OUTPUT_KEY_${slot.index}`;
+      return {
+        arrays: [
+          `static const uint8_t ${inputKey}[] = ${formatByteArrayWithGuard(encoder.encode(slot.inputKey), 1)};`,
+          `static const uint8_t ${outputKey}[] = ${formatByteArrayWithGuard(encoder.encode(slot.outputKey), 1)};`
+        ],
+        entry: `  { "${slot.hash}", (const char *)${inputKey}, (const char *)${outputKey} }`
+      };
+    });
+    dataDecls.push([
+      "#ifndef __wasm__",
+      `static const uint8_t UVM_PROVIDER_MANIFEST[] = ${formatByteArrayWithGuard(manifestBytes, 1)};`,
+      "const char *uvm_provider_manifest(void) { return (const char *)UVM_PROVIDER_MANIFEST; }",
+      ...cSlots.flatMap(slot => slot.arrays),
+      `static const UVMWireSlot UVM_PROVIDER_SLOTS[] = {\n${cSlots.map(slot => slot.entry).join(",\n")}\n};`,
+      "const UVMWireSlot *uvm_wire_slots(uint32_t *count) {",
+      "  if (count) *count = (uint32_t)(sizeof(UVM_PROVIDER_SLOTS) / sizeof(UVM_PROVIDER_SLOTS[0]));",
+      "  return UVM_PROVIDER_SLOTS;",
+      "}",
+      "#endif"
+    ].join("\n"));
+  }
+
+  function emitProviderDispatch(proc, slot, returnLabel, failLabel, lines, indent) {
+    const binding = providerSlots?.byProc.get(proc.name);
+    if (!binding) return;
+    const header = providerHeaders.get(binding.index);
+    const input = proc.inputs[0].name;
+    const output = proc.outputs[0].name;
+    lines.push(`${indent}{`);
+    lines.push(
+      `${indent}  int32_t provider_status = uvm_try_wire_provider(rt, ${binding.index}u, ${slot(input)}, ` +
+      `${header.inputName}, ${header.inBits}u, ${proc.chanSchemas.get(input)}, ` +
+      `${header.outputName}, ${header.outBits}u, ${proc.chanSchemas.get(output)}, &${slot(output)});`
+    );
+    lines.push(`${indent}  if (provider_status == UVM_PROVIDER_OK) goto ${returnLabel};`);
+    lines.push(`${indent}  if (provider_status != UVM_PROVIDER_DECLINED) goto ${failLabel};`);
+    lines.push(`${indent}}`);
+  }
 
   // --- 2. Emit Static 16-Byte MWTR Lookup Tables ---
   const tableVarByName = new Map();
@@ -1351,6 +1408,8 @@ export function compileMonoModuleToUVMC(
               }
               if (isLast) {
                 lines.push(`${indent}goto ${ctx.failTarget};`);
+              } else if (hosted) {
+                lines.push(`${indent}if (rt->provider_fault) goto ${ctx.failTarget};`);
               }
             }
             lines.push(`${indent}${doneLbl}:;`);
@@ -1393,6 +1452,8 @@ export function compileMonoModuleToUVMC(
       const outSlot = p.slotOf.get(p.outputs[0].name);
       bodyLines.push(`  L_pc_${p._entryPc}: {`);
       bodyLines.push(`    fp = rt->val_stack + base;`);
+      const returnLabel = `L_provider_ret_${p.id}`;
+      emitProviderDispatch(p, ch => `fp[${p.slotOf.get(ch)}]`, returnLabel, "L_tramp_fail", bodyLines, "    ");
       for (const dc of p.entryDrops) {
         const sl = p.slotOf.get(dc);
         if (schemaNodes[p.chanSchemas.get(dc)].reprClass === "IMM") bodyLines.push(`    fp[${sl}] = 0ULL;`);
@@ -1406,6 +1467,7 @@ export function compileMonoModuleToUVMC(
         allocResumePc: () => pcCounter++
       }, bodyLines, "    ");
 
+      if (providerSlots?.byProc.has(p.name)) bodyLines.push(`    ${returnLabel}:;`);
       bodyLines.push(`    UVal pres = uvm_move(&fp[${outSlot}]);`);
       for (let sl = 0; sl < p.slots.length; sl++) {
         const chName = p.slots[sl];
@@ -1432,7 +1494,8 @@ export function compileMonoModuleToUVMC(
     tLines.push(...bodyLines);
 
     tLines.push(`L_tramp_fail:`);
-    tLines.push(`  if (rt->spec_top > entry_spec_depth) {`);
+    const canResumeSpec = hosted ? "!rt->provider_fault && " : "";
+    tLines.push(`  if (${canResumeSpec}rt->spec_top > entry_spec_depth) {`);
     tLines.push(`    USpecFrame sf = rt->spec_stack[--rt->spec_top];`);
     tLines.push(`    for (uint32_t k = sf.val_top; k < rt->val_top; k++) uvm_drop_slot(rt, &rt->val_stack[k]);`);
     tLines.push(`    for (int32_t s = sf.slot_lo; s < sf.slot_hi; s++) uvm_drop_slot(rt, &rt->val_stack[sf.frame_base + (uint32_t)s]);`);
@@ -1446,6 +1509,7 @@ export function compileMonoModuleToUVMC(
     tLines.push(`  for (uint32_t k = entry_val_top; k < rt->val_top; k++) uvm_drop_slot(rt, &rt->val_stack[k]);`);
     tLines.push(`  rt->val_top = entry_val_top;`);
     tLines.push(`  rt->cont_top = entry_cont_depth;`);
+    if (hosted) tLines.push(`  rt->spec_top = entry_spec_depth;`);
     tLines.push(`  return UVAL_FAIL;`);
     tLines.push(`}`);
 
@@ -1490,6 +1554,7 @@ export function compileMonoModuleToUVMC(
       pLines.push(`L_tail_loop:;`);
     }
 
+    emitProviderDispatch(p, ch => `v_${p.slotOf.get(ch)}`, "L_provider_return", "L_proc_fail", pLines, "  ");
     for (const dc of p.entryDrops) {
       const sl = p.slotOf.get(dc);
       if (schemaNodes[p.chanSchemas.get(dc)].reprClass === "IMM") {
@@ -1506,6 +1571,7 @@ export function compileMonoModuleToUVMC(
     }, pLines, "  ");
 
     const outSlot = p.slotOf.get(p.outputs[0].name);
+    if (providerSlots?.byProc.has(p.name)) pLines.push("L_provider_return:;");
     pLines.push(`  UVal ret_val = uvm_move(&v_${outSlot});`);
     for (let sl = 0; sl < p.slots.length; sl++) {
       const chName = p.slots[sl];
@@ -1557,6 +1623,10 @@ export function compileMonoModuleToUVMC(
 
   const cSource = [
     "/* Generated by @fraczak/k UVM C11/Wasm Compiler */",
+    ...(hosted ? [
+      "#define UVM_WIRE_PROVIDERS 1",
+      fs.readFileSync(path.join(__dirname, "runtime", "wire-provider.h"), "utf8")
+    ] : []),
     runtimeHeader ?? getRuntimeHeader(),
     "/* === Forward Declarations === */",
     ...forwardDecls,
@@ -1570,6 +1640,7 @@ export function compileMonoModuleToUVMC(
 
   return {
     cSource,
+    ...(hosted ? { providerManifest: providerSlots.manifest } : {}),
     entry: schemaInfo.entryName,
     inPlist: schemaInfo.inPlist,
     outPlist: schemaInfo.outPlist,

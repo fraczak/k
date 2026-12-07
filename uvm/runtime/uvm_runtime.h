@@ -88,6 +88,9 @@ typedef uint64_t UVal;
 #define UOBJ_PACKED_SLICE 0xFFFEu
 #define UOBJ_PACKED_BUF   0xFFFDu
 #define UOBJ_FUSED_FLAG   0x8000u
+#ifdef UVM_LIVE_VALUES
+#define UOBJ_FOREIGN      0xFFFCu
+#endif
 
 #define UREPR_IMM    0u
 #define UREPR_PACKED 1u
@@ -105,6 +108,14 @@ typedef struct {
   uint32_t _pad;
   UVal fields[];
 } UHeapNode;
+
+#ifdef UVM_LIVE_VALUES
+typedef struct {
+  UObjHeader hdr;
+  uint64_t lease;
+  uint32_t type;
+} UForeignNode;
+#endif
 
 typedef struct {
   UObjHeader hdr;
@@ -126,7 +137,7 @@ typedef struct {
 } USchemaEdge;
 
 typedef struct {
-  uint8_t kind;          /* 0 = product, 1 = union */
+  uint8_t kind;          /* 0 = product, 1 = union, 2 = foreign in a live artifact */
   uint8_t repr;          /* UREPR_IMM, UREPR_PACKED, UREPR_STRUCT */
   uint8_t width;         /* union choice width in bits (0..32) */
   uint8_t needs_split;   /* 1 if variable-width product splits are cached at ingress */
@@ -191,6 +202,11 @@ typedef struct UChunk {
   size_t used;
 } UChunk;
 
+typedef struct {
+  UChunk *chunk;
+  size_t used;
+} UScratchMark;
+
 typedef struct UFreeSlot {
   struct UFreeSlot *next;
 } UFreeSlot;
@@ -217,7 +233,7 @@ typedef struct {
   int32_t slot_hi;
 } USpecFrame;
 
-typedef struct {
+typedef struct UVMWireInstance {
   /* Reusable chunked memory arena (persists across warm invocations) */
   UChunk *chunks;
   UChunk *cur_chunk;
@@ -234,6 +250,45 @@ typedef struct {
   uint32_t payload_end;
   uint8_t *output;
   uint32_t output_bytes;
+
+#ifdef UVM_WIRE_PROVIDERS
+  UVMWireProviderStats provider_stats;
+  int provider_fault;
+  int provider_active;
+#ifndef __wasm__
+  UVMWireDispatch provider_dispatch;
+  void *provider_context;
+  void (*provider_context_free)(void *);
+  int instance_running;
+#endif
+#endif
+
+#ifdef UVM_LIVE_VALUES
+  uint64_t *live_input;
+  const uint64_t *live_output;
+  uint32_t live_input_count;
+  uint32_t live_output_count;
+  int live_fault;
+  int live_dispatching;
+  int live_waiting;
+#ifdef UVM_LIVE_SUSPENDABLE
+  void *live_continuation;
+#endif
+#ifdef __wasm__
+  int live_phase;
+  uint32_t live_resume_capacity;
+  uint64_t *live_resume_words;
+  UScratchMark live_resume_mark;
+#endif
+#ifndef __wasm__
+  UVMLiveLeaseOps live_leases;
+  UVMLiveBinding *live_bindings;
+  void *live_request;
+  jmp_buf live_allocation_failure;
+  int live_active;
+  uint64_t live_generation;
+#endif
+#endif
 
   /* Ingress selective split cache (epoch-invalidated in O(1)) */
   USplitEntry *split_cache;
@@ -272,6 +327,10 @@ typedef struct {
   size_t   arena_max_bytes;
 } UVMRuntime;
 
+#ifdef UVM_LIVE_VALUES
+static void uvm_release_live_lease(UVMRuntime *rt, uint64_t lease);
+#endif
+
 static UVMRuntime G_RT;
 
 void uvm_set_max_bytes(size_t limit) {
@@ -300,10 +359,18 @@ static UChunk *uvm_raw_alloc_chunk(UVMRuntime *rt, size_t min_cap) {
   rt->arena_reserved_bytes += total;
 #else
   if (rt->arena_max_bytes && (rt->arena_reserved_bytes > rt->arena_max_bytes || total > rt->arena_max_bytes - rt->arena_reserved_bytes)) {
+#ifdef UVM_LIVE_VALUES
+    if (rt->live_active) longjmp(rt->live_allocation_failure, 1);
+#endif
     uvm_trap("arena byte limit exceeded");
   }
   UChunk *ch = (UChunk *)malloc(total);
-  if (!ch) uvm_trap("malloc failed");
+  if (!ch) {
+#ifdef UVM_LIVE_VALUES
+    if (rt->live_active) longjmp(rt->live_allocation_failure, 1);
+#endif
+    uvm_trap("malloc failed");
+  }
   rt->arena_reserved_bytes += total;
 #endif
   ch->next = NULL;
@@ -340,11 +407,6 @@ static void *uvm_arena_alloc_from(UVMRuntime *rt, UChunk **head_p, UChunk **cur_
 static inline void *uvm_scratch_alloc(UVMRuntime *rt, size_t size) {
   return uvm_arena_alloc_from(rt, &rt->scratch_chunks, &rt->cur_scratch, size);
 }
-
-typedef struct {
-  UChunk *chunk;
-  size_t used;
-} UScratchMark;
 
 static inline UScratchMark uvm_scratch_mark(const UVMRuntime *rt) {
   return (UScratchMark){ rt->cur_scratch, rt->cur_scratch ? rt->cur_scratch->used : 0u };
@@ -464,6 +526,15 @@ static void uval_drop_slow(UVMRuntime *rt, UVal cur) {
         }
         break;
       }
+
+#ifdef UVM_LIVE_VALUES
+      if (hdr->tag == UOBJ_FOREIGN) {
+        uint64_t lease = ((UForeignNode *)hdr)->lease;
+        uvm_obj_free_raw(rt, hdr);
+        uvm_release_live_lease(rt, lease);
+        break;
+      }
+#endif
 
       /* TAG_HEAP (`UHeapNode`) */
       UHeapNode *hn = (UHeapNode *)hdr;
@@ -954,7 +1025,8 @@ static int32_t uvm_verify_input_header(UVMRuntime *rt) {
 
 /* Word-fast schema scan:
  *   - `validate == 1`: validates all choice ordinals, detects 0-bit cycles, and populates
- *     `rt->split_cache` on `needs_split` product edges!
+ *     `rt->split_cache` on `needs_split` product edges.
+ *   - `validate == 2`: validates a separate frame without populating the split cache.
  *   - `validate == 0`: skips an already-validated payload in `bytes` at maximum speed! */
 static uint32_t uvm_scan_payload(UVMRuntime *rt, const uint8_t *bytes, uint32_t bit, uint32_t bit_limit, int32_t root_sid, int validate) {
   if (!validate) {
@@ -1035,7 +1107,7 @@ static uint32_t uvm_scan_payload(UVMRuntime *rt, const uint8_t *bytes, uint32_t 
         }
         uint32_t prev = validate ? rt->active_bit[sid] : UINT32_MAX;
         if (validate) rt->active_bit[sid] = bit;
-        uint8_t psplit = validate ? sn->needs_split : 0u;
+        uint8_t psplit = validate == 1 ? sn->needs_split : 0u;
         int32_t c0 = UVM_SCHEMA_EDGES[sn->edges_off].target;
         uint8_t c0_rec = (psplit && sn->num_edges > 1 && UVM_SCHEMAS[c0].fixed_bits < 0) ? 1u : 0u;
         stk[depth++] = (UScanFrame){ sid, 1, prev, bit, rec_split, psplit };
@@ -2100,19 +2172,102 @@ static inline void uvm_push_spec(
   rt->spec_stack[rt->spec_top++] = (USpecFrame){ fail_pc, cont_depth, val_top, frame_base, slot_lo, slot_hi };
 }
 
-/* Generated entry evaluator */
+#ifndef UVM_LIVE_VALUES
+/* Generated wire entry evaluator */
 static UVal uvm_eval_entry(UVMRuntime *rt, UVal root_in);
+#endif
 
-uint8_t *uvm_prepare(uint32_t size) {
-  UVMRuntime *rt = &G_RT;
-  /* Every absolute input bit offset must fit in a span endpoint. */
-  if (size > UVM_SPAN_MAX_BIT / 8u) return NULL;
+#ifdef UVM_WIRE_PROVIDERS
+#ifdef __wasm__
+__attribute__((import_module("uvm"), import_name("wire_dispatch")))
+extern int32_t uvm_host_wire_dispatch(
+  uint32_t slot, const uint8_t *input, uint32_t input_size,
+  const uint8_t **output, uint32_t *output_size);
 
-  /* Reset object arena & pools ONLY on first init or cleanly reset scratch arena!
-   * Wait: after a clean Perceus run (`live_rc_objects == 0`), all RC chunks and
-   * freelists are 100% reusable — and resetting chunks + freelists to empty bump
-   * state between whole requests is ALSO O(num_chunks) (~1-5 chunks) and guarantees
-   * zero cross-request fragmentation! */
+uint8_t *uvm_provider_alloc(uint32_t size) {
+  if (!G_RT.provider_active || size > UVM_SPAN_MAX_BIT / 8u) return NULL;
+  return (uint8_t *)uvm_scratch_alloc(&G_RT, (size_t)size + 24u);
+}
+
+uint32_t uvm_provider_dispatches(void) { return G_RT.provider_stats.dispatches; }
+uint32_t uvm_provider_accepted(void) { return G_RT.provider_stats.accepted; }
+uint32_t uvm_provider_fallbacks(void) { return G_RT.provider_stats.fallbacks; }
+#endif
+
+static UVal uvm_read_provider_output(
+  UVMRuntime *rt, const uint8_t *raw, uint32_t size,
+  const uint8_t *header, uint32_t header_bits, int32_t sid
+) {
+  if (!raw || size > UVM_SPAN_MAX_BIT / 8u || size * 8u < header_bits) return UVAL_FAIL;
+  uint32_t full = header_bits >> 3;
+  uint32_t rem = header_bits & 7u;
+  uint8_t mask = (uint8_t)(0xffu << (8u - rem));
+  if (memcmp(raw, header, full) != 0 ||
+      (rem != 0u && (raw[full] & mask) != (header[full] & mask))) return UVAL_FAIL;
+
+  /* The bit reader needs a guard, including for host-owned frames. */
+  uint8_t *bytes = (uint8_t *)uvm_scratch_alloc(rt, (size_t)size + 24u);
+  memcpy(bytes, raw, size);
+  memset(bytes + size, 0, 24u);
+  uint32_t limit = size * 8u;
+  uint32_t end = uvm_scan_payload(rt, bytes, header_bits, limit, sid, 2);
+  if (end == UINT32_MAX || limit - end >= 8u ||
+      uvm_peek_u32(bytes, end, limit - end) != 0u) return UVAL_FAIL;
+  return uvm_raw_bits_to_val(rt, bytes, header_bits, end, sid);
+}
+
+static int32_t uvm_try_wire_provider(
+  UVMRuntime *rt, uint32_t slot, UVal value,
+  const uint8_t *in_header, uint32_t in_bits, int32_t in_sid,
+  const uint8_t *out_header, uint32_t out_bits, int32_t out_sid, UVal *result
+) {
+  if (rt->provider_fault) return UVM_PROVIDER_ERROR;
+  rt->provider_stats.dispatches++;
+#ifndef __wasm__
+  if (!rt->provider_dispatch) {
+    rt->provider_stats.fallbacks++;
+    return UVM_PROVIDER_DECLINED;
+  }
+#endif
+  UScratchMark mark = uvm_scratch_mark(rt);
+  UBitWriter input;
+  uvm_bw_init(rt, &input, 256u);
+  uvm_bw_copy_bits(rt, &input, in_header, 0u, in_bits);
+  uvm_emit_val_to_bw(rt, &input, value, in_sid, 0);
+  uint32_t input_size = (uvm_bw_finish_bytes(rt, &input) + 7u) >> 3;
+  const uint8_t *output = NULL;
+  uint32_t output_size = 0u;
+  rt->provider_active = 1;
+#ifdef __wasm__
+  int32_t status = uvm_host_wire_dispatch(slot, input.buf, input_size, &output, &output_size);
+#else
+  int32_t status = rt->provider_dispatch(
+    rt->provider_context, slot, input.buf, input_size, &output, &output_size
+  );
+#endif
+  rt->provider_active = 0;
+  if (status == UVM_PROVIDER_OK) {
+    *result = uvm_read_provider_output(rt, output, output_size, out_header, out_bits, out_sid);
+    if (!*result) status = UVM_PROVIDER_ERROR;
+  }
+  uvm_scratch_restore(rt, mark);
+  switch (status) {
+    case UVM_PROVIDER_OK:
+    case UVM_PROVIDER_FAILED:
+      rt->provider_stats.accepted++;
+      return status;
+    case UVM_PROVIDER_DECLINED:
+      rt->provider_stats.fallbacks++;
+      return status;
+    default:
+      rt->provider_fault = 1;
+      return UVM_PROVIDER_ERROR;
+  }
+}
+#endif
+
+static void uvm_reset_arenas(UVMRuntime *rt) {
+  /* Bump storage and freelists are reused between complete requests. */
   for (UChunk *c = rt->chunks; c; c = c->next) c->used = 0u;
   rt->cur_chunk = NULL;
   for (uint32_t i = 0; i < UVM_NUM_POOLS; i++) rt->pools[i] = NULL;
@@ -2137,7 +2292,15 @@ uint8_t *uvm_prepare(uint32_t size) {
   rt->spec_stack = NULL;
   rt->spec_cap = 0u;
   rt->spec_top = 0u;
+  rt->live_rc_objects = 0;
+}
 
+static uint8_t *uvm_prepare_runtime(UVMRuntime *rt, uint32_t size) {
+  /* Every absolute input bit offset must fit in a span endpoint. */
+  if (size > UVM_SPAN_MAX_BIT / 8u) return NULL;
+  uvm_reset_arenas(rt);
+
+#ifndef UVM_LIVE_VALUES
   if (!rt->split_cache) {
     /* Allocate persistent 64K-entry split cache once outside resettable chunks */
     size_t sc_bytes = (size_t)UVM_SPLIT_CACHE_SIZE * sizeof(USplitEntry);
@@ -2158,6 +2321,7 @@ uint8_t *uvm_prepare(uint32_t size) {
       rt->split_epoch = 1u;
     }
   }
+#endif
 
   rt->stat_heap_allocs = 0u;
   rt->stat_heap_reuses = 0u;
@@ -2165,7 +2329,11 @@ uint8_t *uvm_prepare(uint32_t size) {
   rt->stat_split_hits = 0u;
   rt->stat_cont_pushes = 0u;
   rt->stat_kernel_calls = 0u;
-  rt->live_rc_objects = 0;
+#ifdef UVM_WIRE_PROVIDERS
+  rt->provider_stats = (UVMWireProviderStats){ 0u, 0u, 0u };
+  rt->provider_fault = 0;
+  rt->provider_active = 0;
+#endif
 
   rt->input_bytes = size;
   rt->input = (uint8_t *)uvm_scratch_alloc(rt, (size_t)size + 24u);
@@ -2173,12 +2341,15 @@ uint8_t *uvm_prepare(uint32_t size) {
   return rt->input;
 }
 
+#ifndef UVM_LIVE_VALUES
+uint8_t *uvm_prepare(uint32_t size) { return uvm_prepare_runtime(&G_RT, size); }
+
 /* Status codes:
  *   0 = OK (`uvm_output()` / `uvm_output_size()` contain complete k-wire frame)
  *   1 = FAILED (ordinary K partial failure `⊥`)
- *   2 = MALFORMED (invalid k-wire header, invalid union tag, truncation, or nonzero pad bits) */
-static int uvm_run_mode(int trusted) {
-  UVMRuntime *rt = &G_RT;
+ *   2 = MALFORMED (invalid k-wire header, invalid union tag, truncation, or nonzero pad bits)
+ *   3 = HOST_ERROR (a hosted provider failed at the boundary) */
+static int uvm_run_runtime(UVMRuntime *rt, int trusted) {
   int32_t hdr_bits = uvm_verify_input_header(rt);
   if (hdr_bits < 0) return 2;
 
@@ -2208,6 +2379,12 @@ static int uvm_run_mode(int trusted) {
 
   UVal root_in = uvm_slice_to_val(rt, rt->input, 1, NULL, (uint32_t)hdr_bits, end_bit, UVM_IN_SCHEMA_ID);
   UVal result = uvm_eval_entry(rt, root_in);
+#ifdef UVM_WIRE_PROVIDERS
+  if (rt->provider_fault) {
+    uval_drop(rt, result);
+    return UVM_WIRE_HOST_ERROR;
+  }
+#endif
   if (result == UVAL_FAIL) return 1;
 
   UBitWriter out_bw;
@@ -2222,8 +2399,197 @@ static int uvm_run_mode(int trusted) {
   return 0;
 }
 
-int uvm_run(void) { return uvm_run_mode(0); }
-int uvm_run_trusted(void) { return uvm_run_mode(1); }
+int uvm_run(void) { return uvm_run_runtime(&G_RT, 0); }
+int uvm_run_trusted(void) { return uvm_run_runtime(&G_RT, 1); }
+#endif
+
+#if !defined(__wasm__) && (defined(UVM_WIRE_PROVIDERS) || defined(UVM_LIVE_VALUES))
+static void uvm_free_chunks(UChunk *chunk) {
+  while (chunk) {
+    UChunk *next = chunk->next;
+    free(chunk);
+    chunk = next;
+  }
+}
+#endif
+
+#if defined(UVM_WIRE_PROVIDERS) && !defined(__wasm__)
+typedef struct {
+  UVMWireGuard guard;
+  UVMWireDispatch invoke;
+  void *context;
+} UBoundWireProvider;
+
+typedef struct {
+  UBoundWireProvider *providers;
+  uint32_t count;
+} UBoundWireSlot;
+
+typedef struct {
+  UBoundWireSlot *slots;
+  uint32_t count;
+} UBoundWireRegistry;
+
+UVMWireInstance *uvm_wire_instance_new(UVMWireDispatch dispatch, void *context) {
+  UVMRuntime *rt = (UVMRuntime *)calloc(1u, sizeof(UVMRuntime));
+  if (rt) {
+    rt->provider_dispatch = dispatch;
+    rt->provider_context = context;
+  }
+  return rt;
+}
+
+static int uvm_nonempty(const char *text) { return text && text[0]; }
+
+static const char *uvm_check_wire_provider(const UVMWireProvider *row) {
+  static const char alphabet[] = "23456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz";
+  const char *hash = row->contract.hash;
+  if (!hash || hash[0] != '@' || strlen(hash) != 45u || strspn(hash + 1, alphabet) != 44u) return "hash";
+  if (!uvm_nonempty(row->contract.input_key)) return "input layout";
+  if (!uvm_nonempty(row->contract.output_key)) return "output layout";
+  if (!uvm_nonempty(row->id)) return "implementation ID";
+  if (!uvm_nonempty(row->version)) return "implementation version";
+  if (!row->target || (strcmp(row->target, "native") && strcmp(row->target, "wasm"))) return "target";
+  if (!row->abi_version) return "ABI version";
+  if (!uvm_nonempty(row->calling_convention)) return "calling convention";
+  for (uint32_t i = 0; i < row->capability_count; i++) {
+    if (!row->capabilities || !uvm_nonempty(row->capabilities[i])) return "capabilities";
+  }
+  if (!row->invoke) return "implementation callback";
+  return NULL;
+}
+
+static int uvm_wire_provider_matches(
+  const UVMWireSlot *slot, const UVMWireProvider *row,
+  const char *const *capabilities, uint32_t capability_count
+) {
+  if (row->abi_version != UVM_WIRE_PROVIDER_ABI || strcmp(row->target, "native") ||
+      strcmp(row->calling_convention, UVM_WIRE_PROVIDER_CALL) ||
+      strcmp(row->contract.hash, slot->hash) || strcmp(row->contract.input_key, slot->input_key) ||
+      strcmp(row->contract.output_key, slot->output_key)) return 0;
+  for (uint32_t i = 0; i < row->capability_count; i++) {
+    uint32_t j = 0u;
+    while (j < capability_count && strcmp(row->capabilities[i], capabilities[j])) j++;
+    if (j == capability_count) return 0;
+  }
+  return 1;
+}
+
+static void uvm_free_wire_registry(void *context) {
+  UBoundWireRegistry *registry = (UBoundWireRegistry *)context;
+  for (uint32_t i = 0; i < registry->count; i++) free(registry->slots[i].providers);
+  free(registry->slots);
+  free(registry);
+}
+
+static int32_t uvm_dispatch_wire_registry(
+  void *context, uint32_t slot, const uint8_t *input, uint32_t size,
+  const uint8_t **output, uint32_t *output_size
+) {
+  const UBoundWireRegistry *registry = (const UBoundWireRegistry *)context;
+  if (slot >= registry->count) return UVM_PROVIDER_ERROR;
+  const UBoundWireSlot *bound = &registry->slots[slot];
+  for (uint32_t i = 0; i < bound->count; i++) {
+    const UBoundWireProvider *provider = &bound->providers[i];
+    if (provider->guard) {
+      int admitted = provider->guard(provider->context, slot, input, size);
+      if (admitted == 0) continue;
+      if (admitted != 1) return UVM_PROVIDER_ERROR;
+    }
+    *output = NULL;
+    *output_size = 0u;
+    int32_t status = provider->invoke(provider->context, slot, input, size, output, output_size);
+    if (status != UVM_PROVIDER_DECLINED) return status;
+  }
+  return UVM_PROVIDER_DECLINED;
+}
+
+UVMWireInstance *uvm_wire_registry_instance_new(
+  const UVMWireProvider *rows, uint32_t row_count,
+  const char *const *capabilities, uint32_t capability_count, const char **invalid_field
+) {
+  const char *error = NULL;
+  if (row_count && !rows) error = "registry";
+  for (uint32_t i = 0; !error && i < row_count; i++) error = uvm_check_wire_provider(&rows[i]);
+  for (uint32_t i = 0; !error && i < capability_count; i++) {
+    if (!capabilities || !uvm_nonempty(capabilities[i])) error = "host capabilities";
+  }
+  if (invalid_field) *invalid_field = error;
+  if (error) return NULL;
+  if (!row_count) {
+    UVMWireInstance *instance = uvm_wire_instance_new(NULL, NULL);
+    if (!instance && invalid_field) *invalid_field = "allocation";
+    return instance;
+  }
+
+  UBoundWireRegistry *registry = (UBoundWireRegistry *)calloc(1u, sizeof(UBoundWireRegistry));
+  if (!registry) goto allocation_failed;
+  uint32_t slot_count;
+  const UVMWireSlot *slots = uvm_wire_slots(&slot_count);
+  registry->slots = (UBoundWireSlot *)calloc(slot_count, sizeof(UBoundWireSlot));
+  if (!registry->slots) goto allocation_failed;
+  registry->count = slot_count;
+  for (uint32_t i = 0; i < slot_count; i++) {
+    UBoundWireSlot *bound = &registry->slots[i];
+    for (uint32_t j = 0; j < row_count; j++) {
+      if (uvm_wire_provider_matches(&slots[i], &rows[j], capabilities, capability_count)) bound->count++;
+    }
+    if (!bound->count) continue;
+    bound->providers = (UBoundWireProvider *)calloc(bound->count, sizeof(UBoundWireProvider));
+    if (!bound->providers) goto allocation_failed;
+    uint32_t next = 0u;
+    for (uint32_t j = 0; j < row_count; j++) {
+      const UVMWireProvider *row = &rows[j];
+      if (uvm_wire_provider_matches(&slots[i], row, capabilities, capability_count)) {
+        bound->providers[next++] = (UBoundWireProvider){ row->guard, row->invoke, row->context };
+      }
+    }
+  }
+  UVMWireInstance *instance = uvm_wire_instance_new(uvm_dispatch_wire_registry, registry);
+  if (!instance) goto allocation_failed;
+  instance->provider_context_free = uvm_free_wire_registry;
+  return instance;
+
+allocation_failed:
+  if (registry) uvm_free_wire_registry(registry);
+  if (invalid_field) *invalid_field = "allocation";
+  return NULL;
+}
+
+void uvm_wire_instance_free(UVMWireInstance *instance) {
+  if (!instance || instance->instance_running) return;
+  uvm_free_chunks(instance->chunks);
+  uvm_free_chunks(instance->scratch_chunks);
+  free(instance->split_cache);
+  if (instance->provider_context_free) instance->provider_context_free(instance->provider_context);
+  free(instance);
+}
+
+int uvm_wire_instance_run(
+  UVMWireInstance *instance, const uint8_t *input, uint32_t input_size,
+  const uint8_t **output, uint32_t *output_size
+) {
+  if (!instance || instance->instance_running || !output || !output_size) return UVM_WIRE_HOST_ERROR;
+  *output = NULL;
+  *output_size = 0u;
+  if (input_size && !input) return UVM_WIRE_MALFORMED;
+  uint8_t *buffer = uvm_prepare_runtime(instance, input_size);
+  if (!buffer) return UVM_WIRE_MALFORMED;
+  if (input_size) memcpy(buffer, input, input_size);
+  instance->instance_running = 1;
+  int status = uvm_run_runtime(instance, 0);
+  instance->instance_running = 0;
+  if (status == UVM_WIRE_OK) {
+    *output = instance->output;
+    *output_size = instance->output_bytes;
+  }
+  return status;
+}
+
+UVMWireProviderStats uvm_wire_instance_stats(const UVMWireInstance *instance) {
+  return instance->provider_stats;
+}
+#endif
 
 uint8_t *uvm_output(void) { return G_RT.output; }
 uint32_t uvm_output_size(void) { return G_RT.output_bytes; }

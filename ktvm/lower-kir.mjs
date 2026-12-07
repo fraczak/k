@@ -22,7 +22,9 @@
 
 import codes from "../codes.mjs";
 import { isIdentityIntrinsic, isIntrinsic, unsupportedIntrinsic } from "../intrinsics.mjs";
-import { objectToKIRP, relationPatternPropertyList, retypeObjectRelationForBackend } from "../kir.mjs";
+import {
+  objectToKIRP, relationPatternPropertyList, relationSourceHash, retypeObjectRelationForBackend
+} from "../kir.mjs";
 import { KTVMSchemaError, S, createModule } from "./ast.mjs";
 import {
   canonicalizePlistOrder,
@@ -60,7 +62,10 @@ function normalizeKIR(kirOrObject) {
     return { kir: kirOrObject, sourceObject: null };
   }
   if (kirOrObject.format === "k-object") {
-    return { kir: objectToKIRP(kirOrObject), sourceObject: kirOrObject };
+    return {
+      kir: objectToKIRP(kirOrObject, { includeRelationOrigins: true }),
+      sourceObject: kirOrObject
+    };
   }
   throw new Error(`Unsupported input format for kTVM lowering: '${kirOrObject.format}'`);
 }
@@ -902,7 +907,10 @@ export function compileKIRToKTVM(
   kirOrObject,
   entryName,
   concreteInputPlist,
-  { validate = true, verifyTables = true, allowRetypeFallback = true, useCache = true } = {}
+  {
+    validate = true, verifyTables = true, allowRetypeFallback = true, useCache = true,
+    preserveCallOrder = false
+  } = {}
 ) {
   const { kir, sourceObject } = normalizeKIR(kirOrObject);
   const resolvedEntry = resolveRelHash(kir, entryName || kir.main);
@@ -923,37 +931,41 @@ export function compileKIRToKTVM(
 
   const normalizedIn = mooreMinimize(closedInput, 0).plist;
   const inKey = mooreKey(normalizedIn, 0);
+  const cacheKey = JSON.stringify([resolvedEntry, inKey, preserveCallOrder]);
+  const loweringOptions = { validate, verifyTables, preserveCallOrder };
 
   if (useCache) {
     let byKir = COMPILE_CACHE.get(kirOrObject);
-    if (byKir && byKir.has(`${resolvedEntry}::${inKey}`)) {
-      return { ...byKir.get(`${resolvedEntry}::${inKey}`), cached: true };
+    if (byKir?.has(cacheKey)) {
+      return { ...byKir.get(cacheKey), cached: true };
     }
   }
 
   try {
-    const res = compileKIRInternal(kir, resolvedEntry, normalizedIn, { validate, verifyTables });
+    const res = compileKIRInternal(kir, resolvedEntry, normalizedIn, loweringOptions);
     if (useCache) {
       let byKir = COMPILE_CACHE.get(kirOrObject);
       if (!byKir) {
         byKir = new Map();
         COMPILE_CACHE.set(kirOrObject, byKir);
       }
-      byKir.set(`${resolvedEntry}::${inKey}`, res);
+      byKir.set(cacheKey, res);
     }
     return { ...res, cached: false };
   } catch (err) {
     // Optional fallback for non-converged `.ko` relations via retypeObjectRelationForBackend
     if (allowRetypeFallback && sourceObject && !(err instanceof KTVMSchemaError)) {
-      const retyped = retypeObjectRelationForBackend(sourceObject, resolvedEntry, normalizedIn);
-      const res = compileKIRInternal(retyped.kir, retyped.entryName, normalizedIn, { validate, verifyTables });
+      const retyped = retypeObjectRelationForBackend(sourceObject, resolvedEntry, normalizedIn, {
+        includeRelationOrigins: true
+      });
+      const res = compileKIRInternal(retyped.kir, retyped.entryName, normalizedIn, loweringOptions);
       return { ...res, cached: false, retyped: true };
     }
     throw err;
   }
 }
 
-function compileKIRInternal(kir, entryHash, entryInPlist, { validate, verifyTables }) {
+function compileKIRInternal(kir, entryHash, entryInPlist, { validate, verifyTables, preserveCallOrder }) {
   const findCode = makeCodeLookup(kir);
   const displayNames = buildDisplayNameMap(kir);
 
@@ -984,6 +996,7 @@ function compileKIRInternal(kir, entryHash, entryInPlist, { validate, verifyTabl
 
   const specMemo = new Map(); // `${relHash}::${mooreKey(inPlist)}` -> { procName, inPlist, outPlist }
   const emittedProcs = [];
+  const relationContracts = [];
   let procSeq = 0;
 
   function specializeRel(relHash, inPlist, isEntry = false, callerDesiredOut = null) {
@@ -1391,8 +1404,8 @@ function compileKIRInternal(kir, entryHash, entryInPlist, { validate, verifyTabl
             return { outVar: gated, outPlist: UNIT_PLIST };
           }
 
-          // Canonical field order for `mux`
-          let fields = [...exp.fields].sort((a, b) => compareLabels(a.label, b.label));
+          let fields = [...exp.fields];
+          if (!preserveCallOrder) fields.sort((a, b) => compareLabels(a.label, b.label));
 
           // Rule 1: Demux input product ONCE if all branches only project fields!
           const wholeUses = analyzeFieldUses({ op: "product", fields });
@@ -1400,7 +1413,7 @@ function compileKIRInternal(kir, entryHash, entryInPlist, { validate, verifyTabl
 
           // Rule 2: Common leading `/tag` hoisting on any field used 2+ times with same tag!
           // (Transforms `_reverse`'s `.xs /cons .cdr` + `.xs /cons .car` into ZERO tees!)
-          if (curScope.kind === "fields") {
+          if (!preserveCallOrder && curScope.kind === "fields") {
             const fieldUseCounts = new Map();
             for (const f of fields) {
               const u = analyzeFieldUses(f.expr);
@@ -1568,6 +1581,8 @@ function compileKIRInternal(kir, entryHash, entryInPlist, { validate, verifyTabl
             loweredFields.push({ label: f.label, varName: res.outVar, plist: res.outPlist });
           }
 
+          // Layout order is independent of evaluation order.
+          if (preserveCallOrder) loweredFields.sort((a, b) => compareLabels(a.label, b.label));
           const prodPl = composeClosedProductPlist(loweredFields.map((f) => ({ label: f.label, plist: f.plist })));
           const muxOut = emitChan(stmts, prodPl, "prod");
           stmts.push({
@@ -1607,7 +1622,9 @@ function compileKIRInternal(kir, entryHash, entryInPlist, { validate, verifyTabl
           // Analyze leading guards & prune statically dead branches!
           const liveBranches = [];
           for (const br of exp.items) {
-            const g = computeLeadingGuards(br);
+            // In a hosted build a later failed test cannot skip an earlier call
+            // that could report a host error.
+            const g = preserveCallOrder ? new Map() : computeLeadingGuards(br);
             if (g === "DEAD") continue;
             let dead = false;
             const filteredGuards = new Map();
@@ -1731,6 +1748,13 @@ function compileKIRInternal(kir, entryHash, entryInPlist, { validate, verifyTabl
       attrs,
       body: bodyStmts
     });
+    const hash = relationSourceHash(kir, relHash);
+    if (hash) relationContracts.push({
+      proc: procName,
+      hash,
+      input: inSchemaRec.plist,
+      output: outSchemaRec.plist
+    });
 
     return specRec;
   }
@@ -1755,7 +1779,8 @@ function compileKIRInternal(kir, entryHash, entryInPlist, { validate, verifyTabl
     module: monoModule,
     entry: rootSpec.procName,
     inputPlist: rootSpec.inPlist,
-    outputPlist: rootSpec.outPlist
+    outputPlist: rootSpec.outPlist,
+    relationContracts
   };
 }
 

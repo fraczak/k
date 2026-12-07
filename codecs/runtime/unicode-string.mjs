@@ -235,6 +235,8 @@ function stringValueToText(value) {
 }
 
 export {
+  byteProduct,
+  parseByteProduct,
   codePointToUnicodeValue,
   unicodeValueToCodePoint,
   textToStringValue,

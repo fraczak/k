@@ -45,7 +45,13 @@ const floatView = new DataView(new ArrayBuffer(8));
 
 export function encodeNumberToValue(number) {
   floatView.setFloat64(0, number, false);
-  const bits = floatView.getBigUint64(0, false);
+  return encodeFloat64Bits(floatView.getBigUint64(0, false));
+}
+
+export function encodeFloat64Bits(bits) {
+  if (typeof bits !== "bigint" || bits < 0n || bits > 0xffffffffffffffffn) {
+    throw new RangeError("Expected an unsigned 64-bit IEEE encoding");
+  }
   const sign = Number((bits >> 63n) & 1n);
   const exponent = Number((bits >> 52n) & 0x7ffn);
   const fraction = bits & ((1n << 52n) - 1n);
@@ -84,7 +90,7 @@ function parseBitsProduct(value, maxBit, where) {
   return n;
 }
 
-export function decodeValueToNumber(value) {
+export function decodeFloat64Bits(value) {
   const product = requireProduct(value, "float64");
   const sign = requireVariant(product.sign, "float64.sign");
   if (sign.tag !== "+" && sign.tag !== "-") {
@@ -93,12 +99,11 @@ export function decodeValueToNumber(value) {
   const exponent = parseBitsProduct(product.exponent, 10, "float64.exponent");
   const fraction = parseBitsProduct(product.fraction, 51, "float64.fraction");
 
-  const bits =
-    (BigInt(sign.tag === "-" ? 1 : 0) << 63n) |
-    (exponent << 52n) |
-    fraction;
+  return (BigInt(sign.tag === "-" ? 1 : 0) << 63n) | (exponent << 52n) | fraction;
+}
 
-  floatView.setBigUint64(0, bits, false);
+export function decodeValueToNumber(value) {
+  floatView.setBigUint64(0, decodeFloat64Bits(value), false);
   return floatView.getFloat64(0, false);
 }
 
