@@ -9,6 +9,9 @@ compiler derives structural input and output contracts.
 [Getting started](DOCS/GETTING_STARTED.md) ·
 [Documentation](DOCS/README.md)
 
+[K: the programming language](https://zenodo.org/records/23652382) ·
+[kTVM: A Packed-Wire Execution Model and Compiler for K](https://zenodo.org/records/24653605)
+
 ## Try it locally
 
 Use Node.js 22 or later for development. The package supports Node.js 18

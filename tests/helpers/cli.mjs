@@ -67,7 +67,7 @@ export function withCompiledLibrary(source, test) {
       succeeds(node(args), `compile ${sources[i]}`);
       library = nextLibrary;
     }
-    test(library);
+    return test(library);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

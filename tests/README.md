@@ -60,9 +60,10 @@ expected values, and case descriptions reused by supported execution paths.
 A rendered payload alone can hide envelope differences, so keep pattern
 comparisons when checking structural correctness.
 
-Arithmetic tests share CLI setup in `helpers/cli.mjs`. They run
-`lib/integer.k` through `k.mjs` and compare numerical results with BigInt;
-codec modules prepare and decode the wire values in process. The dedicated
+Arithmetic tests share CLI setup in `helpers/cli.mjs` and compare numerical
+results with BigInt. The division matrix reuses one UVM Wasm runner per
+projection for its ten operand pairs. Separate `k.mjs` cases cover both
+projections with literal power-of-two and general divisors. The dedicated
 codec and shell suites cover the codec command-line boundary.
 
 ## Adding coverage

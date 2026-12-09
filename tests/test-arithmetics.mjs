@@ -1,7 +1,17 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { composePattern, Value } from "../Value.mjs";
+import { INT_PATTERN, parse as parseInteger, print as printInteger } from "../codecs/int.mjs";
+import { decodeWire, encodeToWire } from "../codecs/runtime/prefix-codec.mjs";
+import { compileObject, decodeObject, loadLibrary } from "../object.mjs";
+import { compileUVMTarget } from "../uvm/index.mjs";
 import { withCompiledLibrary, runLibrary, integer, succeeds } from "./helpers/cli.mjs";
 
 const large = "11111112222223333334444444555555666666777777788888899999900000011111122222233333344444455555";
+const divmodProjections = [
+  ["q", (x, y) => x / y],
+  ["r", (x, y) => x % y]
+];
 
 function kPosInt(value) {
   const bits = BigInt(value).toString(2);
@@ -12,8 +22,8 @@ function kPosInt(value) {
   return `${expr} |+`;
 }
 
-withCompiledLibrary(["lib/integer.k"], (library) => {
-  const run = (aliases, source, input) => runLibrary(library, aliases, source, input);
+const library = withCompiledLibrary(["lib/integer.k"], (libraryPath) => {
+  const run = (aliases, source, input) => runLibrary(libraryPath, aliases, source, input);
   const n = BigInt(large);
   for (const [op, expected] of [
     ["plus", n + n + 1n], ["minus", 1n], ["times", n * (n + 1n)]
@@ -24,18 +34,12 @@ withCompiledLibrary(["lib/integer.k"], (library) => {
 
   succeeds(run(["dec", "zero?"], "dec dec zero?", "2"),
     "decrement normalization");
-  for (const [x, divisor] of [
-    ["0", "7"], ["3", "7"], ["4", "1"], ["10", "2"], ["12", "3"],
-    ["11", "3"], ["12", "12"], ["100", "7"], ["-100", "7"], ["1000", "10"]
-  ]) {
-    const a = BigInt(x), b = BigInt(divisor);
-    const aliases = ["divmod"];
-    for (const [projection, expected] of [
-      [".q", a / b], [".r", a % b]
-    ]) {
-      const source = `{() x, ${kPosInt(divisor)} y} divmod ${projection}`;
-      assert.equal(integer(run(aliases, source, x), source), String(expected),
-        `divmod(${x}, ${divisor}) ${projection}`);
+  // Exercise literal power-of-two and general divisors through the default CLI.
+  for (const [x, divisor] of [["10", "2"], ["11", "3"]]) {
+    for (const [field, oracle] of divmodProjections) {
+      const source = `{() x, ${kPosInt(divisor)} y} divmod .${field}`;
+      assert.equal(integer(run(["divmod"], source, x), source), String(oracle(BigInt(x), BigInt(divisor))),
+        `CLI divmod(${x}, ${divisor}).${field}`);
     }
   }
 
@@ -59,6 +63,34 @@ withCompiledLibrary(["lib/integer.k"], (library) => {
     [["gcd"], `{${kPosInt(4)} x, ${kPosInt(0)} y} gcd`, "4"],
     [["lcm"], `{${kPosInt(4)} x, ${kPosInt(6)} y} lcm`, "12"]
   ]) assert.equal(integer(run(aliases, source), source), expected, source);
+
+  return loadLibrary(decodeObject(readFileSync(libraryPath)));
 });
+
+const pairPattern = composePattern("closed-product", [["x", INT_PATTERN], ["y", INT_PATTERN]]);
+const divmodCases = [
+  ["0", "7"], ["3", "7"], ["4", "1"], ["10", "2"], ["12", "3"],
+  ["11", "3"], ["12", "12"], ["100", "7"], ["-100", "7"], ["1000", "10"]
+].map(([x, divisor]) => ({
+  x: BigInt(x),
+  divisor: BigInt(divisor),
+  wire: encodeToWire(Value.product({ x: parseInteger(x), y: parseInteger(divisor) }), pairPattern)
+}));
+
+// Both operands use the same envelope in every case, so each runner can be reused.
+for (const [field, oracle] of divmodProjections) {
+  const object = compileObject(`divmod .${field}`, { libraries: [library], useSpecs: ["divmod"] });
+  const runner = await compileUVMTarget(object, pairPattern, { target: "wasm" });
+  try {
+    for (const { x, divisor, wire } of divmodCases) {
+      const label = `UVM Wasm divmod(${x}, ${divisor}).${field}`;
+      const result = await runner.execute(wire);
+      assert.equal(result.status, "OK", label);
+      assert.equal(printInteger(decodeWire(result.wire).value), String(oracle(x, divisor)), label);
+    }
+  } finally {
+    await runner.close();
+  }
+}
 
 console.log("arithmetic CLI and BigInt oracles: ok");
