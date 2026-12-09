@@ -5,6 +5,26 @@ All notable changes to this project will be documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [9.4.0] — 2026-12-09 — Trusted Wire Ingress
+
+- Add `--trusted` (`{ trusted: true }`) wire-ingress mode across `k`, `k-vm`,
+  `k-wasm`, `k-wasm-run`, `k-llvm`, `k-native-run`, standalone native binaries,
+  `k-print`, `k-show`, and codec `--print` commands, keeping full `safe` payload
+  validation as the default.
+- Preserve `EOF` checks and `pattern[]` header / contract verification in both
+  modes while skipping upfront payload scanning in `trusted` mode, enabling
+  $O(1)$ lazy span ingress in UVM (`UVM_SPAN_LAZY_END`, proved disjoint from
+  concrete input bit offsets in [formal/UVM.lean](formal/UVM.lean)), $O(1)$
+  fixed-width framing in kTVM, and deferred opaque spans in the polymorphic
+  handle adapter.
+- Elide redundant `uvm_kin_init` and `drain_guard` payload scans on unused
+  inputs in fused UVM `@kernel`s.
+- Document the `safe` vs. `trusted` boundary contract and per-engine behavior in
+  [WIRE_FORMAT.md](codecs/WIRE_FORMAT.md#ingress-validation-safe-and-trusted-modes)
+  and [STANDALONE.md](DOCS/STANDALONE.md#safe-and-trusted-wire-ingress), link
+  published papers in [README.md](README.md), and reuse UVM Wasm runners in the
+  division arithmetic suite.
+
 ## [9.3.0] — 2026-12-06 — Polymorphic Relation Compilation
 
 - Compile supported polymorphic relations once for kVM, kTVM, and UVM, then
