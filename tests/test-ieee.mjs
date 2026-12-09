@@ -6,7 +6,9 @@ import k from "../index.mjs";
 import { compileLibrary, loadLibrary } from "../object.mjs";
 import { Value } from "../Value.mjs";
 import { compileWasmArtifact, instantiateWasmArtifact } from "../backends/wasm/src/wasm.mjs";
-import { decodeValueToNumber, encodeNumberToValue } from "../codecs/ieee.mjs";
+import { decodeFloat64Bits, decodeValueToNumber, encodeNumberToValue, FLOAT64_PATTERN } from "../codecs/ieee.mjs";
+import { encodeToWire } from "../codecs/runtime/prefix-codec.mjs";
+import { encodePatternHeaderBits } from "../uvm/schema-analyze.mjs";
 import { parseIntStr } from "../codecs/int.mjs";
 import { withCompiledLibrary, useSpecsFor } from "./helpers/cli.mjs";
 
@@ -74,8 +76,22 @@ for (const [label, v, z, fin, inf, nan] of [
 
 assert.ok(runRel("zero_exponent?", runRel("exp0", Value.product({}))));
 assert.equal(runRel("all_ones_exponent?", runRel("exp0", Value.product({}))), undefined);
-assert.ok(runRel("all_ones_exponent?", pi.product.exponent));
-assert.equal(runRel("zero_exponent?", pi.product.exponent), undefined);
+assert.ok(runRel("all_ones_exponent?", pi.product["1_exp11"]));
+assert.equal(runRel("zero_exponent?", pi.product["1_exp11"]), undefined);
+
+// Wire-aligned MSB-to-LSB IEEE-754 payload check
+const floatHeaderBits = encodePatternHeaderBits(FLOAT64_PATTERN).bitLen;
+for (const sample of [0, -0, 1, -2.5, 123, 5e-324, Number.MAX_VALUE, Infinity, -Infinity]) {
+  const val = encodeNumberToValue(sample);
+  const wire = encodeToWire(val, FLOAT64_PATTERN);
+  let wireWord = 0n;
+  for (let i = 0; i < 64; i++) {
+    const bitOffset = floatHeaderBits + i;
+    const bit = (wire[bitOffset >> 3] >> (7 - (bitOffset & 7))) & 1;
+    wireWord = (wireWord << 1n) | BigInt(bit);
+  }
+  assert.equal(wireWord, decodeFloat64Bits(val), `wire payload must match IEEE-754 word for ${sample}`);
+}
 
 // 2. Sign negation
 assert.ok(Object.is(decodeValueToNumber(runRel("negate_float64", pz)), -0));

@@ -123,7 +123,7 @@ function toJsonValue(value) {
   }
 
   // Distinguish object from number by shape first.
-  const numberKeys = ["exponent", "fraction", "sign"];
+  const numberKeys = ["0_sign", "1_exp11", "2_fraction"];
   if (keys.length === numberKeys.length && numberKeys.every((key) => key in product)) {
     return decodeValueToNumber(value);
   }

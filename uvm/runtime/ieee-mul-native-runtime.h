@@ -1,4 +1,4 @@
-/* Included after the generated contract and k-wire bit tables. */
+/* Included after the generated contract and wire-aligned k-wire templates. */
 #include <stdlib.h>
 
 struct UVMIeeeMulNative {
@@ -10,10 +10,34 @@ static uint64_t wire_bit(const uint8_t *bytes, uint32_t offset) {
   return (bytes[offset >> 3] >> (7u - (offset & 7u))) & 1u;
 }
 
+static uint64_t load_be64(const uint8_t *p) {
+  return ((uint64_t)p[0] << 56) | ((uint64_t)p[1] << 48) |
+         ((uint64_t)p[2] << 40) | ((uint64_t)p[3] << 32) |
+         ((uint64_t)p[4] << 24) | ((uint64_t)p[5] << 16) |
+         ((uint64_t)p[6] << 8)  | (uint64_t)p[7];
+}
+
 static uint64_t read_operand(const uint8_t *bytes, uint32_t offset) {
-  uint64_t bits = 0;
-  for (uint32_t i = 0; i < 64u; i++) bits |= wire_bit(bytes, offset + i) << input_order[i];
-  return bits;
+  const uint8_t *p = bytes + (offset >> 3);
+  const uint32_t shift = offset & 7u;
+  const uint64_t hi = load_be64(p);
+  if (!shift) return hi;
+  return (hi << shift) | ((uint64_t)p[8] >> (8u - shift));
+}
+
+static void write_operand(uint8_t *bytes, uint32_t offset, uint64_t bits) {
+  uint8_t *p = bytes + (offset >> 3);
+  const uint32_t shift = offset & 7u;
+  const uint64_t hi = shift ? (bits >> shift) : bits;
+  p[0] |= (uint8_t)(hi >> 56);
+  p[1] |= (uint8_t)(hi >> 48);
+  p[2] |= (uint8_t)(hi >> 40);
+  p[3] |= (uint8_t)(hi >> 32);
+  p[4] |= (uint8_t)(hi >> 24);
+  p[5] |= (uint8_t)(hi >> 16);
+  p[6] |= (uint8_t)(hi >> 8);
+  p[7] |= (uint8_t)hi;
+  if (shift) p[8] |= (uint8_t)(bits << (8u - shift));
 }
 
 static int32_t invoke(void *context, uint32_t slot, const uint8_t *input, uint32_t size,
@@ -34,10 +58,7 @@ static int32_t invoke(void *context, uint32_t slot, const uint8_t *input, uint32
 
   UVMIeeeMulNative *provider = context;
   memcpy(provider->output, output_template, sizeof(output_template));
-  for (uint32_t i = 0; i < 64u; i++) {
-    const uint32_t offset = result_start + i;
-    provider->output[offset >> 3] |= ((bits >> output_order[i]) & 1u) << (7u - (offset & 7u));
-  }
+  write_operand(provider->output, result_start, bits);
   *output = provider->output;
   *out_size = sizeof(provider->output);
   return UVM_PROVIDER_OK;

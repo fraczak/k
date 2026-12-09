@@ -1,13 +1,13 @@
 -- =============================================================================
--- lib/ieee.k -- IEEE-754 binary64 (Double Precision) Structural Model
+-- lib/ieee.k -- IEEE-754 binary64 (Double Precision) Wire-Aligned Model
 --
--- Self-contained module with double-precision
--- floating-point numbers as an algebraic record with LSB-first exponent and
--- significand fields matching codecs/ieee.mjs:
+-- Alternative double-precision floating-point representation whose canonical
+-- alphabetical field order on `k-wire` lays out the 64 payload bits in exact
+-- IEEE-754 MSB-to-LSB register order ([sign (1) | exp11 (11) | fraction (52)]):
 --   sign[]    = < {} +, {} - >
---   exp11[]   = { bit[] 0, ..., bit[] 10 }   -- bit 0 is LSB (2^0)
---   frac52[]  = { bit[] 0, ..., bit[] 51 }   -- bit 0 is LSB (2^-52)
---   float64[] = { sign[] sign, exp11[] exponent, frac52[] fraction }
+--   exp11[]   = { bit[] 00, ..., bit[] 10 }   -- '00' is MSB (2^10), '10' is LSB (2^0)
+--   frac52[]  = { bit[] 00, ..., bit[] 51 }   -- '00' is MSB (2^-1), '51' is LSB (2^-52)
+--   float64[] = { sign[] 0_sign, exp11[] 1_exp11, frac52[] 2_fraction }
 --
 -- Internal helper names use the `f64_` prefix so lib/ieee.k can be chained
 -- alongside lib/generic.k without name collisions.
@@ -25,15 +25,15 @@ bits[] = < {} _, B 0, B 1 > = B;
 sign[] = < {} +, {} - >;
 
 exp11[] = {
-  bit[] 0, bit[] 1, bit[] 2, bit[] 3,
-  bit[] 4, bit[] 5, bit[] 6, bit[] 7,
-  bit[] 8, bit[] 9, bit[] 10
+  bit[] 00, bit[] 01, bit[] 02, bit[] 03,
+  bit[] 04, bit[] 05, bit[] 06, bit[] 07,
+  bit[] 08, bit[] 09, bit[] 10
 };
 
 frac52[] = {
-  bit[] 0,  bit[] 1,  bit[] 2,  bit[] 3,
-  bit[] 4,  bit[] 5,  bit[] 6,  bit[] 7,
-  bit[] 8,  bit[] 9,  bit[] 10, bit[] 11,
+  bit[] 00, bit[] 01, bit[] 02, bit[] 03,
+  bit[] 04, bit[] 05, bit[] 06, bit[] 07,
+  bit[] 08, bit[] 09, bit[] 10, bit[] 11,
   bit[] 12, bit[] 13, bit[] 14, bit[] 15,
   bit[] 16, bit[] 17, bit[] 18, bit[] 19,
   bit[] 20, bit[] 21, bit[] 22, bit[] 23,
@@ -47,60 +47,60 @@ frac52[] = {
 };
 
 float64[] = {
-  sign[] sign,
-  exp11[] exponent,
-  frac52[] fraction
+  sign[] 0_sign,
+  exp11[] 1_exp11,
+  frac52[] 2_fraction
 };
 
 exp0 = {
-  {} |0 0, {} |0 1, {} |0 2, {} |0 3,
-  {} |0 4, {} |0 5, {} |0 6, {} |0 7,
-  {} |0 8, {} |0 9, {} |0 10
+  {} |0 10, {} |0 09, {} |0 08, {} |0 07,
+  {} |0 06, {} |0 05, {} |0 04, {} |0 03,
+  {} |0 02, {} |0 01, {} |0 00
 };
 
 f64_exp_ones = {
-  {} |1 0, {} |1 1, {} |1 2, {} |1 3,
-  {} |1 4, {} |1 5, {} |1 6, {} |1 7,
-  {} |1 8, {} |1 9, {} |1 10
+  {} |1 10, {} |1 09, {} |1 08, {} |1 07,
+  {} |1 06, {} |1 05, {} |1 04, {} |1 03,
+  {} |1 02, {} |1 01, {} |1 00
 };
 
 frac0 = {
-  {} |0 0,  {} |0 1,  {} |0 2,  {} |0 3,
-  {} |0 4,  {} |0 5,  {} |0 6,  {} |0 7,
-  {} |0 8,  {} |0 9,  {} |0 10, {} |0 11,
-  {} |0 12, {} |0 13, {} |0 14, {} |0 15,
-  {} |0 16, {} |0 17, {} |0 18, {} |0 19,
-  {} |0 20, {} |0 21, {} |0 22, {} |0 23,
-  {} |0 24, {} |0 25, {} |0 26, {} |0 27,
-  {} |0 28, {} |0 29, {} |0 30, {} |0 31,
-  {} |0 32, {} |0 33, {} |0 34, {} |0 35,
-  {} |0 36, {} |0 37, {} |0 38, {} |0 39,
-  {} |0 40, {} |0 41, {} |0 42, {} |0 43,
-  {} |0 44, {} |0 45, {} |0 46, {} |0 47,
-  {} |0 48, {} |0 49, {} |0 50, {} |0 51
+  {} |0 51,  {} |0 50,  {} |0 49,  {} |0 48,
+  {} |0 47,  {} |0 46,  {} |0 45,  {} |0 44,
+  {} |0 43,  {} |0 42,  {} |0 41, {} |0 40,
+  {} |0 39, {} |0 38, {} |0 37, {} |0 36,
+  {} |0 35, {} |0 34, {} |0 33, {} |0 32,
+  {} |0 31, {} |0 30, {} |0 29, {} |0 28,
+  {} |0 27, {} |0 26, {} |0 25, {} |0 24,
+  {} |0 23, {} |0 22, {} |0 21, {} |0 20,
+  {} |0 19, {} |0 18, {} |0 17, {} |0 16,
+  {} |0 15, {} |0 14, {} |0 13, {} |0 12,
+  {} |0 11, {} |0 10, {} |0 09, {} |0 08,
+  {} |0 07, {} |0 06, {} |0 05, {} |0 04,
+  {} |0 03, {} |0 02, {} |0 01, {} |0 00
 };
 
 f64_frac_qnan = {
-  {} |0 0,  {} |0 1,  {} |0 2,  {} |0 3,
-  {} |0 4,  {} |0 5,  {} |0 6,  {} |0 7,
-  {} |0 8,  {} |0 9,  {} |0 10, {} |0 11,
-  {} |0 12, {} |0 13, {} |0 14, {} |0 15,
-  {} |0 16, {} |0 17, {} |0 18, {} |0 19,
-  {} |0 20, {} |0 21, {} |0 22, {} |0 23,
-  {} |0 24, {} |0 25, {} |0 26, {} |0 27,
-  {} |0 28, {} |0 29, {} |0 30, {} |0 31,
-  {} |0 32, {} |0 33, {} |0 34, {} |0 35,
-  {} |0 36, {} |0 37, {} |0 38, {} |0 39,
-  {} |0 40, {} |0 41, {} |0 42, {} |0 43,
-  {} |0 44, {} |0 45, {} |0 46, {} |0 47,
-  {} |0 48, {} |0 49, {} |0 50, {} |1 51
+  {} |0 51,  {} |0 50,  {} |0 49,  {} |0 48,
+  {} |0 47,  {} |0 46,  {} |0 45,  {} |0 44,
+  {} |0 43,  {} |0 42,  {} |0 41, {} |0 40,
+  {} |0 39, {} |0 38, {} |0 37, {} |0 36,
+  {} |0 35, {} |0 34, {} |0 33, {} |0 32,
+  {} |0 31, {} |0 30, {} |0 29, {} |0 28,
+  {} |0 27, {} |0 26, {} |0 25, {} |0 24,
+  {} |0 23, {} |0 22, {} |0 21, {} |0 20,
+  {} |0 19, {} |0 18, {} |0 17, {} |0 16,
+  {} |0 15, {} |0 14, {} |0 13, {} |0 12,
+  {} |0 11, {} |0 10, {} |0 09, {} |0 08,
+  {} |0 07, {} |0 06, {} |0 05, {} |0 04,
+  {} |0 03, {} |0 02, {} |0 01, {} |1 00
 };
 
-pos_zero = { {} |+ sign, exp0 exponent, frac0 fraction };
-neg_zero = { {} |- sign, exp0 exponent, frac0 fraction };
-pos_inf  = { {} |+ sign, f64_exp_ones exponent, frac0 fraction };
-neg_inf  = { {} |- sign, f64_exp_ones exponent, frac0 fraction };
-qnan     = { {} |+ sign, f64_exp_ones exponent, f64_frac_qnan fraction };
+pos_zero = { {} |+ 0_sign, exp0 1_exp11, frac0 2_fraction };
+neg_zero = { {} |- 0_sign, exp0 1_exp11, frac0 2_fraction };
+pos_inf  = { {} |+ 0_sign, f64_exp_ones 1_exp11, frac0 2_fraction };
+neg_inf  = { {} |- 0_sign, f64_exp_ones 1_exp11, frac0 2_fraction };
+qnan     = { {} |+ 0_sign, f64_exp_ones 1_exp11, f64_frac_qnan 2_fraction };
 
 
 -- -----------------------------------------------------------------------------
@@ -132,31 +132,31 @@ f64_and4 = {
 } { .lo a, .hi b } f64_bit_and;
 
 f64_exp_any_one = {
-  { .0 0, .1 1, .2 2, .3 3 } f64_or4 g0,
-  { .4 0, .5 1, .6 2, .7 3 } f64_or4 g1,
-  { .8 0, .9 1, .10 2, {} |0 3 } f64_or4 g2
+  { .10 0, .09 1, .08 2, .07 3 } f64_or4 g0,
+  { .06 0, .05 1, .04 2, .03 3 } f64_or4 g1,
+  { .02 0, .01 1, .00 2, {} |0 3 } f64_or4 g2
 } { .g0 a, { .g1 a, .g2 b } f64_bit_or b } f64_bit_or;
 
 f64_exp_all_ones = {
-  { .0 0, .1 1, .2 2, .3 3 } f64_and4 g0,
-  { .4 0, .5 1, .6 2, .7 3 } f64_and4 g1,
-  { .8 0, .9 1, .10 2, {} |1 3 } f64_and4 g2
+  { .10 0, .09 1, .08 2, .07 3 } f64_and4 g0,
+  { .06 0, .05 1, .04 2, .03 3 } f64_and4 g1,
+  { .02 0, .01 1, .00 2, {} |1 3 } f64_and4 g2
 } { .g0 a, { .g1 a, .g2 b } f64_bit_and b } f64_bit_and;
 
 f64_frac_any_one = {
-  { .0  0, .1  1, .2  2, .3  3 } f64_or4 g0,
-  { .4  0, .5  1, .6  2, .7  3 } f64_or4 g1,
-  { .8  0, .9  1, .10 2, .11 3 } f64_or4 g2,
-  { .12 0, .13 1, .14 2, .15 3 } f64_or4 g3,
-  { .16 0, .17 1, .18 2, .19 3 } f64_or4 g4,
-  { .20 0, .21 1, .22 2, .23 3 } f64_or4 g5,
-  { .24 0, .25 1, .26 2, .27 3 } f64_or4 g6,
-  { .28 0, .29 1, .30 2, .31 3 } f64_or4 g7,
-  { .32 0, .33 1, .34 2, .35 3 } f64_or4 g8,
-  { .36 0, .37 1, .38 2, .39 3 } f64_or4 g9,
-  { .40 0, .41 1, .42 2, .43 3 } f64_or4 g10,
-  { .44 0, .45 1, .46 2, .47 3 } f64_or4 g11,
-  { .48 0, .49 1, .50 2, .51 3 } f64_or4 g12
+  { .51  0, .50  1, .49  2, .48  3 } f64_or4 g0,
+  { .47  0, .46  1, .45  2, .44  3 } f64_or4 g1,
+  { .43  0, .42  1, .41 2, .40 3 } f64_or4 g2,
+  { .39 0, .38 1, .37 2, .36 3 } f64_or4 g3,
+  { .35 0, .34 1, .33 2, .32 3 } f64_or4 g4,
+  { .31 0, .30 1, .29 2, .28 3 } f64_or4 g5,
+  { .27 0, .26 1, .25 2, .24 3 } f64_or4 g6,
+  { .23 0, .22 1, .21 2, .20 3 } f64_or4 g7,
+  { .19 0, .18 1, .17 2, .16 3 } f64_or4 g8,
+  { .15 0, .14 1, .13 2, .12 3 } f64_or4 g9,
+  { .11 0, .10 1, .09 2, .08 3 } f64_or4 g10,
+  { .07 0, .06 1, .05 2, .04 3 } f64_or4 g11,
+  { .03 0, .02 1, .01 2, .00 3 } f64_or4 g12
 } {
   { .g0 0, .g1 1, .g2 2, .g3  3 } f64_or4 a,
   { .g4 0, .g5 1, .g6 2, .g7  3 } f64_or4 b,
@@ -179,8 +179,8 @@ all_ones_exponent? = ?exp11[] {
 
 -- Classifies float64[] exponent into < zero, normal, ones >.
 f64_classify_exp = {
-  .exponent f64_exp_any_one any1,
-  .exponent f64_exp_all_ones all1
+  .1_exp11 f64_exp_any_one any1,
+  .1_exp11 f64_exp_all_ones all1
 } <
   { .any1 /0 _a, .all1 _b } {} |zero,
   { .any1 /1 _a, .all1 /0 _b } {} |normal,
@@ -189,7 +189,7 @@ f64_classify_exp = {
 
 zero_float64? = ?float64[] {
   f64_classify_exp /zero _e,
-  .fraction f64_frac_any_one /0 _f,
+  .2_fraction f64_frac_any_one /0 _f,
   () then
 } .then ?float64[];
 
@@ -200,20 +200,20 @@ finite_float64? = ?float64[] {
 
 inf_float64? = ?float64[] {
   f64_classify_exp /ones _e,
-  .fraction f64_frac_any_one /0 _f,
+  .2_fraction f64_frac_any_one /0 _f,
   () then
 } .then ?float64[];
 
 nan_float64? = ?float64[] {
   f64_classify_exp /ones _e,
-  .fraction f64_frac_any_one /1 _f,
+  .2_fraction f64_frac_any_one /1 _f,
   () then
 } .then ?float64[];
 
 negate_float64 = ?float64[] {
-  .sign < /+ {} |-, /- {} |+ > sign,
-  .exponent exponent,
-  .fraction fraction
+  .0_sign < /+ {} |-, /- {} |+ > 0_sign,
+  .1_exp11 1_exp11,
+  .2_fraction 2_fraction
 } ?float64[];
 
 
@@ -455,9 +455,9 @@ f64_pop11 =
   f64_pop4 { .v g0, .rest f64_pop4 r1 }
   { .g0 g0, .r1 .v g1, .r1 .rest f64_pop4 r2 } {
     {
-      .g0 .0 0,  .g0 .1 1,  .g0 .2 2,  .g0 .3 3,
-      .g1 .0 4,  .g1 .1 5,  .g1 .2 6,  .g1 .3 7,
-      .r2 .v .0 8, .r2 .v .1 9, .r2 .v .2 10
+      .g0 .0 10,  .g0 .1 09,  .g0 .2 08,  .g0 .3 07,
+      .g1 .0 06,  .g1 .1 05,  .g1 .2 04,  .g1 .3 03,
+      .r2 .v .0 02, .r2 .v .1 01, .r2 .v .2 00
     } exp,
     .r2 .rest rest
   };
@@ -477,22 +477,22 @@ f64_bits_to_frac52 =
   { .b0 b0, .r1 .blk b1, .r1 .rest f64_pop16 r2 }
   { .b0 b0, .b1 b1, .r2 .blk b2, .r2 .rest f64_pop4 r3 } {
     {
-      .b0 .p0 .0 0,  .b0 .p0 .1 1,  .b0 .p0 .2 2,  .b0 .p0 .3 3,
-      .b0 .p1 .0 4,  .b0 .p1 .1 5,  .b0 .p1 .2 6,  .b0 .p1 .3 7,
-      .b0 .p2 .0 8,  .b0 .p2 .1 9,  .b0 .p2 .2 10, .b0 .p2 .3 11,
-      .b0 .p3 .0 12, .b0 .p3 .1 13, .b0 .p3 .2 14, .b0 .p3 .3 15,
+      .b0 .p0 .0 51,  .b0 .p0 .1 50,  .b0 .p0 .2 49,  .b0 .p0 .3 48,
+      .b0 .p1 .0 47,  .b0 .p1 .1 46,  .b0 .p1 .2 45,  .b0 .p1 .3 44,
+      .b0 .p2 .0 43,  .b0 .p2 .1 42,  .b0 .p2 .2 41, .b0 .p2 .3 40,
+      .b0 .p3 .0 39, .b0 .p3 .1 38, .b0 .p3 .2 37, .b0 .p3 .3 36,
 
-      .b1 .p0 .0 16, .b1 .p0 .1 17, .b1 .p0 .2 18, .b1 .p0 .3 19,
-      .b1 .p1 .0 20, .b1 .p1 .1 21, .b1 .p1 .2 22, .b1 .p1 .3 23,
-      .b1 .p2 .0 24, .b1 .p2 .1 25, .b1 .p2 .2 26, .b1 .p2 .3 27,
-      .b1 .p3 .0 28, .b1 .p3 .1 29, .b1 .p3 .2 30, .b1 .p3 .3 31,
+      .b1 .p0 .0 35, .b1 .p0 .1 34, .b1 .p0 .2 33, .b1 .p0 .3 32,
+      .b1 .p1 .0 31, .b1 .p1 .1 30, .b1 .p1 .2 29, .b1 .p1 .3 28,
+      .b1 .p2 .0 27, .b1 .p2 .1 26, .b1 .p2 .2 25, .b1 .p2 .3 24,
+      .b1 .p3 .0 23, .b1 .p3 .1 22, .b1 .p3 .2 21, .b1 .p3 .3 20,
 
-      .b2 .p0 .0 32, .b2 .p0 .1 33, .b2 .p0 .2 34, .b2 .p0 .3 35,
-      .b2 .p1 .0 36, .b2 .p1 .1 37, .b2 .p1 .2 38, .b2 .p1 .3 39,
-      .b2 .p2 .0 40, .b2 .p2 .1 41, .b2 .p2 .2 42, .b2 .p2 .3 43,
-      .b2 .p3 .0 44, .b2 .p3 .1 45, .b2 .p3 .2 46, .b2 .p3 .3 47,
+      .b2 .p0 .0 19, .b2 .p0 .1 18, .b2 .p0 .2 17, .b2 .p0 .3 16,
+      .b2 .p1 .0 15, .b2 .p1 .1 14, .b2 .p1 .2 13, .b2 .p1 .3 12,
+      .b2 .p2 .0 11, .b2 .p2 .1 10, .b2 .p2 .2 09, .b2 .p2 .3 08,
+      .b2 .p3 .0 07, .b2 .p3 .1 06, .b2 .p3 .2 05, .b2 .p3 .3 04,
 
-      .r3 .v .0 48, .r3 .v .1 49, .r3 .v .2 50, .r3 .v .3 51
+      .r3 .v .0 03, .r3 .v .1 02, .r3 .v .2 01, .r3 .v .3 00
     } frac,
     .r3 .rest tail
   };
@@ -581,13 +581,13 @@ f64_pack_rounded = {
   .packed .tail tail
 } <
   { .sign sign, .eb /_ _eb, .frac frac, .tail /_ _t } {
-    .sign sign, exp0 exponent, .frac fraction
+    .sign 0_sign, exp0 1_exp11, .frac 2_fraction
   },
   { .sign sign, .eb /_ _eb, .frac frac, .tail /1 /_ _t } {
-    .sign sign, {} |_ |1 f64_bits_to_exp11 exponent, .frac fraction
+    .sign 0_sign, {} |_ |1 f64_bits_to_exp11 1_exp11, .frac 2_fraction
   },
   { .sign sign, .eb /1 eb, .frac frac, .tail /1 /_ _t } {
-    .sign sign, .eb |1 f64_bits_to_exp11 exponent, .frac fraction
+    .sign 0_sign, .eb |1 f64_bits_to_exp11 1_exp11, .frac 2_fraction
   },
   { .sign sign, .eb /1 eb, .frac frac, .tail /0 /1 /_ _t } {
     .sign sign,
@@ -595,10 +595,10 @@ f64_pack_rounded = {
     .frac frac
   } <
     { .eb1 /1 /1 /1 /1 /1 /1 /1 /1 /1 /1 /1 /_ _all1, .sign sign, .frac _f } {
-      .sign sign, f64_exp_ones exponent, frac0 fraction
+      .sign 0_sign, f64_exp_ones 1_exp11, frac0 2_fraction
     },
     { .eb1 eb1, .sign sign, .frac frac } {
-      .sign sign, .eb1 f64_bits_to_exp11 exponent, .frac fraction
+      .sign 0_sign, .eb1 f64_bits_to_exp11 1_exp11, .frac 2_fraction
     }
   >
 >;
@@ -614,16 +614,16 @@ f64_finish_normalized = {
   { .k_int x, f64_i_neg1075 y } f64_i_cmp cmp_min
 } <
   { .sign sign, .k_int _k, .rem _r, .den _d, .cmp_ovf < /eq, /gt > _o, .cmp_min _m } {
-    .sign sign, f64_exp_ones exponent, frac0 fraction
+    .sign 0_sign, f64_exp_ones 1_exp11, frac0 2_fraction
   },
   { .sign sign, .k_int _k, .rem _r, .den _d, .cmp_ovf /lt _o, .cmp_min /lt _m } {
-    .sign sign, exp0 exponent, frac0 fraction
+    .sign 0_sign, exp0 1_exp11, frac0 2_fraction
   },
   { .sign sign, .k_int _k, .rem /_ _r, .den _d, .cmp_ovf /lt _o, .cmp_min /eq _m } {
-    .sign sign, exp0 exponent, frac0 fraction
+    .sign 0_sign, exp0 1_exp11, frac0 2_fraction
   },
   { .sign sign, .k_int _k, .rem < /0, /1 > _r, .den _d, .cmp_ovf /lt _o, .cmp_min /eq _m } {
-    .sign sign, exp0 exponent, {} |_ |1 f64_bits_to_frac52 .frac fraction
+    .sign 0_sign, exp0 1_exp11, {} |_ |1 f64_bits_to_frac52 .frac 2_fraction
   },
   { .sign sign, .k_int k_int, .rem rem, .den den, .cmp_ovf /lt _o, .cmp_min /gt _m } {
     .sign sign,
@@ -717,7 +717,7 @@ ratio_to_float64 = {
   .num f64_trim_msb num,
   .den f64_trim_msb < /1 |1 > den
 } <
-  { .sign sign, .num /_ _n, .den _d } { .sign sign, exp0 exponent, frac0 fraction },
+  { .sign sign, .num /_ _n, .den _d } { .sign 0_sign, exp0 1_exp11, frac0 2_fraction },
   { .sign sign, .num /1 num, .den den } { .sign sign, .num |1 num, .den den } f64_ratio_nonzero
 >;
 

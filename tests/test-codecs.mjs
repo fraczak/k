@@ -351,7 +351,7 @@ console.log("8. Verifying fast string decoding & bounded rendering...");
 console.log("9. Verifying DJSON singleton pattern invariants...");
 {
   assert(Array.isArray(DjsonCodec.DJSON_PATTERN));
-  assert.equal(DjsonCodec.DJSON_PATTERN.length, 27);
+  assert.equal(DjsonCodec.DJSON_PATTERN.length, 28);
 
   const samples = [
     null,

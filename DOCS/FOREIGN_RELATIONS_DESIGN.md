@@ -325,20 +325,23 @@ field's range in differential fixtures, for example `2^700 × 2^300`. Use
 #### Equivalence on the exact-normal domain
 
 The following argument is for `float64_mul` with canonical hash
-`@kwmDMb489DShJZU3qcV9CPSX9PxULbHL7QcP8P2SBghb`, exported as `mul`. It uses the
-[K multiplication definition](../Examples/ieee-arithmetics.k#L6971).
+`@BMicaFUgqZLmiuc655ANQXqQpQ9zdHV9ZEcCuEqZmb2Y`, exported as `mul`. It uses the
+[K multiplication definition](../Examples/ieee-arithmetics.k#L6998).
 
 1. The guard excludes zeros, subnormals, infinities, and NaNs. The special
    cases in `float64_mul` fail and the finite arm runs. `xor_sign` computes the
    product sign. Both calls to `sig56_from_float64` take the normal path,
-   setting bit 55 and setting the remaining bits to zero.
+   setting the leading bit (`00`, weight $2^{55}$) and setting the remaining
+   bits (`01`..`55`) to zero.
 2. In `sig56_mul_unsigned`, the addend starts at the zero-extended first
-   significand and shifts left once per bit of the second. The accumulator
-   starts at zero. All selects before bit 55 keep it zero. The final select
-   adds $2^{55} \ll 55 = 2^{110}$, which fits the 112-bit accumulator. Bit
-   111 is zero, so the normalization mux selects `sig56_from_sig112_shift55`
-   and the unchanged preliminary exponent. That shift maps bit 110 to bit
-   55. Every low bit involved in sticky, guard, and round is zero.
+   significand and shifts left once per bit of the second (from LSB `55` up to
+   MSB `00`). The accumulator starts at zero. All selects before the leading
+   bit keep it zero. The final select adds $2^{55} \ll 55 = 2^{110}$, which
+   fits the 112-bit accumulator. The top bit (`000`, weight $2^{111}$) is zero,
+   so the normalization mux selects `sig56_from_sig112_shift55` and the
+   unchanged preliminary exponent. That shift maps weight $2^{110}$ (`001`) to
+   weight $2^{55}$ (`00`). Every low bit involved in sticky, guard, and round
+   (`53`..`55`) is zero.
 3. Each `full_adder` implements the single-bit sum and carry of the two
    operands plus the incoming carry. The 11-bit chain in `exp11_add_cin`
    therefore computes addition modulo 2048 when projected to `.sum`.
@@ -370,19 +373,22 @@ the same artifact with an empty registry. Both integrations record one
 accepted call on a hit or one K fallback on a miss. The separate
 `mul_float64` hash does not match the `mul` slot.
 
-On ARM64 with Node.js 22.23.1, an initial run measured the median of five
+On ARM64 with Node.js 22.23.4, a run measured the median of five
 batches of 32 admitted calls. The native build used `-O2` and the Wasm build
 used the bundled toolchain with `-O3`.
 
 | Target | Late-bound provider per call | K fallback per call |
 | --- | ---: | ---: |
-| Native | 1.35 µs | 5.15 ms |
-| Wasm | 2.76 ms | 8.84 ms |
+| Native | 1.06 µs | 3.99 ms |
+| Wasm | 2.02 ms | 6.76 ms |
 
-These are end-to-end timings for the closed entry. The native binding
-transfers the frame directly. The Wasm host binding includes K value
-decoding and encoding in JavaScript, alongside the `f64.mul` kernel in a
-separate Wasm module. Fixed-target lowering avoids that host round trip.
+These are end-to-end timings for the closed entry. Because `float64[]` orders
+`0_sign`, `1_exp11` (`00`..`10`), and `2_fraction` (`00`..`51`) alphabetically
+in IEEE-754 MSB-to-LSB bit order, the native binding loads and stores the
+64-bit IEEE words directly on the frame without per-bit scatter/gather tables.
+The Wasm host binding includes K value decoding and encoding in JavaScript,
+alongside the `f64.mul` kernel in a separate Wasm module. Fixed-target lowering
+avoids that host round trip.
 
 Standards conformance of the K library is a separate question. A semantic correction
 changes the canonical hash and requires fresh provider validation. Any later guard

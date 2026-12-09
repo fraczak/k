@@ -8,7 +8,7 @@ import { WIRE_PROVIDER_ABI, WIRE_PROVIDER_CALL } from "./wire-providers.mjs";
 import { compileWithBundledToolchain } from "./wasm-toolchain.mjs";
 
 // The equivalence argument applies to this definition and its closed contracts.
-export const IEEE_MUL_HASH = "@kwmDMb489DShJZU3qcV9CPSX9PxULbHL7QcP8P2SBghb";
+export const IEEE_MUL_HASH = "@BMicaFUgqZLmiuc655ANQXqQpQ9zdHV9ZEcCuEqZmb2Y";
 export const IEEE_MUL_GUARD_REVISION = "exact-normal-powers-of-two-1";
 
 function withFloat64(prefix) {
@@ -39,10 +39,13 @@ async function loadWasmMultiply() {
   return instance.exports.multiply;
 }
 
-function floatWireOrder(plist, node) {
-  const offsets = { exponent: 52, fraction: 0 };
-  return plist[node][1].flatMap(([field, child]) => field === "sign" ? [63] :
-    plist[child][1].map(([label]) => offsets[field] + Number(label)));
+function assertContiguousFloatWireOrder(plist, node) {
+  const msb = { "1_exp11": 62, "2_fraction": 51 };
+  const order = plist[node][1].flatMap(([field, child]) => field === "0_sign" ? [63] :
+    plist[child][1].map(([label]) => msb[field] - Number(label)));
+  if (order.length !== 64 || order.some((bit, index) => bit !== 63 - index)) {
+    throw new Error("Expected contiguous MSB-to-LSB IEEE-754 wire bit order");
+  }
 }
 
 /** Generate a native binding with its own guarded result buffer. */
@@ -55,8 +58,8 @@ export function generateUVMIeeeMulNativeC() {
   const outputTemplate = encodeToWire(Value.product({
     flags: Value.variant("none", unit), result: encodeFloat64Bits(0n)
   }), output.plist);
-  const inOrder = floatWireOrder(input.plist, input.plist[0][1][0][1]);
-  const outOrder = floatWireOrder(output.plist, output.plist[0][1][1][1]);
+  assertContiguousFloatWireOrder(input.plist, input.plist[0][1][0][1]);
+  assertContiguousFloatWireOrder(output.plist, output.plist[0][1][1][1]);
   const byteList = bytes => Array.from(bytes).join(", ");
   const c = readFileSync(new URL("./runtime/ieee-mul-native-runtime.h", import.meta.url), "utf8");
   return [
@@ -66,8 +69,6 @@ export function generateUVMIeeeMulNativeC() {
     `enum { input_header_bits = ${inHeader.bitLen}, result_start = ${outHeader.bitLen + 3} };`,
     `static const uint8_t input_header[] = { ${byteList(inHeader.bytes)} };`,
     `static const uint8_t output_template[] = { ${byteList(outputTemplate)} };`,
-    `static const uint8_t input_order[64] = { ${byteList(inOrder)} };`,
-    `static const uint8_t output_order[64] = { ${byteList(outOrder)} };`,
     c
   ].join("\n\n");
 }

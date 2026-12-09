@@ -1072,8 +1072,8 @@ assert.equal(
   "parse_json = " +
     "?@Pt3MwQwzUPxQKu58zXR3qUBHWTzfycx5bSZGzcK6EZQK[] " +
     "dj_json_value {.rest dj_ws /nil _, .value value} .value " +
-    "?@P5C7TQKTSPnFUkYkYzTudJamxAQ3T3fHbvZNqwWMfAA2[];  " +
-    "-- @3dPQGT29U9k4zMc8WizAimZtrhb6BHtY3UZEHtq7FPwN"
+    "?@YTu77wBNTpNAPhVxm4GVDWtCeS53WA5dwrYMRWVhW2HR[];  " +
+    "-- @xdh9dm7MuSdgCP7xGN3ivDtSVwWrM6n77yukUspDLGEi"
 );
 const shortThresholdState = createState();
 output = await evaluateInput(":max-pat-length", shortThresholdState);

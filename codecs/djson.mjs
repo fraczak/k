@@ -55,15 +55,15 @@ unified binary bit-trie:
 export const DJSON_PATTERN = patternFromFilter(`
 ? <
   {
-    < {} "+", {} "-" > sign,
+    < {} "+", {} "-" > 0_sign,
     {
-      < {} 0, {} 1 >=Bit 0,
-      Bit 1, Bit 2, Bit 3, Bit 4, Bit 5,
-      Bit 6, Bit 7, Bit 8, Bit 9, Bit 10
-    } exponent,
+      < {} 0, {} 1 >=Bit 00,
+      Bit 01, Bit 02, Bit 03, Bit 04, Bit 05,
+      Bit 06, Bit 07, Bit 08, Bit 09, Bit 10
+    } 1_exp11,
     {
-      Bit 0, Bit 1, Bit 2, Bit 3, Bit 4, Bit 5,
-      Bit 6, Bit 7, Bit 8, Bit 9, Bit 10, Bit 11,
+      Bit 00, Bit 01, Bit 02, Bit 03, Bit 04, Bit 05,
+      Bit 06, Bit 07, Bit 08, Bit 09, Bit 10, Bit 11,
       Bit 12, Bit 13, Bit 14, Bit 15, Bit 16, Bit 17,
       Bit 18, Bit 19, Bit 20, Bit 21, Bit 22, Bit 23,
       Bit 24, Bit 25, Bit 26, Bit 27, Bit 28, Bit 29,
@@ -71,7 +71,7 @@ export const DJSON_PATTERN = patternFromFilter(`
       Bit 36, Bit 37, Bit 38, Bit 39, Bit 40, Bit 41,
       Bit 42, Bit 43, Bit 44, Bit 45, Bit 46, Bit 47,
       Bit 48, Bit 49, Bit 50, Bit 51
-    } fraction
+    } 2_fraction
   } number,
 
   <

@@ -129,10 +129,14 @@ forward all accumulated definitions.
 `lib/ieee.k` contains the binary64 representation, constructors, identity
 predicates (`zero_float64?`, `finite_float64?`, `inf_float64?`, `nan_float64?`),
 negation (`negate_float64`), and rational/integer conversions
-(`ratio_to_float64`, `bits_to_float64`). Heavy floating-point arithmetic is in
-`Examples/ieee-arithmetics.k`; load that file after `lib/ieee.k` when arithmetic
-is needed. IEEE text parsing and formatting are handled at boundaries by
-`codecs/ieee.mjs`, while JSON decimal number parsing lives inside `lib/djson.k`.
+(`ratio_to_float64`, `bits_to_float64`). Its `float64[]` fields (`0_sign`,
+`1_exp11` with MSB-to-LSB bit fields `00`..`10`, and `2_fraction` with
+MSB-to-LSB bit fields `00`..`51`) sort alphabetically so that the 64 payload
+bits on `k-wire` appear in IEEE-754 big-endian word order. Heavy floating-point
+arithmetic is in `Examples/ieee-arithmetics.k`; load that file after
+`lib/ieee.k` when arithmetic is needed. IEEE text parsing and formatting are
+handled at boundaries by `codecs/ieee.mjs`, while JSON decimal number parsing
+lives inside `lib/djson.k`.
 
 `lib/djson.k` defines `parse_json`: `string[]` → `djson[]`, entirely in k.
 It consumes one complete RFC 8259 JSON document, including nested containers,
