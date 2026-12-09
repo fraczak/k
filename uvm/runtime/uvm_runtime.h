@@ -2565,9 +2565,9 @@ void uvm_wire_instance_free(UVMWireInstance *instance) {
   free(instance);
 }
 
-int uvm_wire_instance_run(
+static int uvm_wire_instance_run_mode(
   UVMWireInstance *instance, const uint8_t *input, uint32_t input_size,
-  const uint8_t **output, uint32_t *output_size
+  const uint8_t **output, uint32_t *output_size, int trusted
 ) {
   if (!instance || instance->instance_running || !output || !output_size) return UVM_WIRE_HOST_ERROR;
   *output = NULL;
@@ -2577,13 +2577,27 @@ int uvm_wire_instance_run(
   if (!buffer) return UVM_WIRE_MALFORMED;
   if (input_size) memcpy(buffer, input, input_size);
   instance->instance_running = 1;
-  int status = uvm_run_runtime(instance, 0);
+  int status = uvm_run_runtime(instance, trusted);
   instance->instance_running = 0;
   if (status == UVM_WIRE_OK) {
     *output = instance->output;
     *output_size = instance->output_bytes;
   }
   return status;
+}
+
+int uvm_wire_instance_run(
+  UVMWireInstance *instance, const uint8_t *input, uint32_t input_size,
+  const uint8_t **output, uint32_t *output_size
+) {
+  return uvm_wire_instance_run_mode(instance, input, input_size, output, output_size, 0);
+}
+
+int uvm_wire_instance_run_trusted(
+  UVMWireInstance *instance, const uint8_t *input, uint32_t input_size,
+  const uint8_t **output, uint32_t *output_size
+) {
+  return uvm_wire_instance_run_mode(instance, input, input_size, output, output_size, 1);
 }
 
 UVMWireProviderStats uvm_wire_instance_stats(const UVMWireInstance *instance) {

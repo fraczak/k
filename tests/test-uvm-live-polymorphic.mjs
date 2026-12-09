@@ -82,6 +82,11 @@ const extraStart = splitWireHeaderOnly(valid).headerBitLen;
 for (const bit of [extraStart, extraStart + 1]) malformed[bit >> 3] |= 1 << (7 - (bit & 7));
 assert.throws(() => proj.direct.execute(malformed), /ordinal/);
 assert.throws(() => proj.direct.execute(Buffer.concat([valid, Buffer.of(1)])), /padding/);
+assert.deepEqual(proj.direct.execute(malformed, { trusted: true }).wire, encodeToWire(unit, [empty]));
+assert.deepEqual(
+  proj.direct.execute(Buffer.concat([valid, Buffer.of(1)]), { trusted: true }).wire,
+  encodeToWire(unit, [empty])
+);
 assert.deepEqual(proj.direct.execute(valid).wire, encodeToWire(unit, [empty]));
 proj.direct.close();
 

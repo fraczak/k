@@ -133,9 +133,11 @@ failure continuation. Faults and invalid results raise an embedding error.
 
 For native, compile the generated C together with the host application. The
 [C embedding header](../uvm/runtime/wire-provider.h) declares the slot query,
-registry constructor, and wire entry point. Build rows using the manifest's
-canonical layout keys. Both targets accept an empty registry and retain their
-bindings for the lifetime of the instance.
+registry constructor, and wire entry points (`uvm_wire_instance_run` and
+`uvm_wire_instance_run_trusted`). Build rows using the manifest's canonical
+layout keys. Both targets accept an empty registry, retain their bindings for
+the lifetime of the instance, and support `trusted` ingress (`{ trusted: true }`
+in Wasm or `uvm_wire_instance_run_trusted` in C) at the outer call boundary.
 
 The exact-normal binary64 multiplication provider supplies a row for the
 `mul` definition in `Examples/ieee-arithmetics.k`. Import
@@ -216,8 +218,10 @@ releases those references even when their guest ticket has expired.
 For a polymorphic wire caller, `compileUVMLivePolymorphicWasm` produces a
 live carrier and attaches the polymorphic contract. Open it with
 `instantiateUVMLivePolymorphicWasm` and pass the original k-wire frame to
-`execute`. The adapter checks the envelope, represents opaque payloads as
-leases on the input frame, and restores the output under its bound schema.
+`execute(frame, { trusted })`. The adapter checks the envelope, represents
+opaque payloads as leases on the input frame, and restores the output under its
+bound schema (skipping upfront opaque-span and padding scans when `trusted` is
+`true`).
 The direct compile path currently handles structural carriers. The framed
 path also supports relations that need compiled wire operations.
 

@@ -72,6 +72,9 @@ void uvm_wire_instance_free(UVMWireInstance *instance);
 int uvm_wire_instance_run(
   UVMWireInstance *instance, const uint8_t *input, uint32_t input_size,
   const uint8_t **output, uint32_t *output_size);
+int uvm_wire_instance_run_trusted(
+  UVMWireInstance *instance, const uint8_t *input, uint32_t input_size,
+  const uint8_t **output, uint32_t *output_size);
 UVMWireProviderStats uvm_wire_instance_stats(const UVMWireInstance *instance);
 #endif
 

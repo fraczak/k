@@ -83,7 +83,10 @@ async function testOutcomeAndSnapshots() {
       assert.equal(result.stats.liveRcObjects, 0);
     }
   }
-  assert.equal(invocations, 2);
+  const paddedRed = Buffer.concat([red, Buffer.of(1)]);
+  assert.throws(() => bound.execute(paddedRed), TypeError);
+  assert.deepEqual(bound.execute(paddedRed, { trusted: true }).wire, first.wire);
+  assert.equal(invocations, 3);
 
   const same = await compileUVMWasm(source, selectedInput, { wireProviderHashes: [hash, hash] });
   assert.equal(same.artifactCacheKey, artifactCacheKey);
@@ -138,6 +141,7 @@ async function testOutcomeAndSnapshots() {
   assert.deepEqual(generated.providerManifest, manifest);
   await testNative(generated, `
     ${bytes("red", red)}
+    ${bytes("padded_red", paddedRed)}
     ${bytes("blue", blue)}
     ${bytes("first", first.wire)}
     ${bytes("second", second.wire)}
@@ -206,6 +210,14 @@ async function testOutcomeAndSnapshots() {
       assert(state.calls == 2);
       assert(uvm_wire_instance_stats(bound).accepted == 1);
       assert(uvm_wire_instance_stats(bound).fallbacks == 0);
+      {
+        const uint8_t *out = NULL;
+        uint32_t size = 0u;
+        assert(uvm_wire_instance_run(bound, padded_red, sizeof(padded_red), &out, &size) == UVM_WIRE_MALFORMED);
+        assert(uvm_wire_instance_run_trusted(bound, padded_red, sizeof(padded_red), &out, &size) == UVM_WIRE_OK);
+        assert(size == sizeof(first) && memcmp(out, first, size) == 0);
+        assert(state.calls == 3);
+      }
       state.mode = 1;
       run(bound, blue, sizeof(blue), NULL, 0);
       state.mode = 2;
