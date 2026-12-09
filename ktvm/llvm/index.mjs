@@ -166,10 +166,12 @@ export function executeKTVMExecutable(
   inputWire,
   {
     telemetry = false,
-    quota = null
+    quota = null,
+    trusted = false
   } = {}
 ) {
   const args = [];
+  if (trusted) args.push("--trusted");
   if (telemetry) args.push("--telemetry");
   if (quota?.maxSteps != null) args.push("--max-steps", String(quota.maxSteps));
   if (quota?.maxNodes != null) args.push("--max-nodes", String(quota.maxNodes));

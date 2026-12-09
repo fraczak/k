@@ -148,6 +148,11 @@ theorem input_bit_count_fits (size : BitVec 32) (h : size ≤ 0x0fffffff) :
     size * 8 ≤ 0x7fffffff := by
   bv_decide
 
+theorem lazy_span_end_disjoint (size finish : BitVec 32)
+    (hSize : size ≤ 0x0fffffff) (hFinish : finish ≤ size * 8) :
+    finish < 0x7fffffff := by
+  bv_decide
+
 def usesRC (word : BitVec 64) : Bool := (word &&& 1) == 0 && word != 0
 
 theorem span_round_trip (start finish : BitVec 31) :
@@ -172,6 +177,7 @@ theorem rc_dispatch (word : BitVec 64) :
 
 #print axioms lowering_preserves_outcome
 #print axioms input_bit_count_fits
+#print axioms lazy_span_end_disjoint
 #print axioms span_round_trip
 #print axioms immediate_round_trip
 #print axioms rc_dispatch

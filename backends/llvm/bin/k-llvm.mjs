@@ -45,6 +45,7 @@ function helpText() {
     "  --cache-dir path  Directory to store compiled native executables.",
     "  --no-cache        Compile in a temporary directory and discard.",
     "  --opt flag        Clang optimization level (-O0, -O1, -O2, -O3).",
+    "  --trusted         Trust incoming k-wire payload bits (still verifies header).",
     "  -h, --help        Show this help.",
     "",
     "Environment Variables:",
@@ -110,9 +111,9 @@ function computeCacheKey({
   return hash.digest("hex");
 }
 
-function runNativeExecutable(exePath, inputBuffer) {
+function runNativeExecutable(exePath, inputBuffer, { trusted = false } = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(exePath, [], {
+    const child = spawn(exePath, trusted ? ["--trusted"] : [], {
       stdio: ["pipe", "pipe", "inherit"]
     });
     const chunks = [];
@@ -141,6 +142,7 @@ async function main() {
   let useCache = true;
   let relation = null;
   let clangOpt = process.env.K_LLVM_CLANG_OPT || "-O1";
+  let trusted = false;
 
   const remainingArgs = [];
   while (rawArgs.length > 0) {
@@ -154,6 +156,9 @@ async function main() {
     } else if (arg === "--no-cache") {
       rawArgs.shift();
       useCache = false;
+    } else if (arg === "--trusted") {
+      rawArgs.shift();
+      trusted = true;
     } else if (arg === "--retype") {
       rawArgs.shift();
       relation = rawArgs.shift();
@@ -186,7 +191,7 @@ async function main() {
     throw new Error("No input wire data received on stdin");
   }
 
-  const { pattern: inputEnvelopePattern } = decodeWire(inputBuffer);
+  const { pattern: inputEnvelopePattern } = decodeWire(inputBuffer, { trusted });
 
   let exePath;
   let tempExeDir = null;
@@ -255,7 +260,7 @@ async function main() {
   }
 
   try {
-    const outputBuffer = await runNativeExecutable(exePath, inputBuffer);
+    const outputBuffer = await runNativeExecutable(exePath, inputBuffer, { trusted });
     stdout.write(outputBuffer);
   } finally {
     if (tempExeDir) {

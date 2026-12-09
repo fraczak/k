@@ -16,7 +16,7 @@ export const UVM_WASM_LINKER_FLAGS = [
   "--no-entry",
   "--export-memory",
   "-z", "stack-size=1048576",
-  ...["prepare", "run", "output", "output_size", ...STAT_EXPORTS.map(([name]) => name)]
+  ...["prepare", "run", "run_trusted", "output", "output_size", ...STAT_EXPORTS.map(([name]) => name)]
     .map((name) => `--export=uvm_${name}`)
 ];
 
@@ -35,14 +35,15 @@ export async function instantiateUVMWasm(wasmBytes) {
 
   return {
     ...(plan ? {} : { exports: ex }),
-    execute(wireBuffer) {
-      const state = plan && adaptPolymorphicInput(plan, wireBuffer);
+    execute(wireBuffer, options = {}) {
+      const trusted = Boolean(options?.trusted);
+      const state = plan && adaptPolymorphicInput(plan, wireBuffer, { trusted });
       const input = state ? state.wire : wireBuffer;
       const buf = Buffer.isBuffer(input) ? input : Buffer.from(input);
       const ptr = ex.uvm_prepare(buf.length) >>> 0;
       if (!ptr) throw new RangeError("UVM Wasm input frame exceeds limit");
       new Uint8Array(ex.memory.buffer, ptr, buf.length).set(buf);
-      const status = ex.uvm_run() | 0;
+      const status = (trusted && ex.uvm_run_trusted ? ex.uvm_run_trusted() : ex.uvm_run()) | 0;
       const wire = status === 0
         ? Buffer.from(new Uint8Array(ex.memory.buffer, ex.uvm_output() >>> 0, ex.uvm_output_size() >>> 0))
         : null;

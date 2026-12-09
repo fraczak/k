@@ -42,7 +42,10 @@ See the [standalone build and run guide](../../DOCS/STANDALONE.md) for
 `kvm-compile --target=wasm` and the other engine compilers.
 
 The runners read binary schema+payload data from stdin or an optional input
-filename. Compile tools read source from stdin when the program is omitted.
+filename. Pass `--trusted` to `k-wasm` or `k-wasm-run` when the input wire
+stream comes from a trusted K producer (see
+[wire ingress validation](../../codecs/WIRE_FORMAT.md#ingress-validation-safe-and-trusted-modes)).
+Compile tools read source from stdin when the program is omitted.
 Source files need a terminal expression; a `.klib` alone is not an executable
 input.
 
@@ -96,8 +99,9 @@ contract is needed.
 ## Limits and implementation
 
 The wire runner can forward the bytes for a proven identity after validating
-the complete payload and matching the canonical header. This path skips arena
-conversion. Frames with other headers go through the normal adapter.
+the complete payload (or after matching the canonical header and minimum
+fixed-width bounds in `--trusted` mode). This path skips arena conversion.
+Frames with other headers go through the normal adapter.
 
 A `.wasm` file still needs a host that understands the arena ABI and metadata.
 The CLI host is Node.js; the browser REPL bundles its own in-process adapter.

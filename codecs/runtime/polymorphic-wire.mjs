@@ -155,10 +155,86 @@ function readHandle(cursor, handles) {
   throw new Error("Compiled relation returned an invalid opaque handle");
 }
 
+function computeFixedBitWidths(layout) {
+  const n = layout.length;
+  // state: 0 = unvisited, 1 = visiting (cycle -> variable), 2 = computed
+  const state = new Uint8Array(n);
+  const widths = new Int32Array(n).fill(-1);
+
+  function solve(id) {
+    if (state[id] === 2) return widths[id];
+    if (state[id] === 1) return -1;
+    state[id] = 1;
+    const [kind, edges] = layout[id];
+    let result = -1;
+    if (kind === "closed-product") {
+      let sum = 0;
+      for (const [, target] of edges) {
+        const cw = solve(target);
+        if (cw < 0 || sum + cw > 0x3fffffff) {
+          sum = -1;
+          break;
+        }
+        sum += cw;
+      }
+      result = sum;
+    } else if (kind === "closed-union" && edges.length > 0) {
+      const tagBits = choiceWidth(edges.length);
+      let common = -2;
+      for (const [, target] of edges) {
+        const cw = solve(target);
+        if (cw < 0 || (common !== -2 && cw !== common)) {
+          common = -1;
+          break;
+        }
+        common = cw;
+      }
+      if (common >= 0 && tagBits + common <= 0x3fffffff) {
+        result = tagBits + common;
+      }
+    }
+    state[id] = 2;
+    widths[id] = result;
+    return result;
+  }
+
+  for (let i = 0; i < n; i++) solve(i);
+  return widths;
+}
+
 function scan(cursor, node) {
   const result = scanBufferAlignedOffset(cursor.wire, cursor.pos, cursor.layout, node);
   if (!result.ok) throw new TypeError(`Invalid k-wire payload: ${result.reason}`);
   cursor.pos = result.bitOffset;
+}
+
+function hasRemainingCursorTasks(tasks) {
+  for (let i = tasks.length - 1; i >= 0; i--) {
+    const t = tasks[i];
+    if (!t.leave && !t.writeRow && t.presence !== false) return true;
+  }
+  return false;
+}
+
+function scanOpaqueOrExtra(cursor, node, trusted, tasks) {
+  const start = cursor.pos;
+  if (!trusted) {
+    scan(cursor, node);
+    return { source: node, start, end: cursor.pos };
+  }
+  const fixed = cursor.fixedBits[node];
+  if (fixed >= 0) {
+    if (start + fixed > cursor.wire.length * 8) {
+      throw new TypeError("Invalid k-wire payload: Unexpected EOF");
+    }
+    cursor.pos = start + fixed;
+    return { source: node, start, end: cursor.pos };
+  }
+  if (!hasRemainingCursorTasks(tasks)) {
+    return { source: node, start, end: -1 };
+  }
+  scan(cursor, node);
+  return { source: node, start, end: cursor.pos };
 }
 
 function readTag(cursor, node) {
@@ -185,17 +261,19 @@ function checkPadding(cursor) {
   }
 }
 
-function readFrame(wire) {
+function readFrame(wire, trusted = false) {
   const { rawPlist, plist, headerBitLen, canonicalOrder } = splitWireHeaderOnly(wire);
   if (!canonicalOrder) throw new TypeError("The handle adapter requires canonical label order");
   propertyListToPattern(rawPlist);
-  return { wire, rawPlist, layout: plist, pos: headerBitLen };
+  const fixedBits = trusted ? computeFixedBitWidths(plist) : null;
+  return { wire, rawPlist, layout: plist, fixedBits, pos: headerBitLen };
 }
 
-export function adaptPolymorphicInput(plan, input) {
+export function adaptPolymorphicInput(plan, input, options = {}) {
+  const trusted = Boolean(options?.trusted);
   if (!(input instanceof Uint8Array)) throw new TypeError("Expected k-wire bytes");
   if (input.byteLength >= 0x10000000) throw new RangeError("k-wire frame exceeds handle adapter input limit");
-  const cursor = readFrame(Buffer.from(input));
+  const cursor = readFrame(Buffer.from(input), trusted);
   let bound;
   try {
     bound = intersectPropertyListPatterns(plan.contract, jointInput(cursor.rawPlist));
@@ -234,14 +312,13 @@ export function adaptPolymorphicInput(plan, input) {
       }
       const start = cursor.pos;
       if (task.contract === undefined) {
-        scan(cursor, source);
-        task.row?.set(task.label, { source, start, end: cursor.pos });
+        const span = scanOpaqueOrExtra(cursor, source, trusted, tasks);
+        task.row?.set(task.label, span);
         continue;
       }
       const [kind, edges] = plan.contract[task.contract];
       if (kind === "any") {
-        scan(cursor, source);
-        save({ source, start, end: cursor.pos });
+        save(scanOpaqueOrExtra(cursor, source, trusted, tasks));
         continue;
       }
 
@@ -285,12 +362,12 @@ export function adaptPolymorphicInput(plan, input) {
           tasks.push({ source: target, contract: child[1] });
         } else {
           writeTag(bits, carrierEdges, OTHER_LABEL);
-          scan(cursor, target);
-          save({ source, start, end: cursor.pos });
+          const payloadSpan = scanOpaqueOrExtra(cursor, target, trusted, tasks);
+          save({ source, start, end: payloadSpan.end });
         }
       }
     }
-    checkPadding(cursor);
+    if (!trusted) checkPadding(cursor);
     return {
       wire: frameEnvelopedWire(plan.inputPattern, bits),
       source: cursor,
@@ -305,6 +382,11 @@ export function adaptPolymorphicInput(plan, input) {
 function restoreSpan(bits, state, span, dstLayout, dst, equivalent) {
   if (!span || span.source === undefined) throw new TypeError("Expected an opaque value handle");
   const { source } = state;
+  if (span.end < 0) {
+    const resolveCursor = { wire: source.wire, layout: source.layout, pos: span.start };
+    scan(resolveCursor, span.source);
+    span.end = resolveCursor.pos;
+  }
   const key = `${span.source}:${dst}`;
   if (!equivalent.has(key)) {
     equivalent.set(key, schemasEquivalent(source.layout, span.source, dstLayout, dst));

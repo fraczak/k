@@ -47,6 +47,7 @@ function helpText() {
     "                   spec is 'name' or 'libname:localname'.",
     `  --engine name    ${DEFAULT_REPL_ENGINE} (default), uvm-native, or js-interpreter.`,
     "  --uvm            Shortcut for --engine=uvm-wasm.",
+    "  --trusted        Trust incoming k-wire payload bits (still verifies header).",
     "  -h, --help       Show this help.",
     "",
     "Examples:",
@@ -86,6 +87,7 @@ function parseArguments(args) {
   const libraries = [];
   const useSpecs = [];
   let engine = null;
+  let trusted = false;
   while (args[0]?.startsWith("--")) {
     const flag = args.shift();
     if (flag === "--lib") {
@@ -103,6 +105,8 @@ function parseArguments(args) {
       useSpecs.push(spec);
     } else if (flag === "--uvm") {
       engine = "uvm-wasm";
+    } else if (flag === "--trusted") {
+      trusted = true;
     } else if (flag === "--engine" || flag.startsWith("--engine=")) {
       const name = flag === "--engine" ? args.shift() ?? "" : flag.slice("--engine=".length);
       engine = resolveEngine(name, ENGINES);
@@ -118,35 +122,35 @@ function parseArguments(args) {
     throw new Error("-k is no longer supported; pass the source/object file path directly");
   }
   const inputPath = args.shift();
-  return { program: readProgram(argument), inputPath, engine, libraries, useSpecs };
+  return { program: readProgram(argument), inputPath, engine, libraries, useSpecs, trusted };
 }
 
-function executeInterpreter(executable, inputWire) {
-  const result = executable(decodeWire(inputWire).value);
+function executeInterpreter(executable, inputWire, { trusted = false } = {}) {
+  const result = executable(decodeWire(inputWire, { trusted }).value);
   if (result === undefined) throw new Error(UNDEFINED_RESULT);
   return encodeToWire(result, result.pattern);
 }
 
-async function executeUVM(object, inputWire, inputPattern, target) {
+async function executeUVM(object, inputWire, inputPattern, target, { trusted = false } = {}) {
   const { compileUVMTarget } = await import("./uvm/index.mjs");
   const runner = await compileUVMTarget(object, inputPattern, { target });
   try {
-    const result = await runner.execute(inputWire);
+    const result = await runner.execute(inputWire, { trusted });
     return result.wire;
   } finally {
     await runner.close();
   }
 }
 
-async function executeWire(executable, inputWire, target, explicitEngine) {
+async function executeWire(executable, inputWire, target, explicitEngine, { trusted = false } = {}) {
   const { plist, rawPlist } = splitWireHeaderOnly(inputWire);
   const object = isHydratedObject(executable) ? executable : hydrateObject(executable);
   const { rel } = resolveRelation(object);
   const closedInput = isClosedPlist(rawPlist);
-  const interpreter = () => executeInterpreter(objectToFunction(object), inputWire);
+  const interpreter = () => executeInterpreter(objectToFunction(object), inputWire, { trusted });
   if (!closedInput || !isClosedPlist(relationBoundaryPropertyList(rel))) {
     try {
-      const wire = await executeUVM(object, inputWire, null, target);
+      const wire = await executeUVM(object, inputWire, null, target, { trusted });
       if (wire !== null) return wire;
       throw new Error(explicitEngine ? "k expression failed in UVM (undefined result)" : UNDEFINED_RESULT);
     } catch (error) {
@@ -157,7 +161,7 @@ async function executeWire(executable, inputWire, target, explicitEngine) {
       }
     }
   }
-  const wire = await executeUVM(object, inputWire, plist, target);
+  const wire = await executeUVM(object, inputWire, plist, target, { trusted });
   if (wire !== null) return wire;
   if (!explicitEngine) return interpreter();
   throw new Error("k expression failed in UVM (undefined result)");
@@ -169,11 +173,11 @@ async function main(args) {
     return;
   }
 
-  let engine, explicitEngine, inputPath, executable;
+  let engine, explicitEngine, inputPath, executable, trusted;
   try {
     const options = parseArguments(args);
     const { program, libraries, useSpecs } = options;
-    ({ inputPath } = options);
+    ({ inputPath, trusted } = options);
     engine = options.engine ?? DEFAULT_REPL_ENGINE;
     explicitEngine = options.engine != null;
     if (engine === "js-interpreter") {
@@ -197,10 +201,10 @@ async function main(args) {
   for await (const chunk of inputStream) chunks.push(chunk);
   const inputWire = Buffer.concat(chunks);
   if (engine === "js-interpreter") {
-    stdout.write(executeInterpreter(executable, inputWire));
+    stdout.write(executeInterpreter(executable, inputWire, { trusted }));
   } else {
     const target = engine === "uvm-native" ? "llvm" : "wasm";
-    stdout.write(await executeWire(executable, inputWire, target, explicitEngine));
+    stdout.write(await executeWire(executable, inputWire, target, explicitEngine, { trusted }));
   }
 }
 

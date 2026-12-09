@@ -1,8 +1,10 @@
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 uint8_t *uvm_prepare(uint32_t size);
 int uvm_run(void);
+int uvm_run_trusted(void);
 uint8_t *uvm_output(void);
 uint32_t uvm_output_size(void);
 uint32_t uvm_stat_heap_allocs(void);
@@ -32,7 +34,11 @@ static int read_exact(uint8_t *dst, size_t n) {
   return 1;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+  int default_trusted = 0;
+  for (int i = 1; i < argc; i++) {
+    if (strcmp(argv[i], "--trusted") == 0) default_trusted = 1;
+  }
   uint8_t hdr[4];
   for (;;) {
     size_t r = fread(hdr, 1, 4, stdin);
@@ -40,11 +46,13 @@ int main(void) {
     if (r != 4) {
       if (!read_exact(hdr + r, 4 - r)) return 1;
     }
-    uint32_t size = read_u32_be(hdr);
+    uint32_t raw_hdr = read_u32_be(hdr);
+    int trusted = default_trusted || ((raw_hdr & 0x80000000u) != 0u);
+    uint32_t size = raw_hdr & 0x7FFFFFFFu;
     uint8_t *in_buf = uvm_prepare(size);
     if (!in_buf || (size > 0 && !read_exact(in_buf, size))) return 1;
 
-    int status = uvm_run();
+    int status = trusted ? uvm_run_trusted() : uvm_run();
     uint32_t out_len = (status == 0) ? uvm_output_size() : 0u;
 
     uint32_t words[8] = {

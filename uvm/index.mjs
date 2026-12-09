@@ -123,9 +123,9 @@ export async function compileUVMTarget(
     });
     return {
       compiledStats: carrier.compiledStats,
-      async execute(inputWire) {
-        const state = adaptPolymorphicInput(plan, inputWire);
-        const result = await carrier.execute(state.wire);
+      async execute(inputWire, execOptions = {}) {
+        const state = adaptPolymorphicInput(plan, inputWire, execOptions);
+        const result = await carrier.execute(state.wire, execOptions);
         if (result.status !== "OK") return result;
         return { ...result, wire: restorePolymorphicOutput(plan, state, result.wire) };
       },
@@ -147,9 +147,9 @@ export async function compileUVMTarget(
     server = new PersistentExecutable(outPath, { env: { K_TRACE: "0" } });
     return {
       compiledStats: generated.stats,
-      async execute(wireBuffer) {
+      async execute(wireBuffer, execOptions = {}) {
         const buf = Buffer.isBuffer(wireBuffer) ? wireBuffer : Buffer.from(wireBuffer);
-        const resp = await server.request(buf);
+        const resp = await server.request(buf, { flagHighBit: Boolean(execOptions?.trusted) });
         if (resp.length < SERVER_HEADER_BYTES) {
           throw new Error(`Incomplete UVM server response (${resp.length} bytes)`);
         }

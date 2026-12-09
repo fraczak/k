@@ -45,7 +45,8 @@ export {
   productFieldInfo,
   plistToSchemaAst,
   unifyContractWithConcrete,
-  intersectSchemas
+  intersectSchemas,
+  fixedSchemaBitWidth
 } from "./schema.mjs";
 
 export {

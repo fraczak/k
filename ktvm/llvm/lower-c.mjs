@@ -21,6 +21,7 @@ import { validateModule } from "../validator.mjs";
 import {
   compareLabels,
   compileSchemaExprToPlist,
+  fixedSchemaBitWidth,
   mooreMinimize
 } from "../schema.mjs";
 import { BitDeque } from "../bit-deque.mjs";
@@ -317,6 +318,7 @@ export function compileKTVMToC(
   dataDecls.push(`const KtvmSchemaNode KTVM_SCHEMA_NODES[] = {\n${nodeRows.join(",\n")}\n};`);
   dataDecls.push(`const int32_t KTVM_NUM_SCHEMA_NODES = ${schemaNodes.length};`);
   dataDecls.push(`const int32_t KTVM_IN_SCHEMA_ID = ${inSchemaId};`);
+  dataDecls.push(`const int32_t KTVM_IN_FIXED_BITS = ${fixedSchemaBitWidth(inPlist, 0)};`);
   dataDecls.push(`const int32_t KTVM_OUT_SCHEMA_ID = ${outSchemaId};`);
 
   // Interned tag k-wire bit arrays

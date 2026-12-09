@@ -45,7 +45,7 @@ cases; shared helpers live outside the discovered directory.
 | Templates and routing | `test-named-patterns.mjs` |
 | Derivation and envelope propagation | `code-derivation/` |
 | Canonical identities | `test-hash-normalization.mjs` (including code fingerprints), `test-hash-fuzz.mjs` |
-| Wire values and codecs | `test-codecs.mjs`, `test-deep-wire-value.mjs`, `test-structural-values.mjs` |
+| Wire values and codecs | `test-codecs.mjs`, `test-deep-wire-value.mjs`, `test-structural-values.mjs`, `test-trusted-wire.mjs` |
 | Objects and portable export | `test-k-object.mjs`, `test-kir.mjs`, `test-validate-object.mjs` |
 | Interactive state and browser UI | `test-repl.mjs`, `test-repl-html.mjs`, `test-tree-view.mjs` |
 | Execution layers | `test-kvm.mjs`, `test-kvm-polymorphic.mjs`, `ktvm/test-ktvm.mjs`, `ktvm/test-conformance.mjs`, `ktvm/test-optimize.mjs`, `ktvm/wasm/test-wasm.mjs`, `ktvm/llvm/test-llvm.mjs` |

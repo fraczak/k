@@ -560,12 +560,22 @@ function makeWireValidator(propertyList) {
   const header = writer.toBuffer();
   const mask = (0xff << (8 - bitCount)) & 0xff;
 
-  return (buffer) => {
+  const fixed = pattern.nodes[0]?.fixedBitWidth;
+  const exactTotalBits = fixed !== undefined ? byteLength * 8 + bitCount + fixed : -1;
+
+  const validator = (buffer, options = {}) => {
     if (!Buffer.isBuffer(buffer) || buffer.length < header.length) return false;
     for (let i = 0; i < byteLength; i++) {
       if (buffer[i] !== header[i]) return false;
     }
     if (bitCount && (buffer[byteLength] & mask) !== header[byteLength]) return false;
+
+    if (options.trusted) {
+      if (exactTotalBits >= 0 && exactTotalBits > buffer.length * 8) {
+        throw new Error("Unexpected end of bitstream");
+      }
+      return true;
+    }
 
     const reader = new BitReader(buffer);
     reader.byteOffset = byteLength;
@@ -573,6 +583,8 @@ function makeWireValidator(propertyList) {
     validatePackedPayload(reader, pattern);
     return true;
   };
+  validator.exactTotalBits = exactTotalBits;
+  return validator;
 }
 
 function validatePackedPayload(reader, pattern) {
@@ -582,20 +594,24 @@ function validatePackedPayload(reader, pattern) {
   let id = 0;
   for (;;) {
     const node = pattern.nodes[id];
+    if (!node) throw new Error(`Unknown pattern node ${id}`);
     const position = reader.byteOffset * 8 + reader.bitOffset;
     const previous = activeAt[id];
     if (previous === position) throw new Error("Non-consuming recursive wire pattern");
     activeAt[id] = position;
     const frame = { id, previous, next: 0 };
     stack.push(frame);
-    if (node.kind === NODE_KIND.CLOSED_UNION) {
+    if (node.kind === NODE_KIND.CLOSED_UNION || node.kind === NODE_KIND.OPEN_UNION) {
+      if (node.edges.length === 0) throw new Error(`Empty union at pattern node ${id}`);
       const ordinal = reader.readBits(node.choiceBits ?? choiceWidth(node.edges.length));
       if (!node.edges[ordinal]) throw new Error(`Invalid choice ${ordinal} at pattern node ${id}`);
       frame.next = node.edges.length;
       id = node.edges[ordinal].target;
       continue;
     }
-    if (node.kind !== NODE_KIND.CLOSED_PRODUCT) throw new Error("Expected a closed wire pattern");
+    if (node.kind !== NODE_KIND.CLOSED_PRODUCT && node.kind !== NODE_KIND.OPEN_PRODUCT) {
+      throw new Error("Expected a concrete wire pattern");
+    }
 
     while (stack.length > 0) {
       const top = stack[stack.length - 1];
@@ -969,7 +985,12 @@ function decodeWire(buffer, options = {}) {
 
   if (options.eager) {
     const value = decodeNode(reader, pattern, 0);
-    reader.assertZeroPadding();
+    if (!options.trusted) {
+      if ((reader.buffer.length - reader.byteOffset) * 8 - reader.bitOffset >= 8) {
+        throw new Error("Extra trailing bytes after wire payload");
+      }
+      reader.assertZeroPadding();
+    }
     return {
       pattern: patternPropertyList,
       value: withPattern(value, patternPropertyList)
@@ -977,6 +998,14 @@ function decodeWire(buffer, options = {}) {
   }
 
   const valBitOffset = reader.byteOffset * 8 + reader.bitOffset;
+  if (options.validate === true || options.trusted === false) {
+    validatePackedPayload(reader, pattern);
+  } else {
+    const fixed = pattern.nodes[0]?.fixedBitWidth;
+    if (fixed !== undefined && valBitOffset + fixed > buffer.length * 8) {
+      throw new Error("Unexpected end of bitstream");
+    }
+  }
   const lazyRoot = decodeLazyNode(buffer, valBitOffset, pattern, 0);
   lazyRoot.pattern = patternPropertyList;
   return {

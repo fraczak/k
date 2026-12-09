@@ -961,6 +961,7 @@ function helpText() {
     "  --use spec       Use library alias in scope (repeatable).",
     "                   spec is 'name' or 'libname:localname'.",
     "  --envelope-free  Run the interpreter in envelope-free mode.",
+    "  --trusted        Trust incoming k-wire payload bits (still verifies header).",
     "  -h, --help       Show this help.",
     "",
     "Examples:",
@@ -983,6 +984,7 @@ async function main() {
   }
 
   let envelopeFree = false;
+  let trusted = false;
   const libraries = [];
   const useSpecs = [];
 
@@ -990,6 +992,9 @@ async function main() {
   while (args.length > 0) {
     if (args[0] === "--envelope-free") {
       envelopeFree = true;
+      args.shift();
+    } else if (args[0] === "--trusted") {
+      trusted = true;
       args.shift();
     } else if (args[0] === "--lib") {
       args.shift();
@@ -1076,7 +1081,7 @@ async function main() {
   inputStream.on("end", () => {
     try {
       const inputBuffer = Buffer.concat(buffer);
-      const { pattern: inputPattern, value } = decodeWire(inputBuffer);
+      const { value } = decodeWire(inputBuffer, { trusted });
       const context = {
         rels: kir.rels,
         codes: kir.codes,

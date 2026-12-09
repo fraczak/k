@@ -1220,7 +1220,7 @@ static unsigned char *read_all(FILE *in, size_t *out_length) {
   return bytes;
 }
 
-k_wire_input k_decode_wire_envelope(const unsigned char *bytes, size_t length, k_rt *rt) {
+k_wire_input k_decode_wire_envelope_ex(const unsigned char *bytes, size_t length, k_rt *rt, int trusted) {
   k_wire_input result = {NULL, NULL};
   if (bytes == NULL) return result;
 
@@ -1229,7 +1229,7 @@ k_wire_input k_decode_wire_envelope(const unsigned char *bytes, size_t length, k
   k_value *pattern_value = decode_node(&reader, &core_pattern, 0, pattern_rt);
   k_pattern *pattern = reader.ok ? pattern_from_k_value(pattern_value) : NULL;
   k_value *value = pattern == NULL ? NULL : decode_node(&reader, pattern, 0, rt);
-  int ok = reader.ok && br_zero_padding(&reader);
+  int ok = reader.ok && (trusted || br_zero_padding(&reader));
   k_rt_free(pattern_rt);
   if (!ok) {
     free_pattern(pattern);
@@ -1240,25 +1240,37 @@ k_wire_input k_decode_wire_envelope(const unsigned char *bytes, size_t length, k
   return result;
 }
 
-k_wire_input k_read_wire_envelope(FILE *in, k_rt *rt) {
+k_wire_input k_decode_wire_envelope(const unsigned char *bytes, size_t length, k_rt *rt) {
+  return k_decode_wire_envelope_ex(bytes, length, rt, 0);
+}
+
+k_wire_input k_read_wire_envelope_ex(FILE *in, k_rt *rt, int trusted) {
   k_wire_input result = {NULL, NULL};
   size_t length = 0;
   unsigned char *bytes = read_all(in, &length);
   if (bytes == NULL) return result;
-  result = k_decode_wire_envelope(bytes, length, rt);
+  result = k_decode_wire_envelope_ex(bytes, length, rt, trusted);
   free(bytes);
   return result;
+}
+
+k_wire_input k_read_wire_envelope(FILE *in, k_rt *rt) {
+  return k_read_wire_envelope_ex(in, rt, 0);
 }
 
 void k_wire_input_free(k_wire_input input) {
   free_pattern(input.pattern);
 }
 
-k_value *k_read_wire(FILE *in, k_rt *rt) {
-  k_wire_input input = k_read_wire_envelope(in, rt);
+k_value *k_read_wire_ex(FILE *in, k_rt *rt, int trusted) {
+  k_wire_input input = k_read_wire_envelope_ex(in, rt, trusted);
   k_value *value = input.value;
   k_wire_input_free(input);
   return value;
+}
+
+k_value *k_read_wire(FILE *in, k_rt *rt) {
+  return k_read_wire_ex(in, rt, 0);
 }
 
 static int is_union_kind(int kind) {
@@ -1320,12 +1332,16 @@ static int wire_prefix_matches(const unsigned char *bytes, size_t length, const 
   return (bytes[prefix->length] & mask) == expected;
 }
 
-k_value *k_decode_wire_value_with_prefix(const unsigned char *bytes, size_t length, k_wire_prefix *prefix, k_pattern *pattern, k_rt *rt) {
+k_value *k_decode_wire_value_with_prefix_ex(const unsigned char *bytes, size_t length, k_wire_prefix *prefix, k_pattern *pattern, k_rt *rt, int trusted) {
   if (!wire_prefix_matches(bytes, length, prefix)) return NULL;
   bit_reader reader = {bytes, length, prefix->length, prefix->bit_count, 1};
   k_value *value = decode_node(&reader, pattern, 0, rt);
-  if (!reader.ok || !br_zero_padding(&reader)) return NULL;
+  if (!reader.ok || (!trusted && !br_zero_padding(&reader))) return NULL;
   return value;
+}
+
+k_value *k_decode_wire_value_with_prefix(const unsigned char *bytes, size_t length, k_wire_prefix *prefix, k_pattern *pattern, k_rt *rt) {
+  return k_decode_wire_value_with_prefix_ex(bytes, length, prefix, pattern, rt, 0);
 }
 
 static void encode_node(bit_writer *writer, k_pattern *pattern, size_t node_id, k_value *value) {

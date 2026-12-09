@@ -979,10 +979,20 @@ async function instantiateWasmArtifact(wasmBuffer) {
     : null;
 
   function executeCarrier(inputBuffer, options = {}) {
+    const trusted = Boolean(options?.trusted);
     const t0 = process.hrtime.bigint();
-    if (validateIdentityWire?.(inputBuffer)) {
+    if (validateIdentityWire?.(inputBuffer, { trusted })) {
       const validated = process.hrtime.bigint();
-      const outputWire = Buffer.from(inputBuffer);
+      let outputWire;
+      if (trusted && validateIdentityWire.exactTotalBits >= 0) {
+        const totalBits = validateIdentityWire.exactTotalBits;
+        const exactBytes = (totalBits + 7) >> 3;
+        outputWire = Buffer.from(inputBuffer.subarray(0, exactBytes));
+        const rem = totalBits & 7;
+        if (rem > 0) outputWire[exactBytes - 1] &= (0xff << (8 - rem)) & 0xff;
+      } else {
+        outputWire = Buffer.from(inputBuffer);
+      }
       if (!options.trace) return outputWire;
       const done = process.hrtime.bigint();
       return {
@@ -998,7 +1008,7 @@ async function instantiateWasmArtifact(wasmBuffer) {
       };
     }
 
-    const { pattern: valuePattern, value } = decodeWire(inputBuffer);
+    const { pattern: valuePattern, value } = decodeWire(inputBuffer, { trusted });
     if (!isMonomorphicPattern(metadata.inputPattern)) {
       validateInputEnvelope(metadata.inputPattern, valuePattern);
     }
@@ -1050,7 +1060,7 @@ async function instantiateWasmArtifact(wasmBuffer) {
   function execute(inputBuffer, options = {}) {
     if (!plan) return executeCarrier(inputBuffer, options);
     const start = process.hrtime.bigint();
-    const state = adaptPolymorphicInput(plan, inputBuffer);
+    const state = adaptPolymorphicInput(plan, inputBuffer, { trusted: Boolean(options?.trusted) });
     const adapted = process.hrtime.bigint();
     const result = executeCarrier(state.wire, options);
     const executed = process.hrtime.bigint();
@@ -1140,9 +1150,9 @@ async function instantiateWasmArtifact(wasmBuffer) {
   };
 }
 
-async function runWasmArtifact(wasmBuffer, inputBuffer) {
+async function runWasmArtifact(wasmBuffer, inputBuffer, options = {}) {
   const runner = await instantiateWasmArtifact(wasmBuffer);
-  return runner.execute(inputBuffer);
+  return runner.execute(inputBuffer, options);
 }
 
 export {

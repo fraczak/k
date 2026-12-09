@@ -30,6 +30,7 @@ function helpText() {
     "  --lib file        Load one .klib or .k library before compiling.",
     "  --use spec        Use library alias in scope (repeatable).",
     "                    spec is 'name' or 'libname:localname'.",
+    "  --trusted         Trust incoming k-wire payload bits (still verifies header).",
     "  -h, --help        Show this help.",
     "",
     "Environment Variables:",
@@ -48,10 +49,17 @@ function usage(stream = console.error) {
 }
 
 async function main() {
-  const args = argv.slice(2);
-  if (args.includes("-h") || args.includes("--help")) {
+  const rawArgs = argv.slice(2);
+  if (rawArgs.includes("-h") || rawArgs.includes("--help")) {
     usage(console.log);
     return;
+  }
+
+  let trusted = false;
+  const args = [];
+  for (const arg of rawArgs) {
+    if (arg === "--trusted") trusted = true;
+    else args.push(arg);
   }
 
   const { libraries, useSpecs } = parseCompileOptions(args);
@@ -66,13 +74,13 @@ async function main() {
     throw new Error("No input wire data received on stdin");
   }
 
-  const { pattern: inputEnvelopePattern } = decodeWire(inputBuffer);
+  const { pattern: inputEnvelopePattern } = decodeWire(inputBuffer, { trusted });
   const artifact = await compileProgramInput(programInput, {
     libraries,
     useSpecs,
     inputEnvelopePattern
   });
-  stdout.write(await runWasmArtifact(artifact, inputBuffer));
+  stdout.write(await runWasmArtifact(artifact, inputBuffer, { trusted }));
 }
 
 main().catch((error) => {

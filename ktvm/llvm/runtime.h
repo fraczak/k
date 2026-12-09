@@ -158,6 +158,7 @@ extern const KtvmSchemaEdge KTVM_SCHEMA_EDGES[];
 extern const KtvmTagWire KTVM_TAG_WIRES[];
 extern const int32_t KTVM_NUM_TAGS;
 extern const int32_t KTVM_IN_SCHEMA_ID;
+extern const int32_t KTVM_IN_FIXED_BITS;
 extern const int32_t KTVM_OUT_SCHEMA_ID;
 extern const KtvmHeaderPreset KTVM_ACCEPTED_IN_HEADERS[];
 extern const int32_t KTVM_NUM_ACCEPTED_IN_HEADERS;
@@ -3325,7 +3326,8 @@ static int32_t ktvm_run_wire(
   KtvmRuntime *rt,
   const uint8_t *in_wire, size_t in_len,
   uint8_t **out_buf_p, size_t *out_cap_p,
-  KtvmRunTiming *timing
+  KtvmRunTiming *timing,
+  int trusted
 ) {
   int64_t t0 = timing ? ktvm_now_ns() : 0;
   ktvm_reset(rt);
@@ -3338,18 +3340,27 @@ static int32_t ktvm_run_wire(
   if (rt->error_code) return rt->error_code;
 
   int32_t payload_bits = (int32_t)(in_len * 8u) - hdr_bits;
-  KtvmChan *raw_ch = ktvm_chan_alloc(rt, NULL, KTVM_IN_SCHEMA_ID);
-  ktvm_bd_load_bytes_at(rt, raw_ch, in_wire, hdr_bits, payload_bits);
-  if (rt->error_code) return rt->error_code;
+  if (trusted && KTVM_IN_FIXED_BITS >= 0) {
+    if (payload_bits < KTVM_IN_FIXED_BITS) return KTVM_ERR_MALFORMED;
+    ktvm_bd_load_bytes_at(rt, root_in, in_wire, hdr_bits, KTVM_IN_FIXED_BITS);
+    if (rt->error_code) return rt->error_code;
+    ktvm_bd_close(root_in);
+  } else {
+    KtvmChan *raw_ch = ktvm_chan_alloc(rt, NULL, KTVM_IN_SCHEMA_ID);
+    ktvm_bd_load_bytes_at(rt, raw_ch, in_wire, hdr_bits, payload_bits);
+    if (rt->error_code) return rt->error_code;
 
-  KtvmDpda *dpda = ktvm_dpda_alloc(rt, 1, KTVM_IN_SCHEMA_ID, 0);
-  int dres = ktvm_dpda_step_skip_copy(rt, raw_ch, root_in, dpda);
-  ktvm_dpda_free(rt, dpda);
-  if (dres != 0) return KTVM_ERR_MALFORMED;
-  if (raw_ch->len >= 8) return KTVM_ERR_MALFORMED;
-  if (raw_ch->len > 0 && ktvm_bd_shift_bits(raw_ch, raw_ch->len) != 0) return KTVM_ERR_MALFORMED;
-  ktvm_bd_release(rt, raw_ch);
-  ktvm_bd_close(root_in);
+    KtvmDpda *dpda = ktvm_dpda_alloc(rt, 1, KTVM_IN_SCHEMA_ID, 0);
+    int dres = ktvm_dpda_step_skip_copy(rt, raw_ch, root_in, dpda);
+    ktvm_dpda_free(rt, dpda);
+    if (dres != 0) return KTVM_ERR_MALFORMED;
+    if (!trusted) {
+      if (raw_ch->len >= 8) return KTVM_ERR_MALFORMED;
+      if (raw_ch->len > 0 && ktvm_bd_shift_bits(raw_ch, raw_ch->len) != 0) return KTVM_ERR_MALFORMED;
+    }
+    ktvm_bd_release(rt, raw_ch);
+    ktvm_bd_close(root_in);
+  }
 
   KtvmChan *root_out = ktvm_chan_alloc(rt, NULL, KTVM_OUT_SCHEMA_ID);
   if (rt->error_code) return rt->error_code;
@@ -3424,8 +3435,10 @@ int main(int argc, char **argv) {
   int server_mode = 0;
   int bench_calls = 0;
   int print_telemetry = 0;
+  int trusted = 0;
   for (int i = 1; i < argc; i++) {
     if (strcmp(argv[i], "--server") == 0) server_mode = 1;
+    else if (strcmp(argv[i], "--trusted") == 0) trusted = 1;
     else if (strcmp(argv[i], "--telemetry") == 0) print_telemetry = 1;
     else if (strcmp(argv[i], "--bench") == 0 && i + 1 < argc) bench_calls = atoi(argv[++i]);
     else if (strcmp(argv[i], "--max-steps") == 0 && i + 1 < argc) rt.max_steps = atoi(argv[++i]);
@@ -3446,8 +3459,10 @@ int main(int argc, char **argv) {
       uint8_t hdr4[4];
       int64_t t_req0 = trace ? ktvm_now_ns() : 0;
       if (!ktvm_read_exact(stdin, hdr4, 4)) break;
-      uint32_t in_len = ((uint32_t)hdr4[0] << 24) | ((uint32_t)hdr4[1] << 16) |
-                        ((uint32_t)hdr4[2] << 8) | (uint32_t)hdr4[3];
+      uint32_t raw_hdr = ((uint32_t)hdr4[0] << 24) | ((uint32_t)hdr4[1] << 16) |
+                         ((uint32_t)hdr4[2] << 8) | (uint32_t)hdr4[3];
+      int req_trusted = trusted || ((raw_hdr & 0x80000000u) != 0u);
+      uint32_t in_len = raw_hdr & 0x7FFFFFFFu;
       if ((size_t)in_len > in_cap) {
         in_cap = (size_t)in_len + 4096u;
         in_buf = (uint8_t *)realloc(in_buf, in_cap);
@@ -3456,7 +3471,7 @@ int main(int argc, char **argv) {
       int64_t t_ipc_in = trace ? ktvm_now_ns() : 0;
 
       KtvmRunTiming tm = {0, 0, 0};
-      int32_t out_len = ktvm_run_wire(&rt, in_buf, in_len, &out_buf, &out_cap, trace ? &tm : NULL);
+      int32_t out_len = ktvm_run_wire(&rt, in_buf, in_len, &out_buf, &out_cap, trace ? &tm : NULL, req_trusted);
       if (out_len < 0) {
         fprintf(stderr, "KTVM_ERROR code=%d\n", out_len);
         fflush(stderr);
@@ -3501,7 +3516,7 @@ int main(int argc, char **argv) {
 
   if (bench_calls > 0) {
     /* Warmup */
-    int32_t chk = ktvm_run_wire(&rt, in_buf, in_len, &out_buf, &out_cap, NULL);
+    int32_t chk = ktvm_run_wire(&rt, in_buf, in_len, &out_buf, &out_cap, NULL, trusted);
     if (chk < 0) {
       fprintf(stderr, "KTVM_ERROR code=%d\n", chk);
       free(in_buf); free(out_buf); ktvm_destroy(&rt);
@@ -3509,7 +3524,7 @@ int main(int argc, char **argv) {
     }
     int64_t t0 = ktvm_now_ns();
     for (int c = 0; c < bench_calls; c++) {
-      ktvm_run_wire(&rt, in_buf, in_len, &out_buf, &out_cap, NULL);
+      ktvm_run_wire(&rt, in_buf, in_len, &out_buf, &out_cap, NULL, trusted);
     }
     int64_t dt = ktvm_now_ns() - t0;
     fprintf(stderr, "K_KTVM_BENCH calls=%d total_ns=%lld per_call_ns=%.2f\n",
@@ -3518,7 +3533,7 @@ int main(int argc, char **argv) {
     return 0;
   }
 
-  int32_t out_len = ktvm_run_wire(&rt, in_buf, in_len, &out_buf, &out_cap, NULL);
+  int32_t out_len = ktvm_run_wire(&rt, in_buf, in_len, &out_buf, &out_cap, NULL, trusted);
   if (print_telemetry) {
     fprintf(stderr,
       "KTVM_TELEMETRY steps=%d peak_nodes=%d peak_bytes=%d table_lookups=%d splices=%d mux_demux_fusions=%d spec_rollbacks=%d spec_upstream_aborts=%d spec_tail_splices=%d after_settlements=%d\n",

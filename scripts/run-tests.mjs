@@ -51,6 +51,7 @@ const tests = [
   ["tests/test-djson.mjs", node, ["tests/test-djson.mjs"]],
   ["tests/test-ieee-arithmetic.mjs", node, ["tests/test-ieee-arithmetic.mjs"]],
   ["tests/test-uvm.mjs", node, ["tests/test-uvm.mjs"]],
+  ["tests/test-trusted-wire.mjs", node, ["tests/test-trusted-wire.mjs"]],
   ["tests/test-polymorphic-boundary.mjs", node, ["tests/test-polymorphic-boundary.mjs"]],
   ["tests/test-integer.mjs", node, ["tests/test-integer.mjs"]],
   ["ktvm/llvm/test-llvm.mjs", node, ["ktvm/llvm/test-llvm.mjs"]],

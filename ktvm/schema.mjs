@@ -1134,3 +1134,55 @@ export function intersectSchemas(leftPlist, rightPlist) {
     throw new KTVMSchemaError(err.message);
   }
 }
+
+/**
+ * Compute the constant payload bit-width of a closed property-list graph rooted
+ * at `rootId`, or return `-1` if variable-width, cyclic, or uninhabited (`union {}`).
+ */
+export function fixedSchemaBitWidth(plist, rootId = 0) {
+  if (!Array.isArray(plist) || rootId < 0 || rootId >= plist.length) return -1;
+  const state = new Uint8Array(plist.length); // 0=unvisited, 1=visiting, 2=done
+  const widths = new Int32Array(plist.length).fill(-1);
+
+  function solve(id) {
+    if (state[id] === 2) return widths[id];
+    if (state[id] === 1) return -1;
+    state[id] = 1;
+    const node = plist[id];
+    let result = -1;
+    if (Array.isArray(node) && Array.isArray(node[1])) {
+      const [kind, edges] = node;
+      if (kind === "closed-product" || kind === "open-product") {
+        let sum = 0;
+        for (const [, target] of edges) {
+          const cw = solve(target);
+          if (cw < 0 || sum + cw > 0x3fffffff) {
+            sum = -1;
+            break;
+          }
+          sum += cw;
+        }
+        result = sum;
+      } else if ((kind === "closed-union" || kind === "open-union") && edges.length > 0) {
+        const tagBits = choiceWidth(edges.length);
+        let common = -2;
+        for (const [, target] of edges) {
+          const cw = solve(target);
+          if (cw < 0 || (common !== -2 && cw !== common)) {
+            common = -1;
+            break;
+          }
+          common = cw;
+        }
+        if (common >= 0 && tagBits + common <= 0x3fffffff) {
+          result = tagBits + common;
+        }
+      }
+    }
+    state[id] = 2;
+    widths[id] = result;
+    return result;
+  }
+
+  return solve(rootId);
+}

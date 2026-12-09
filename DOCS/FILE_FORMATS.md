@@ -33,7 +33,11 @@ missing input filenames; consult their help for accepted extensions.
 
 `k` reads a binary input stream, including when the program produces a constant.
 Unit is a convenient input for a constant program; a constant relation does not
-inherently require unit as its input schema.
+inherently require unit as its input schema. By default, `k` (and `k-vm`,
+`k-wasm`, `k-wasm-run`, `k-llvm`, `k-native-run`) validates the entire incoming
+payload in `safe` mode; pass `--trusted` when piping output from another K
+program or codec (see
+[safe and trusted modes](../codecs/WIRE_FORMAT.md#ingress-validation-safe-and-trusted-modes)).
 
 The [textual-value guide](TEXTUAL_VALUES.md) explains `k-parse` and `k-print`.
 

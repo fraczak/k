@@ -5,11 +5,22 @@
 
 uint8_t *uvm_prepare(uint32_t size);
 int uvm_run(void);
+int uvm_run_trusted(void);
 uint8_t *uvm_output(void);
 uint32_t uvm_output_size(void);
 void uvm_set_max_bytes(size_t limit);
 
-int main(void) {
+int main(int argc, char **argv) {
+  int trusted = 0;
+  for (int i = 1; i < argc; i++) {
+    if (strcmp(argv[i], "--trusted") == 0) {
+      trusted = 1;
+    } else {
+      fprintf(stderr, "uvm: unknown option: %s\n", argv[i]);
+      return 2;
+    }
+  }
+
   const char *max_mb = getenv("K_MAX_MEMORY_MB");
   if (max_mb && *max_mb) {
     long mb = strtol(max_mb, NULL, 10);
@@ -38,7 +49,7 @@ int main(void) {
   if (len > 0u) memcpy(in_buf, raw, len);
   free(raw);
 
-  int status = uvm_run();
+  int status = trusted ? uvm_run_trusted() : uvm_run();
   if (status == 1) return 1; /* K partial failure (undefined) */
   if (status != 0) {
     fprintf(stderr, "uvm: malformed k-wire input\n");

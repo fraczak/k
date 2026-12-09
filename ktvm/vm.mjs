@@ -2171,7 +2171,10 @@ export function executeKTVMWire(moduleOrSource, envelopedWireBuffer, opts = {}) 
   const quota = new QuotaTracker(opts.quota || {});
 
   // 1. Split & validate incoming k-wire envelope strictly iteratively
-  const { plist: inPlist, payloadDeque } = splitEnvelopedWire(envelopedWireBuffer, { quota });
+  const { plist: inPlist, payloadDeque } = splitEnvelopedWire(envelopedWireBuffer, {
+    quota,
+    trusted: Boolean(opts.trusted)
+  });
 
   // 2. Boundary specialization / compatibility check (throws KTVMSchemaError on mismatch)
   let spec;

@@ -87,7 +87,9 @@ The REPL displays the structural value and `yesno.mjs: yes`.
 is invoked as the entrypoint:
 
 - `--parse` reads external input and writes a binary schema+payload stream.
-- `--print` reads that stream and writes the external rendering.
+- `--print` validates and reads that stream in `safe` mode (or skips upfront
+  payload validation when combined with `--trusted`) and writes the external
+  rendering.
 - `-h` / `--help` writes usage and `doc`.
 - Errors go to stderr and cause a nonzero exit.
 

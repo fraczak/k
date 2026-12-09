@@ -90,12 +90,13 @@ export class PersistentExecutable {
     }
   }
 
-  request(payloadWire) {
+  request(payloadWire, { flagHighBit = false } = {}) {
     if (this.closed) return Promise.reject(new Error(`${this.exePath} --server is closed`));
     return new Promise((resolve, reject) => {
       this.pending.push({ resolve, reject, includeTrace: false });
       const lengthHeader = Buffer.alloc(4);
-      lengthHeader.writeUInt32BE(payloadWire.length, 0);
+      const rawLen = flagHighBit ? ((payloadWire.length | 0x80000000) >>> 0) : (payloadWire.length >>> 0);
+      lengthHeader.writeUInt32BE(rawLen, 0);
       this.child.stdin.write(Buffer.concat([lengthHeader, payloadWire]));
     });
   }

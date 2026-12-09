@@ -18,6 +18,7 @@ function helpText() {
     "",
     "Options:",
     "  --debug      Print decoded pattern and value as JSON.",
+    "  --trusted    Trust incoming k-wire payload bits (still verifies header).",
     "  -h, --help   Show this help.",
     "",
     "Examples:",
@@ -47,12 +48,15 @@ async function main() {
   }
 
   let debug = false;
+  let trusted = false;
   let fileArg = null;
 
   for (const arg of args) {
     if (arg === "--debug") {
       debug = true;
-    } else if (fileArg == null) {
+    } else if (arg === "--trusted") {
+      trusted = true;
+    } else if (fileArg == null && !arg.startsWith("-")) {
       fileArg = arg;
     } else {
       usage();
@@ -66,7 +70,7 @@ async function main() {
 
   const input = fileArg ? fs.createReadStream(fileArg) : stdin;
   const buffer = await readAll(input);
-  const { pattern, value } = decodeWire(buffer);
+  const { pattern, value } = decodeWire(buffer, { trusted });
 
   if (debug) {
     stdout.write(`${JSON.stringify({ pattern, value })}\n`);

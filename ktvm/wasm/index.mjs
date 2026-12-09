@@ -18,7 +18,7 @@ import {
   KTVMQuotaError,
   KTVMSchemaError
 } from "../ast.mjs";
-import { isClosedPlist, schemasEquivalent } from "../schema.mjs";
+import { fixedSchemaBitWidth, isClosedPlist, schemasEquivalent } from "../schema.mjs";
 import {
   decodeDequeToValue,
   dequeToPaddedBytes,
@@ -170,6 +170,7 @@ export async function instantiateKTVMWasm(input, { quota = null } = {}) {
   let reservedIoBytes = 1048576; // default 1 MiB
   const ioBase = ktvm_get_io_base();
   const verifiedHeaders = [artifact.inHeader];
+  const inFixedBits = fixedSchemaBitWidth(artifact.inPlist, 0);
   let cachedMemU8 = new Uint8Array(memory.buffer);
 
   function getMemU8() {
@@ -218,7 +219,7 @@ export async function instantiateKTVMWasm(input, { quota = null } = {}) {
    * Fast path: exact header prefix match -> zero JS decode/copy, straight into Wasm!
    * Fallback path: structurally equivalent reordered header -> splitEnvelopedWire!
    */
-  function executeCarrier(wireBuffer, { decodeValue = false, quota: runQuota = null } = {}) {
+  function executeCarrier(wireBuffer, { decodeValue = false, quota: runQuota = null, trusted = false } = {}) {
     const activeLimits = {
       maxSteps: runQuota?.maxSteps ?? defaultMaxSteps,
       maxNodes: runQuota?.maxNodes ?? defaultMaxNodes,
@@ -237,8 +238,15 @@ export async function instantiateKTVMWasm(input, { quota = null } = {}) {
     const matchedBitLen = matchVerifiedHeader(wireBytes);
     if (matchedBitLen >= 0) {
       inBitOff = matchedBitLen;
-      inBitLen = wireBytes.length * 8 - inBitOff;
-      validatePad = 1;
+      const availBits = wireBytes.length * 8 - inBitOff;
+      if (trusted && inFixedBits >= 0) {
+        if (availBits < inFixedBits) return handleErrorCode(-6, activeLimits);
+        inBitLen = inFixedBits;
+        validatePad = 0;
+      } else {
+        inBitLen = availBits;
+        validatePad = trusted ? 2 : 1;
+      }
     } else {
       // Decode ONLY the pattern header prefix; if equivalent & canonical, cache it and stream
       // payload bits directly into Wasm (zero JS payload DPDA!).
@@ -252,10 +260,17 @@ export async function instantiateKTVMWasm(input, { quota = null } = {}) {
           verifiedHeaders.push({ bytes: wireBytes.slice(0, hdrByteLen), bitLen: headerBitLen });
         }
         inBitOff = headerBitLen;
-        inBitLen = wireBytes.length * 8 - inBitOff;
-        validatePad = 1;
+        const availBits = wireBytes.length * 8 - inBitOff;
+        if (trusted && inFixedBits >= 0) {
+          if (availBits < inFixedBits) return handleErrorCode(-6, activeLimits);
+          inBitLen = inFixedBits;
+          validatePad = 0;
+        } else {
+          inBitLen = availBits;
+          validatePad = trusted ? 2 : 1;
+        }
       } else {
-        const { payloadDeque } = splitEnvelopedWire(wireBytes);
+        const { payloadDeque } = splitEnvelopedWire(wireBytes, { trusted });
         inBitLen = payloadDeque.length;
         inBytes = dequeToPaddedBytes(payloadDeque);
         payloadDeque.release();
@@ -320,9 +335,10 @@ export async function instantiateKTVMWasm(input, { quota = null } = {}) {
   }
 
   function executeWire(inputWire, options = {}) {
-    if (!plan) return executeCarrier(inputWire, options);
-    const state = adaptPolymorphicInput(plan, inputWire);
-    const result = executeCarrier(state.wire, { ...options, decodeValue: false });
+    const trusted = Boolean(options?.trusted);
+    if (!plan) return executeCarrier(inputWire, { ...options, trusted });
+    const state = adaptPolymorphicInput(plan, inputWire, { trusted });
+    const result = executeCarrier(state.wire, { ...options, trusted, decodeValue: false });
     if (result.status !== "OK") return result;
     const wire = restorePolymorphicOutput(plan, state, result.wire);
     return {

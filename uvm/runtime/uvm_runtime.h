@@ -81,7 +81,8 @@ typedef uint64_t UVal;
 #define UTAG_PACKED   2ULL
 #define UTAG_IMM      3ULL
 #define UVAL_UNIT     3ULL /* TAG_IMM, len = 0 */
-#define UVM_SPAN_MAX_BIT 0x7FFFFFFFu
+#define UVM_SPAN_MAX_BIT  0x7FFFFFFFu
+#define UVM_SPAN_LAZY_END UVM_SPAN_MAX_BIT
 
 #define UOBJ_TUPLE        0xFFFFu
 #define UOBJ_PACKED_SLICE 0xFFFEu
@@ -1079,12 +1080,21 @@ fail:
 
 static inline uint32_t uvm_split_lookup_or_scan(UVMRuntime *rt, uint32_t start_bit, int32_t csid) {
   int32_t fb = UVM_SCHEMAS[csid].fixed_bits;
-  if (fb >= 0) return start_bit + (uint32_t)fb;
+  if (fb >= 0) {
+    uint32_t end_bit = start_bit + (uint32_t)fb;
+    return end_bit <= rt->payload_end ? end_bit : rt->payload_end;
+  }
   uint32_t end_bit;
   if (uvm_split_lookup(rt, start_bit, csid, &end_bit)) return end_bit;
   end_bit = uvm_scan_payload(rt, rt->input, start_bit, rt->payload_end, csid, 0);
+  if (end_bit == UINT32_MAX) end_bit = rt->payload_end;
   uvm_split_record(rt, start_bit, csid, end_bit);
   return end_bit;
+}
+
+static inline uint32_t uvm_resolve_span_end(UVMRuntime *rt, uint32_t start_bit, uint32_t end_bit, int32_t sid) {
+  if (__builtin_expect(end_bit != UVM_SPAN_LAZY_END, 1)) return end_bit;
+  return uvm_split_lookup_or_scan(rt, start_bit, sid);
 }
 
 /* Scan length of variable-width schema inside an in-register `TAG_IMM` (`<= 56` bits) */
@@ -1137,9 +1147,17 @@ static inline UVal uvm_slice_to_val(
   uint32_t start_bit, uint32_t end_bit, int32_t target_sid
 ) {
   if (UVM_SCHEMAS[target_sid].repr == UREPR_IMM) {
-    return uvm_make_imm_from_bytes(bytes, start_bit, end_bit - start_bit);
+    uint32_t actual_end = is_input
+      ? uvm_resolve_span_end(rt, start_bit, end_bit, target_sid)
+      : end_bit;
+    return uvm_make_imm_from_bytes(bytes, start_bit, actual_end - start_bit);
   }
   if (is_input) {
+    int32_t fb = UVM_SCHEMAS[target_sid].fixed_bits;
+    if (end_bit == UVM_SPAN_LAZY_END && fb >= 0) {
+      end_bit = start_bit + (uint32_t)fb;
+      if (end_bit > rt->payload_end) end_bit = rt->payload_end;
+    }
     return uvm_make_span(start_bit, end_bit);
   }
   return uvm_make_packed_slice_share(rt, pbuf, start_bit, end_bit);
@@ -1225,7 +1243,9 @@ static UVal uvm_wrap(UVMRuntime *rt, UVal child, int32_t union_sid, uint32_t ord
     }
 
     if (clow == UTAG_SPAN) {
-      uint32_t s = uvm_span_start(child), e = uvm_span_end(child);
+      int32_t child_sid = UVM_SCHEMA_EDGES[sn->edges_off + (int32_t)ord].target;
+      uint32_t s = uvm_span_start(child);
+      uint32_t e = uvm_resolve_span_end(rt, s, uvm_span_end(child), child_sid);
       uint32_t clen = e - s;
       if (clen + w <= 56u) {
         uint64_t cbits = clen ? uvm_peek_msb64(rt->input, s) : 0ULL;
@@ -1276,6 +1296,7 @@ static UVal uvm_match(UVMRuntime *rt, UVal v, int32_t union_sid, uint32_t expect
 
   if (low == UTAG_SPAN) {
     uint32_t s = uvm_span_start(v) + w;
+    if (s > rt->payload_end) s = rt->payload_end;
     uint32_t e = uvm_span_end(v);
     return uvm_slice_to_val(rt, rt->input, 1, NULL, s, e, target_sid);
   }
@@ -1387,6 +1408,7 @@ static void uvm_demux_slow(UVMRuntime *rt, UVal v, int32_t prod_sid, uint32_t co
       fend = end;
     } else if (UVM_SCHEMAS[csid].fixed_bits >= 0) {
       fend = cur + (uint32_t)UVM_SCHEMAS[csid].fixed_bits;
+      if (is_span && fend > rt->payload_end) fend = rt->payload_end;
     } else if (is_span) {
       fend = uvm_split_lookup_or_scan(rt, cur, csid);
     } else {
@@ -1474,7 +1496,9 @@ static void uvm_emit_val_to_bw(UVMRuntime *rt, UBitWriter *bw, UVal root_val, in
     if (low == UTAG_IMM) {
       uvm_bw_write_msb(rt, bw, uvm_imm_bits_msb(cur), uvm_imm_len(cur));
     } else if (low == UTAG_SPAN) {
-      uvm_bw_copy_bits(rt, bw, rt->input, uvm_span_start(cur), uvm_span_end(cur));
+      uint32_t s = uvm_span_start(cur);
+      uint32_t e = uvm_resolve_span_end(rt, s, uvm_span_end(cur), sid);
+      uvm_bw_copy_bits(rt, bw, rt->input, s, e);
     } else if (low == UTAG_PACKED) {
       const UPackedSlice *ps = (const UPackedSlice *)(uintptr_t)(cur & ~(uint64_t)3ULL);
       uvm_bw_copy_bits(rt, bw, ps->buf->data, ps->start_bit, ps->end_bit);
@@ -1662,11 +1686,12 @@ static inline void uvm_kin_init(UVMRuntime *rt, UKernIn *ki, UVal v, int32_t sid
     ki->pos = 0u;
     ki->end = len;
   } else if (low == UTAG_SPAN) {
+    uint32_t s = uvm_span_start(v);
     ki->bytes = rt->input;
     ki->pbuf = NULL;
     ki->is_input = 1;
-    ki->pos = uvm_span_start(v);
-    ki->end = uvm_span_end(v);
+    ki->pos = s;
+    ki->end = uvm_resolve_span_end(rt, s, uvm_span_end(v), sid);
   } else if (low == UTAG_PACKED) {
     UPackedSlice *ps = (UPackedSlice *)(uintptr_t)(v & ~(uint64_t)3ULL);
     ki->bytes = ps->buf->data;
@@ -2152,19 +2177,34 @@ uint8_t *uvm_prepare(uint32_t size) {
  *   0 = OK (`uvm_output()` / `uvm_output_size()` contain complete k-wire frame)
  *   1 = FAILED (ordinary K partial failure `⊥`)
  *   2 = MALFORMED (invalid k-wire header, invalid union tag, truncation, or nonzero pad bits) */
-int uvm_run(void) {
+static int uvm_run_mode(int trusted) {
   UVMRuntime *rt = &G_RT;
   int32_t hdr_bits = uvm_verify_input_header(rt);
   if (hdr_bits < 0) return 2;
 
   uint32_t in_total_bits = rt->input_bytes * 8u;
-  uint32_t end_bit = uvm_scan_payload(rt, rt->input, (uint32_t)hdr_bits, in_total_bits, UVM_IN_SCHEMA_ID, 1);
-  if (end_bit == UINT32_MAX || in_total_bits - end_bit >= 8u) return 2;
-  uint32_t pad_bits = in_total_bits - end_bit;
-  if (pad_bits > 0u && uvm_peek_u32(rt->input, end_bit, pad_bits) != 0u) return 2;
+  uint32_t end_bit;
+  uint32_t payload_end;
+  if (!trusted) {
+    end_bit = uvm_scan_payload(rt, rt->input, (uint32_t)hdr_bits, in_total_bits, UVM_IN_SCHEMA_ID, 1);
+    if (end_bit == UINT32_MAX || in_total_bits - end_bit >= 8u) return 2;
+    uint32_t pad_bits = in_total_bits - end_bit;
+    if (pad_bits > 0u && uvm_peek_u32(rt->input, end_bit, pad_bits) != 0u) return 2;
+    payload_end = end_bit;
+  } else {
+    int32_t fb = UVM_SCHEMAS[UVM_IN_SCHEMA_ID].fixed_bits;
+    if (fb >= 0) {
+      end_bit = (uint32_t)hdr_bits + (uint32_t)fb;
+      if (end_bit > in_total_bits) return 2;
+      payload_end = end_bit;
+    } else {
+      end_bit = UVM_SPAN_LAZY_END;
+      payload_end = in_total_bits;
+    }
+  }
 
   rt->payload_start = (uint32_t)hdr_bits;
-  rt->payload_end = end_bit;
+  rt->payload_end = payload_end;
 
   UVal root_in = uvm_slice_to_val(rt, rt->input, 1, NULL, (uint32_t)hdr_bits, end_bit, UVM_IN_SCHEMA_ID);
   UVal result = uvm_eval_entry(rt, root_in);
@@ -2181,6 +2221,9 @@ int uvm_run(void) {
   rt->output_bytes = (out_bits + 7u) >> 3;
   return 0;
 }
+
+int uvm_run(void) { return uvm_run_mode(0); }
+int uvm_run_trusted(void) { return uvm_run_mode(1); }
 
 uint8_t *uvm_output(void) { return G_RT.output; }
 uint32_t uvm_output_size(void) { return G_RT.output_bytes; }

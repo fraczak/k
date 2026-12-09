@@ -78,9 +78,9 @@ function isFailure(engine, code, diagnostics) {
   }
 }
 
-function runKernel(path, engine, input) {
+function runKernel(path, engine, input, { trusted = false } = {}) {
   return new Promise((resolveRun, reject) => {
-    const child = spawn(path, [], { stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(path, trusted ? ["--trusted"] : [], { stdio: ["pipe", "pipe", "pipe"] });
     const output = [];
     const diagnostics = [];
     child.on("error", reject);
@@ -111,9 +111,10 @@ export async function loadPolymorphicNative(executablePath) {
   }
   const plan = buildPolymorphicPlan(contract, version);
   return {
-    async execute(input) {
-      const state = adaptPolymorphicInput(plan, input);
-      const result = await runKernel(path, engine, state.wire);
+    async execute(input, options = {}) {
+      const trusted = Boolean(options?.trusted);
+      const state = adaptPolymorphicInput(plan, input, { trusted });
+      const result = await runKernel(path, engine, state.wire, { trusted });
       if (result.status !== "OK") return result;
       return { status: "OK", wire: restorePolymorphicOutput(plan, state, result.wire) };
     }

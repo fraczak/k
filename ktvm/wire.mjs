@@ -22,6 +22,7 @@ import {
 import { BitDeque } from "./bit-deque.mjs";
 import {
   compareLabels,
+  fixedSchemaBitWidth,
   normalizeNodeList,
   nodeListComplete,
   stepNodeListTag
@@ -214,7 +215,7 @@ export function splitWireHeaderOnly(buffer, { quota = null } = {}) {
  * Rejects malformed headers, truncated streams, invalid ordinals, and nonzero
  * trailing padding bits (matching WIRE_FORMAT.md).
  */
-export function splitEnvelopedWire(buffer, { quota = null } = {}) {
+export function splitEnvelopedWire(buffer, { quota = null, trusted = false } = {}) {
   const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
   const full = new BitDeque(-1, { quota });
   writeBytesToDeque(bytes, full, bytes.length * 8);
@@ -231,9 +232,29 @@ export function splitEnvelopedWire(buffer, { quota = null } = {}) {
     return [kind, edges];
   });
 
-  // Validate and extract exact payload bits by running DPDA copy into payloadDeque,
-  // then verify all remaining bits (< 8) are zero trailing byte padding.
   const payloadDeque = new BitDeque(-2, { prodSchema: plist, consSchema: plist, quota });
+  if (trusted) {
+    const fixed = fixedSchemaBitWidth(plist, 0);
+    if (fixed >= 0) {
+      if (full.length < fixed) {
+        full.release();
+        payloadDeque.release();
+        throw new Error("Malformed k-wire envelope payload (truncated)");
+      }
+      let rem = fixed;
+      while (rem > 0) {
+        const chunk = rem > 32 ? 32 : rem;
+        payloadDeque.pushBits(full.shiftBits(chunk), chunk);
+        rem -= chunk;
+      }
+      full.release();
+      payloadDeque.close();
+      return { plist, payloadDeque };
+    }
+  }
+
+  // Validate and extract exact payload bits by running DPDA copy into payloadDeque,
+  // then (unless trusted) verify all remaining bits (< 8) are zero trailing byte padding.
   const copyState = createDpdaCopy(plist, 0);
   const res = stepDpdaCopy(full, payloadDeque, copyState);
   if (res !== DPDA_RESULT.DONE) {
@@ -241,18 +262,20 @@ export function splitEnvelopedWire(buffer, { quota = null } = {}) {
     payloadDeque.release();
     throw new Error("Malformed k-wire envelope payload (truncated or invalid union ordinal)");
   }
-  if (full.length >= 8) {
-    const extra = full.length;
-    full.release();
-    payloadDeque.release();
-    throw new Error(`Malformed k-wire envelope: ${extra} trailing bits after payload`);
-  }
-  if (full.length > 0) {
-    const pad = full.shiftBits(full.length);
-    if (pad !== 0) {
+  if (!trusted) {
+    if (full.length >= 8) {
+      const extra = full.length;
       full.release();
       payloadDeque.release();
-      throw new Error(`Malformed k-wire envelope: nonzero trailing padding bits (0b${pad.toString(2)})`);
+      throw new Error(`Malformed k-wire envelope: ${extra} trailing bits after payload`);
+    }
+    if (full.length > 0) {
+      const pad = full.shiftBits(full.length);
+      if (pad !== 0) {
+        full.release();
+        payloadDeque.release();
+        throw new Error(`Malformed k-wire envelope: nonzero trailing padding bits (0b${pad.toString(2)})`);
+      }
     }
   }
   full.release();

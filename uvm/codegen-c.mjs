@@ -469,10 +469,29 @@ export function compileMonoModuleToUVMC(
     const regToIdx = new Map(regs.map((r, i) => [r.name, i]));
     const stackToIdx = new Map(stacks.map((s, i) => [s.name, i]));
     const tempToIdx = new Map();
+    const activeInputs = new Set();
     for (const blk of k.blocks || []) {
       for (const s of blk.stmts) {
         if ((s.op === "peek_bits" || s.op === "stack_pop") && !tempToIdx.has(s.dst)) {
           tempToIdx.set(s.dst, tempToIdx.size);
+        }
+        if (
+          s.op === "peek_bits" ||
+          s.op === "shift_bits" ||
+          s.op === "shift_tag" ||
+          s.op === "dpda_copy" ||
+          s.op === "dpda_coerce" ||
+          s.op === "splice"
+        ) {
+          activeInputs.add(s.src);
+        }
+      }
+      const term = blk.term;
+      if (term) {
+        if (term.op === "table_step" || term.op === "handoff") {
+          for (const inp of term.inputs || []) activeInputs.add(inp);
+        } else if (term.op === "stack_table_step" || term.op === "fsm_table_step") {
+          if (term.input) activeInputs.add(term.input);
         }
       }
     }
@@ -490,7 +509,9 @@ export function compileMonoModuleToUVMC(
     lines.push(`  UKernIn kin[${Math.max(1, k.inputs.length)}];`);
     lines.push(`  UKernOut kout[${Math.max(1, k.outputs.length)}];`);
     for (let i = 0; i < k.inputs.length; i++) {
-      lines.push(`  uvm_kin_init(rt, &kin[${i}], ins[${i}], ${inSids[i]});`);
+      if (activeInputs.has(k.inputs[i].name)) {
+        lines.push(`  uvm_kin_init(rt, &kin[${i}], ins[${i}], ${inSids[i]});`);
+      }
     }
     for (let j = 0; j < k.outputs.length; j++) {
       lines.push(`  uvm_kout_init(&kout[${j}]);`);
@@ -584,15 +605,14 @@ export function compileMonoModuleToUVMC(
             break;
           }
           case "drain_guard": {
+            if (!activeInputs.has(s.src)) break;
             const ii = inToIdx.get(s.src);
             const sid = internSchemaExpr(s.schema);
             const fb = schemaNodes[sid].fixedBits;
             if (fb === 0) {
               lines.push(`  if (kin[${ii}].pos != kin[${ii}].end) goto KL_fail;`);
             } else {
-              lines.push(`  { uint32_t ep = uvm_scan_payload(rt, kin[${ii}].bytes, kin[${ii}].pos, kin[${ii}].end, ${sid}, 0);`);
-              lines.push(`    if (ep != kin[${ii}].end) goto KL_fail;`);
-              lines.push(`    kin[${ii}].pos = ep; }`);
+              lines.push(`  kin[${ii}].pos = kin[${ii}].end;`);
             }
             break;
           }

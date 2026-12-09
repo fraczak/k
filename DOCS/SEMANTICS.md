@@ -44,11 +44,11 @@ failure labels, saved branch inputs, and continuation or speculation
 frames. The proof models the value-level effect of those paths.
 
 The same Lean file checks the bit-level layout for the UVM runtime.
-The input size guard keeps wire bit positions within 31 bits, and
-packing and unpacking recover both span endpoints. An immediate
-recovers its length and retains only the declared high bits for lengths
-up to 56. The reference-count test selects exactly the nonzero words
-with the heap or packed-slice tag.
+The input size guard keeps wire bit positions strictly below the lazy
+trusted-mode sentinel `0x7fffffff`, and packing and unpacking recover
+both span endpoints. An immediate recovers its length and retains only
+the declared high bits for lengths up to 56. The reference-count test
+selects exactly the nonzero words with the heap or packed-slice tag.
 
 Run the proof with Lean 4.19.0. The release includes the CaDiCaL
 solver used by `bv_decide` for the fixed-width statements.
@@ -81,8 +81,13 @@ The input fast path in UVM matches only the compiled header. Other
 headers go through structural comparison before their payload is
 interpreted. The comparison checks node kinds, field and tag order, and
 related successor nodes. An open wire witness can share the compiled
-layout when its listed edges match. The scanner checks payload
-ordinals, lengths, and padding even for fields the relation discards.
+layout when its listed edges match. In default `safe` mode, the ingress
+scanner checks payload ordinals, lengths, and zero padding even for
+fields the relation discards. In `trusted` mode (`--trusted` /
+`{ trusted: true }`), header verification and empty-stream (`EOF`) bounds
+checks still run, while payload well-formedness is assumed from the
+upstream producer so uninspected subtrees need not be scanned upfront; see
+[wire ingress validation](../codecs/WIRE_FORMAT.md#ingress-validation-safe-and-trusted-modes).
 
 ## Remaining proof obligations
 

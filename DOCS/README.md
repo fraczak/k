@@ -13,7 +13,7 @@ or [try the browser REPL](https://fraczak.github.io/k/).
 | [Standalone binaries](STANDALONE.md) | Build and run native and Wasm artifacts for kVM, kTVM, and UVM |
 | [Textual values](TEXTUAL_VALUES.md) | Boundary notation and singleton product/variant ambiguity |
 | [Writing codecs](CODECS.md) | Codec module contract and a complete example |
-| [Wire format](../codecs/WIRE_FORMAT.md) | Pattern framing and binary payload encoding |
+| [Wire format](../codecs/WIRE_FORMAT.md) | Pattern framing, binary payload encoding, and safe vs. trusted ingress |
 | [Glossary](DICTIONARY.md) | The vocabulary used in these guides |
 
 The published [paper](https://zenodo.org/records/23652382) has a

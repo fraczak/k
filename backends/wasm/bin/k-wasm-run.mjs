@@ -22,6 +22,7 @@ function helpText() {
     "Options:",
     "  --server    Run as persistent server reading framed requests from",
     "              stdin.",
+    "  --trusted   Trust incoming k-wire payload bits (still verifies header).",
     "  -h, --help  Show this help.",
     "",
     "Environment Variables:",
@@ -52,7 +53,7 @@ function readAll(stream) {
   });
 }
 
-async function runServer(runner) {
+async function runServer(runner, { trusted = false } = {}) {
   const tracing =
     process.env.K_TRACE === "1" || process.env.TRACE === "1";
   let inBuffer = Buffer.alloc(0);
@@ -84,11 +85,11 @@ async function runServer(runner) {
         let outWire;
         let trace = null;
         if (tracing) {
-          const res = runner.execute(payload, { trace: true });
+          const res = runner.execute(payload, { trace: true, trusted });
           outWire = res.outputWire;
           trace = res.trace;
         } else {
-          outWire = runner.execute(payload);
+          outWire = runner.execute(payload, { trusted });
         }
 
         const writeStart = process.hrtime.bigint();
@@ -140,8 +141,8 @@ async function instantiateRunner(bytes) {
   }
 
   return {
-    execute(wire, { trace = false } = {}) {
-      const result = executeWire(wire);
+    execute(wire, { trace = false, trusted = false } = {}) {
+      const result = executeWire(wire, { trusted });
       if (result.status === "FAILED") throw new Error("K relation failed");
       return trace ? { outputWire: result.wire } : result.wire;
     }
@@ -156,7 +157,8 @@ async function main() {
   }
 
   const isServer = rawArgs.includes("--server");
-  const args = rawArgs.filter((a) => a !== "--server");
+  const trusted = rawArgs.includes("--trusted");
+  const args = rawArgs.filter((a) => a !== "--server" && a !== "--trusted");
 
   const wasmPath = args.shift();
   if (!wasmPath) throw new Error("Missing .wasm artifact path");
@@ -168,7 +170,7 @@ async function main() {
     if (args.length > 0) {
       throw new Error("Too many arguments for --server mode");
     }
-    await runServer(runner);
+    await runServer(runner, { trusted });
     return;
   }
 
@@ -181,7 +183,7 @@ async function main() {
   const tracing =
     process.env.K_TRACE === "1" || process.env.TRACE === "1";
   if (tracing) {
-    const res = runner.execute(input, { trace: true });
+    const res = runner.execute(input, { trace: true, trusted });
     stdout.write(res.outputWire);
     if (res.trace) {
       const trace = res.trace;
@@ -194,7 +196,7 @@ async function main() {
       );
     }
   } else {
-    stdout.write(runner.execute(input));
+    stdout.write(runner.execute(input, { trusted }));
   }
 }
 

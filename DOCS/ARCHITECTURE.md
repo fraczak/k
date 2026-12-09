@@ -31,7 +31,10 @@ ordinary undefinedness is a separate partial-function result.
 
 The envelope-free `run_converged` path requires converged derivation.
 Specialized execution can use static patterns instead of carrying them through
-every operation. This does not remove the need to validate input boundaries.
+every operation. At `k-wire` ingress boundaries, runtimes always verify the
+leading `pattern[]` header and support `safe` (default full payload validation)
+and `trusted` (`--trusted` / `{ trusted: true }`) payload ingress; see
+[WIRE_FORMAT.md](../codecs/WIRE_FORMAT.md#ingress-validation-safe-and-trusted-modes).
 
 Shared input/output pattern nodes express shared schema constraints. They are
 not a value-provenance analysis.

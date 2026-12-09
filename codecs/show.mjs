@@ -12,12 +12,13 @@ function helpText() {
     "Pass a binary wire stream through unchanged on stdout while",
     "printing the decoded value and filter to stderr.",
     "",
-    `Usage: ${prog} [wire-file]`,
+    `Usage: ${prog} [--trusted] [wire-file]`,
     "",
     "Arguments:",
     "  wire-file    Input binary wire file (default: stdin).",
     "",
     "Options:",
+    "  --trusted    Trust incoming k-wire payload bits (still verifies header).",
     "  -h, --help   Show this help.",
     "",
     "Examples:",
@@ -45,9 +46,11 @@ async function main() {
     return;
   }
 
+  let trusted = false;
   let fileArg = null;
   for (const arg of args) {
-    if (fileArg == null) fileArg = arg;
+    if (arg === "--trusted") trusted = true;
+    else if (fileArg == null && !arg.startsWith("-")) fileArg = arg;
     else { usage(); process.exit(1); }
   }
 
@@ -57,11 +60,11 @@ async function main() {
 
   const buffer = fileArg ? fs.readFileSync(fileArg) : await readAll(stdin);
 
+  // decode and print: value filter
+  const { pattern, value } = decodeWire(buffer, { trusted });
+
   // forward unchanged to stdout
   stdout.write(buffer);
-
-  // decode and print: value filter
-  const { pattern, value } = decodeWire(buffer);
 
   const valueStr = valueToK(value);
   const filterStr = propertyListToFilter(pattern);

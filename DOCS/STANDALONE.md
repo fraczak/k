@@ -94,3 +94,23 @@ the compiler uses the earlier carrier, which requires listed fields.
 The native builds use Clang. UVM Wasm uses the bundled WebAssembly compiler
 on every platform.
 kVM and kTVM use WABT for their Wasm builds.
+
+## Safe and trusted wire ingress
+
+All standalone native executables, `k-wasm-run`, `k-native-run`, and `k`
+validate incoming `k-wire` payloads in `safe` mode by default. When piping K
+programs or codecs together (`P_1 | P_2`), pass `--trusted` to skip redundant
+upfront payload scanning on the downstream stage while still checking `EOF`
+and verifying the leading `pattern[]` header against the compiled contract:
+
+```text
+set -o pipefail
+./producer < input.wire | ./consumer --trusted > output.wire
+node backends/wasm/bin/k-wasm-run.mjs --trusted prog.wasm input.wire > output.wire
+node backends/bin/k-native-run.mjs --trusted prog-poly input.wire > output.wire
+```
+
+Compiled artifacts do not differ between modes; `--trusted` is purely an
+invocation-time ingress policy. See
+[wire ingress validation](../codecs/WIRE_FORMAT.md#ingress-validation-safe-and-trusted-modes)
+for the exact boundary guarantees and per-engine behavior.

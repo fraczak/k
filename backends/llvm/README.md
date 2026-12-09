@@ -73,8 +73,12 @@ errors. See [file formats](../../DOCS/FILE_FORMATS.md) for shared linking rules.
 
 Compiled programs retain input/output patterns for wire boundaries. A native
 runner checks incoming schemas against the compiled contract and serializes
-the result with its output pattern. Partial failure is distinct from malformed
-input, type errors, or compiler failures.
+the result with its output pattern. Both `k-llvm` and standalone executables
+built with `k-llvm-build` accept `--trusted` to skip trailing padding checks on
+trusted upstream `k-wire` streams while preserving header and contract checks
+(see [wire ingress validation](../../codecs/WIRE_FORMAT.md#ingress-validation-safe-and-trusted-modes)).
+Partial failure is distinct from malformed input, type errors, or compiler
+failures.
 
 The boxed C ABI is:
 

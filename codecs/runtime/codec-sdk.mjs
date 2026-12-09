@@ -27,7 +27,7 @@ function readAll(stream) {
 }
 
 function printUsage(fileName, doc) {
-  stdout.write(`Usage: ${fileName} --parse | --print\n\n`);
+  stdout.write(`Usage: ${fileName} --parse | --print [--trusted]\n\n`);
   if (doc) {
     stdout.write(`${doc.trim()}\n\n`);
   }
@@ -37,6 +37,7 @@ function printUsage(fileName, doc) {
     "               pattern+value stream to stdout.\n" +
     "  --print      Read binary pattern+value stream from stdin,\n" +
     "               write external text to stdout.\n" +
+    "  --trusted    With --print, trust incoming k-wire payload bits.\n" +
     "  -h, --help   Show this help.\n"
   );
 }
@@ -47,15 +48,22 @@ function runCodecCLI(metaUrl, codec) {
 
   const filePath = fileURLToPath(metaUrl);
   const fileName = path.basename(filePath);
-  const args = process.argv.slice(2);
+  const rawArgs = process.argv.slice(2);
 
-  if (args.includes("-h") || args.includes("--help")) {
+  if (rawArgs.includes("-h") || rawArgs.includes("--help")) {
     printUsage(fileName, codec.doc);
     exit(0);
   }
 
-  if (args.length !== 1 || (args[0] !== "--parse" && args[0] !== "--print")) {
-    stderr.write(`Usage: ${fileName} --parse | --print\n`);
+  let trusted = false;
+  const args = [];
+  for (const arg of rawArgs) {
+    if (arg === "--trusted") trusted = true;
+    else args.push(arg);
+  }
+
+  if (args.length !== 1 || (args[0] !== "--parse" && args[0] !== "--print") || (trusted && args[0] !== "--print")) {
+    stderr.write(`Usage: ${fileName} --parse | --print [--trusted]\n`);
     stderr.write("Try '--help' for more information.\n");
     exit(1);
   }
@@ -85,7 +93,7 @@ function runCodecCLI(metaUrl, codec) {
     } else {
       const buf = await readAll(stdin);
       if (buf.length === 0) throw new Error("No k-wire input received on stdin");
-      const { value } = decodeWire(buf);
+      const { value } = decodeWire(buf, { trusted });
       const output = codec.print(value);
       if (Buffer.isBuffer(output) || codec.addNewline === false) {
         stdout.write(output);
