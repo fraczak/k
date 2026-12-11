@@ -1,5 +1,240 @@
 # Foreign relations and accelerated K implementations
 
+## External binding context
+
+**Design draft for `uvm-paper`.** A K program calls a relation by ordinary K
+composition. An external **binding context** describes how foreign code supplies that
+relation. The context file is an ordinary K value written in K syntax and checked
+against a K pattern. The project author will define that pattern. This draft specifies
+the information it must express. Field names, constructors, file naming, and the
+invocation used to supply the file remain open.
+The design requires no changes to K source syntax.
+
+### Two independent choices
+
+| What gives the relation its meaning? | Bound when building the executable | Bound when instantiating the executable |
+| --- | --- | --- |
+| **A foreign operation.** Its declaration defines a K relation with an input/output contract and a failure policy. | Resolve and statically link a conforming implementation. An unresolved required call is a build error. | Emit a required typed slot. The host must supply one selected, conforming implementation before evaluation. |
+| **An existing K body.** A provider may accelerate the identified relation on a stated domain. | Link the provider or emit a direct instruction. Keep the K body available wherever the guard can decline. | Emit an optional typed slot. Try eligible providers in the declared order. On exhaustion run the compiled K body. |
+
+A build can combine these choices per relation. The **host context** is the set of
+bindings selected for a running instance and the session that owns its live resources.
+Its binding table is fixed at instantiation. A native shared library, a Wasm import,
+a host callback, or an adapter to another process can supply a runtime binding.
+The transport determines how arguments cross the boundary and which failures the
+adapter can observe.
+
+Choose the argument representation after resolving the joint K signature. A required
+foreign function on portable K data can use a byte-frame adapter. An optional
+substitute for a K body that routes an image needs an adapter that can borrow a live
+image. In both cases the kind of binding determines whether a K fallback exists.
+The representation belongs to the provider ABI and leaves the canonical K name and
+declared failure policy intact. If a provider accepts only wire bytes, it is
+ineligible at a call that must preserve a live resource. The loader may select
+another provider. Exhausting the candidates follows the required or optional rule
+in the table above. Readback is an explicit operation.
+
+Use a unary K relation as the public call shape. Several arguments or results form an
+ordinary K product. Start with portable values and a whole operation, such as decoding
+and transforming an image in one host call. Introduce a typed live handle when K needs
+to pass that same resource between calls, retain it, or choose what happens to it next.
+The compiler can specialize a numeric call while preserving the same public convention.
+
+An ordinary live input denotes a stable logical value for every branch that receives
+it. A transform returns an updated value. A command that must change externally
+shared state is selected as data and committed by the host. These are promises about
+observable behavior and belong in the operation specification. The provider binding
+declares which input resources its routine may write. [Resource access in a foreign
+binding](#resource-access-in-a-foreign-binding) · [Shared resources in a product](#shared-resources-in-a-product)
+
+### What names a foreign relation?
+
+The context always references a K relation or K pattern by its **full canonical K
+name**. This applies to the context pattern itself when referenced, both sides of a
+signature, a relation to accelerate, and any K relation used as a guard or conversion.
+Resolve every such reference against the supplied K definitions and check its kind.
+Reject aliases, hash prefixes, unresolved names, and references of the wrong kind.
+For a parameterized pattern, supply its canonical arguments and their routing. The
+joint signature binds shared variables once across input and output. For example,
+returning an element of the input list must preserve the identity of its element
+type. The canonical skeleton alone loses that constraint. [Canonical patterns and
+routing](PATTERNS.md)
+
+| Identity | How to establish it | What it identifies |
+| --- | --- | --- |
+| Foreign operation | Give it a qualified, versioned name, for example `image.example/dimensions@1`, and pin its immutable specification. | The operation a provider promises to perform, including its domain, result meaning, observable behavior, and recognizable domain failure. |
+| K relation | An accelerated relation already has its canonical name. For a foreign-defined relation, derive a canonical K name from its semantic declaration as described below. | The K contract referenced by programs and by other context entries. |
+| Provider implementation | For a Git source provider, record the repository, object-hash algorithm, full commit ID, path, and entry point. For a prebuilt binary record its content digest, target, and ABI. | The code selected for a particular build or instance. A linker symbol, library path, or process command locates that code. |
+
+For a foreign-defined relation, we propose hashing a versioned, unambiguously encoded
+tuple with a tag reserved for foreign relation definitions. The tuple contains the
+foreign operation's immutable identity, the canonical joint K signature, any conversions
+or domain rules that affect observable results, and the K failure policy. Apply K's
+full canonical name encoding to that definition. Compute the name from that declaration
+alone. Moving the entry or editing an unrelated binding preserves it. Consumers use
+the resulting name. The precise encoding and published test vectors belong with the
+context pattern. [K name encoding](../hash.mjs)
+
+If a particular source function *is* the specification, pin its repository, full Git
+object ID, and entry in the semantic declaration. Pin any dependencies or numeric rules
+on which its meaning depends. If several implementations implement a separately pinned
+specification, their commits belong in their respective provider records. A rebuild, a
+new library location, or a switch between static and runtime binding then preserves the
+K name. Changing the specified operation, joint contract, or observable failure policy
+changes the name. A source pin identifies the revision examined. A binary digest identifies
+the artifact actually loaded. Conformance to the operation requires separate evidence.
+
+For a concrete optional binding, the current IEEE multiplication example uses these
+three canonical references. Both patterns are closed and take zero arguments.
+
+| Referenced K object | Full canonical name |
+| --- | --- |
+| Multiplication relation returning the result and flags | `@BMicaFUgqZLmiuc655ANQXqQpQ9zdHV9ZEcCuEqZmb2Y` |
+| Input pattern for the pair of operands | `@Cb5NpApgahqchp8DHpbwq3bfwUvJTfZhsFeCUNuqvmAt` |
+| Output pattern for the result and flags | `@hYExEfav5Q54ucFzK34XYfTCMjdhTfc53TqAn83qgpk8` |
+
+A provider that returns only the product bits cannot fill this slot. The guarded
+implementation must also reproduce the flags. A guard miss runs the K definition,
+including on inputs where that definition differs from a machine multiply.
+[K arithmetic definitions](../Examples/ieee-arithmetics.k) ·
+[Guard and equivalence argument](#equivalence-on-the-exact-normal-domain)
+
+### Who interprets failure?
+
+A foreign function is total on its declared domain. It takes its own arguments and
+returns its own result. The **adapter** converts a successful result to K and
+recognizes the specified domain failure, either by checking a precondition before
+calling or by observing a declared failure signal. The **K binding** assigns the
+meaning of that failure. Each foreign-defined relation chooses one of two policies
+explicitly.
+
+| Observation | Undefined policy | Type-error policy |
+| --- | --- | --- |
+| The adapter receives a valid result. | Return the result. | Return the result. |
+| The adapter establishes the declared domain failure. | Produce ordinary K failure (`<>`). In ordered choice, try the next arm on the original input. | Stop evaluation with a type error at the call. The enclosing choice cannot recover from it. |
+| The input frame is malformed, a live handle is invalid, the provider violates the output contract, or an unrelated device fault occurs. | Report the boundary or execution error. | Report the boundary or execution error. |
+
+Consider a foreign operation that returns the first element of a nonempty list.
+Expose it through two K relations, both admitting lists including the empty list and
+both using the same provider entry. The adapter can recognize empty input before
+calling. On a nonempty list both relations return the first element. On the empty
+list the undefined-policy relation lets a surrounding choice supply a default. The
+type-error relation stops at the call. The two declarations therefore receive distinct
+canonical K names. Declaring the K input itself to be a nonempty list would instead
+reject the example at the input boundary.
+
+For a function that can crash outside its domain, the binding must specify an
+observable way to recognize the failure it promises to interpret. A checked
+precondition, a documented status, or a specific exit observed by an isolated process
+adapter can establish it. A native crash that terminates the evaluator leaves no
+continuation to resume. A binding that needs to translate such a crash must provide
+containment or establish the precondition before entry. An optional accelerator's
+decision to decline is separate from both failure policies. Once it accepts an input
+it owes the same success or ordinary failure as the K body.
+
+### Resource access in a foreign binding
+
+Give each provider binding a **set of input resource positions that its foreign routine
+may write**. A position is a role in this call. Two fields of the same nominal image
+type can have different roles. Identify positions against the full canonical input
+pattern and its arguments, using product fields and variant cases. The same rule can
+cover every occurrence of a resource reached through a recursive pattern. A selector
+must resolve to a resource position in the bound signature. The context pattern will
+determine how to write these selectors.
+
+The set is an upper bound the adapter can rely on. A marked argument may be both read
+and written. Unlisted input positions are read-only. An explicitly empty set promises
+read-only access to every input resource. An omitted declaration gives the compiler no such promise.
+In that case use an adapter that already preserves input versions, or isolate every
+potentially writable input. A required binding must be rejected if the host cannot
+provide the promised K behavior. A provider that writes beyond its declared set
+violates its binding contract.
+
+For example, consider vector addition with two input fields, `dst` and `src`.
+The K operation returns their elementwise sum using both inputs' values at entry.
+A foreign implementation that adds into `dst` declares that position writable and
+borrows `src` for reading. The adapter can copy `dst`, run the destructive routine
+on the copy, and publish it on success. An implementation that allocates its own
+result can declare an empty write set for the same K relation.
+
+Aliasing matters even within a single call. In backing storage `[1, 2, 3]`, let
+`dst` cover the last two elements and `src` the first two. The specified result is
+`[3, 5]`. A forward loop writing directly to the shared storage reads its first
+write back through `src` and produces `[3, 6]`. Distinct handles can cover
+overlapping storage. Reuse therefore needs evidence about the underlying regions,
+other observers, and any alias restrictions of the routine. When that evidence is
+unavailable, use private storage with the required entry values. Keep queued reads
+and writes protected until the device completes or confirms safe cancellation.
+
+The compiler can use the declaration to share reads, prepare private write arguments,
+or reuse dead storage when the host can guarantee exclusive access. An optimization
+is optional. Preserving the declared K behavior is mandatory, including when the
+foreign call or a later product field fails. The same rule applies to static and
+runtime binding. A late-bound provider must fit the access assumptions compiled into
+its slot, or an adapter must isolate its extra writes. Record assumptions used by
+generated code in the artifact's build identity.
+
+The write set describes the provider ABI. Changing an implementation from allocating
+its result to overwriting a private argument preserves the canonical K relation name.
+An operation that visibly modifies a shared external object has different semantics.
+Declare that effect in the operation specification and commit it through the host.
+Marking an input writable never authorizes such an effect during K evaluation.
+
+### Reading and resolving the context
+
+1. Read the file as K data under the context pattern identified to the toolchain by
+   its full canonical name. Validate the value and its canonical pattern arguments.
+   Derive the names introduced by its declarations. Resolve references by kind against
+   those declarations and the supplied K definitions, independently of entry order.
+   The compiler can then name and type-check callers of foreign-defined relations.
+2. For each reachable call, match the semantic identity and specialized joint contract.
+   For a static binding, resolve the provider, check its resource positions against
+   that contract, validate its ABI and target requirements, and link it. Record the
+   selected implementation, guard, target, dependencies, access assumptions, and
+   relevant build options in the artifact's build identity.
+3. For a runtime binding, emit a typed slot describing what the artifact requires.
+   At instantiation select providers from the explicitly supplied host context. Reject
+   missing, incompatible, or ambiguously selected required bindings before evaluation.
+   Optional bindings have a deterministic order and a compiled fallback. A host can
+   instantiate the same artifact twice with different valid bindings.
+4. At each call, the K-facing adapter borrows its argument for the duration of the
+   call and transfers one owned result on success. Use k-wire for portable K data and
+   typed, session-owned handles for resources that stay live. The instance holds a
+   suspended activation until completion or cancellation. A provider retains a
+   separate lease for any work still in flight. These conventions apply across binding
+   times. They remain private to the adapter when the foreign function has its own ABI.
+
+### Prototype status and acceptance
+
+The branch implements optional closed-wire dispatch keyed by a K relation hash and
+specialized layouts. Its separate live path accepts required imports supplied by the
+embedding, with qualified operation IDs, typed handles, and support for suspension.
+There is no optional live dispatch path yet. Native code can link a provider today
+and still select it through the runtime registry. Direct compiler lowering has been
+tried in the multiplication experiment below and remains outside the compiler's
+ordinary build path. The direct polymorphic span adapter is available on Wasm.
+Native polymorphic calls use the framed carrier.
+The external K context, canonical naming for foreign-defined relations, selectable
+failure policy, and provider write sets are proposals. The existing host APIs and
+generated slot metadata are implementation evidence. Their formats can change as
+the design is tested.
+[Wire provider slots](../uvm/wire-providers.mjs) · [Live import lowering](../uvm/live-lower.mjs) ·
+[Current embedding interfaces](STANDALONE.md)
+
+| Test for the proposed interface | Acceptance criterion |
+| --- | --- |
+| Read a valid context, then try an alias, a shortened name, a wrong-kind reference, and a signature that loses a shared variable. | The valid binding resolves. Each invalid reference or incompatible binding is diagnosed before evaluation. |
+| Reorder unrelated entries, change the provider build, and switch binding time. Then change the failure policy or the pinned semantic specification. | The first three changes preserve the K relation name. Each semantic change produces a distinct name. |
+| Run the list example through static and runtime bindings, inside ordered choice. Inject a malformed provider result separately. | Both bindings return the same element on success, agree on the two empty-list outcomes, and report the malformed result as a provider error. |
+| Instantiate two contexts with different conforming providers. Remove a required provider and then, separately, remove an optional one. | Each instance uses its chosen provider. The missing required binding fails to load. The missing optional binding executes K. |
+| Bind the same foreign-defined relation on portable data through byte-frame and live adapters. Exercise success and the declared domain failure under each policy. | For each declaration the adapters agree on the canonical K name, returned value or failure, and behavior inside ordered choice. |
+| Bind allocating and destructive implementations of vector addition. Give them overlapping views in two distinct handles. Repeat with the input retained by a sibling and with an ordinary failure after addition. | Both bindings return `[3, 5]` on success. The caller, sibling, and fallback still see `[1, 2, 3]`. An incompatible write set requires isolation or an ineligible provider. |
+
+The first implementation decision is the context pattern. Once it is defined, publish
+a K value for each of the four binding cases above, canonical-name test vectors, and
+the expected diagnostics. These fixtures let compiler and host implementations agree
+before optimizing a single call.
+
 ## Requirements
 
 This design develops both foreign-interface proposals in the
@@ -10,8 +245,8 @@ relation remains its reference semantics and portable execution path.
 
 | ID | Requirement |
 | --- | --- |
-| R1 | Represent a host resource as a typed live value. K can carry, select, duplicate, and discard it inside products, variants, and recursive structures. Host imports establish the resource's nominal type, ownership, and session. |
-| R2 | Preserve the current portable k-wire ABI. The host can export a foreign object through an explicit conversion to K data. The polymorphic adapter can pass wire-backed opaque values directly when the target supports a live entry point. Its schema binding, presence tests, tag recoding, and output restoration retain their current semantics. |
+| R1 | Represent a host resource as a typed live value. K can carry, select, duplicate, and discard it inside products, variants, and recursive structures. The declaration establishes its nominal type. Import into a host session establishes ownership and lifetime. |
+| R2 | Use k-wire for portable K values. The host can export a foreign object through an explicit conversion to K data. The polymorphic adapter can pass wire-backed opaque values directly when the target supports a live entry point. Both paths must agree on schema binding, presence tests, tag recoding, and the restored output. |
 | R3 | Keep decoded images resident through consecutive accelerator operations. Check pixel format, extent, layout, access, and device compatibility at imports and operations. Preserve the resources and ordering dependencies of in-flight work independently of the K reference count. |
 | R4 | Preserve K's strict composition and ordered choice. Ordinary relation failure permits another alternative. Provider unavailability, invalid input at the embedding boundary, and device faults have distinct host outcomes. Pure speculative work can be discarded. Externally visible effects require an explicit host action after a result is selected. |
 | R5 | Load alternative implementations by canonical relation hash and match the specialized input and output contracts, backend capabilities, and ABI. Every eligible provider preserves the reference result or ordinary failure on its declared domain. A missing or inapplicable optional provider selects the compiled K body. |
@@ -19,16 +254,15 @@ relation remains its reference semantics and portable execution path.
 | R7 | Provide the same logical contract for embedded native and WebAssembly entry points. Define the representation of host resource references, cleanup, and suspension for each target. Source, object, CLI, and REPL paths using only existing K data continue to work without a registry. |
 | R8 | Establish correctness with a CPU oracle and deterministic mock devices. Check bytes, envelopes, failure, and ownership before measuring acceleration. Measure through completion and account for data movement and representation conversion separately from computation. |
 
-The first implementation covers immutable image views, fresh image results, typed pure
-operations, and guarded substitutes for K-defined relations. Arbitrary effects within K
-choice, in-place writes through aliased handles, portable serialization of host
-references, and a public source declaration syntax can be developed separately. The
-compiler still needs scoped declarations for foreign types and relations. The first
-implementation supplies them through a host-loaded manifest.
+The prototype focuses on immutable image views, fresh image results, pure operations,
+and guarded substitutes for K-defined relations. The external binding context supplies
+declarations for the proposed interface. For visible effects, K first selects an action
+as data, then the embedding commits that action once. A handle belongs to its session.
+An explicit export operation can make its contents available as portable data.
 
-### Starting point
+### Starting point before the hosted prototype
 
-- The existing adapter in [`objects/polymorphic.mjs`](../objects/polymorphic.mjs) and
+- The framed adapter in [`objects/polymorphic.mjs`](../objects/polymorphic.mjs) and
   [`codecs/runtime/polymorphic-wire.mjs`](../codecs/runtime/polymorphic-wire.mjs) binds
   a joint input/output contract, scans and records opaque payload spans, and emits a
   closed carrier frame. The native and Wasm wrappers restore the result after
@@ -37,8 +271,8 @@ implementation supplies them through a host-loaded manifest.
 - [`uvm/compile-c.mjs`](../uvm/compile-c.mjs) lowers through concrete kTVM and emits
   C11. [`uvm/runtime/uvm_runtime.h`](../uvm/runtime/uvm_runtime.h) uses four low-bit
   tags in its 64-bit `UVal`. Heap and packed objects are reference-counted. The current
-  wire entry resets its request arena through `uvm_prepare`. The
-  [Wasm wrapper](../uvm/wasm.mjs) calls the byte-oriented entry and instantiates the
+  standalone wire entry resets its request arena through `uvm_prepare`. The original
+  [Wasm wrapper](../uvm/wasm.mjs) called the byte-oriented entry and instantiated the
   module without host call imports. The [native wrapper](../uvm/index.mjs) runs a
   persistent byte-frame subprocess. The generated runtime exits on a native
   `uvm_trap` and traps without unwinding on Wasm.
@@ -47,7 +281,7 @@ implementation supplies them through a host-loaded manifest.
   can give clones local names such as `pick$1` and `pick$2`. The [concrete lowerer](../ktvm/lower-kir.mjs)
   can resolve a reference to such a local name. Provider binding therefore needs
   explicit provenance from before those transformations. The [generated entry](../uvm/codegen-c.mjs)
-  also needs a dispatch point because it currently calls the compiled entry directly.
+  needed a dispatch point because the standalone entry called the compiled body directly.
 - [`Examples/ieee-arithmetics.k`](../Examples/ieee-arithmetics.k) exports `mul` as an
   alias of `float64_mul`. It returns `{result, flags}`. `mul_float64` projects the
   result and has a separate hash. The [reference evaluator](../run.mjs) and
@@ -74,6 +308,7 @@ accepts a different compatible layout.
 | H6 | Return an image in a live result and retain it through a second call. Then try to serialize a result containing the image directly and with its explicit CPU export. | The live handle survives request arena reset through its host lease. Serialization of the live-only result is rejected before it emits a frame. Explicit export returns an ordinary portable K value. |
 | H7 | Bind a synchronous `dimensions` import to a mock `Image` of size 4 by 2. Route that image through a compiled product and call the import. Also instantiate with a missing or incompatible required binding. | Native and Wasm return `{width: 4, height: 2}` and release the routed reference. Unresolved required calls fail instantiation. The fixture needs only a typed token and a deterministic host callback. |
 | H8 | Retain a request-local image, stage a result for export, and separately keep an image exported by an earlier call. Inject a recoverable native runtime error. In Wasm, inject the corresponding recoverable error, then a raw guest trap in a fresh trial. | A recoverable error returns to the embedding and permits a later clean call. The embedding discards a trapped Wasm instance. Each request-local lease is released exactly once, the staged result is discarded, and the previously exported lease remains valid in the host session. |
+| H9 (proposed) | Fork a counter initially at 5 into an increment and a read, then into two increments. Repeat with two handles on the same backing storage, with each field running first, and with an ordinary failure after an increment in the first choice arm. | The read, caller, and fallback see 5. Each successful increment yields 6. An independent queued reader of the original version still sees 5 after the guest releases its input. |
 
 Reuse the existing framed mirror and open-union fixtures for H4.
 [Polymorphic boundary tests](../tests/test-polymorphic-boundary.mjs)
@@ -92,7 +327,7 @@ block stays red. The 2-by-1 `Gray8` result is `[0x40, 0x36]`.
 | Test | Exercise | Expected result |
 | --- | --- | --- |
 | I1 | Run the golden fixture through a CPU provider. Repeat with length 39, stride 15, zero width, and dimensions whose computed bounds overflow the importer's integer range. | The valid result has the exact two bytes and preserves the input including padding. Every invalid descriptor is rejected before any pixel read or device submission. |
-| I2 | Encode the golden input as an opaque RGBA PNG fixture. Decode, transform, and encode it again. Corrupt the PNG's image data or supply a descriptor with the wrong color or alpha convention. | Decoding the resulting PNG yields the golden grayscale pixels and dimensions. The invalid file gives declared K failure. A mismatched handle descriptor fails the operation's applicability check before it enters the device path. |
+| I2 | Encode the golden input as an opaque RGBA PNG fixture. Bind the decoder with the undefined policy for invalid PNG data. Decode, transform, and encode it again. Corrupt the PNG's image data or supply a descriptor with the wrong color or alpha convention. | Decoding the resulting PNG yields the golden grayscale pixels and dimensions. The invalid file gives ordinary K failure. A mismatched handle descriptor fails the operation's applicability check before it enters the device path. |
 | I3 | On a mock device, upload the golden fixture, enqueue the half and gray operations, then explicitly read back. Repeat with a pending producer completion and a second consumer of the input. | At the logical transfer boundary the trace shows one 32-byte upload and one two-byte readback with no intervening materialization. Each consumer waits on its producer. Both consumers read the same original samples. The intermediate is an ordinary managed device resource. |
 | I4 | Submit the half operation, then fail the first K arm and drop its pending result. In a separate trial retain a pending result, lose the device, and request readback. | In the first trial the second arm sees the original input. Unwind releases the wrapper while an in-flight lease holds the device resource. In the second trial readback reports a host error. In both cases the backend recycles storage only after completion or safe cancellation. |
 | I5 | Evaluate a device-backed partial predicate `isBright` which suspends in the first choice arm. Resume with the original image, `FAILED`, and an execution error in separate trials. In a fourth trial cancel the request and deliver the completion late. Also try re-entry, a ticket from another instance, and replay of a consumed ticket. | The instance retains its continuation and live inputs until resume or cancellation. Success commits the first arm, `FAILED` selects the next arm, and an execution error propagates. Cancellation abandons the continuation and drops request leases once. Late completion can drain only its own remaining device lease. Re-entry and invalid tickets leave the active request unchanged. |
@@ -108,6 +343,7 @@ block stays red. The 2-by-1 `Gray8` result is `[0x40, 0x36]`.
 | P4 | Exercise the proved `mul` guard on native and Wasm. Include `-2 × 4`, `2^-1022 × 1`, `2^1023 × 1`, and `2^700 × 2^300` as positive tests for the candidate guard. Check `-0 × 2`, `+∞ × +0`, raw NaN `0xfff8000000000001 × 2`, underflow, overflow, and a halfway case outside the guard. Call through `mul` and a renamed import, and check the independent `mul_float64` hash. | Compare exact result bits and the K flags tag to the K evaluator. Assert actual provider hits at both normal result bounds and on a negative product. Assert declines and exactly one K fallback outside the proved guard, including the two observed divergences detailed below. A row for `mul_float64` leaves `mul` unaffected. |
 | P5 | Change the selected static provider version or guard revision and recompile. Exercise a guarded static call through an inlined caller where the optimizer supports it. | The build cache distinguishes those inputs. Inlining preserves the provider's domain check and K fallback unless an applicability proof eliminates the check. |
 | P6 | Instantiate the same late-bound artifact with an empty registry and with a compatible provider. Remove the provider, open a third instance, and evaluate all three. Separately compile the same K source with a different optional-slot policy. | The first and third instances run the K body. The second still invokes its provider. All three share one compiled artifact. The changed policy selects a separate cache entry with the corresponding slot manifest. |
+| P7 (proposed live slot) | Use a K projection that selects the left of two distinct live images. Run it with a provider that accepts, one that declines, and an empty registry. On acceptance the adapter returns a fresh lease on the left image. | All three runs return the same underlying left resource and perform zero pixel reads. Observe one accepted call or one execution of the K body as appropriate. Releasing the result leaves both caller-owned inputs usable. |
 
 ### 4. Verify existing callers
 
@@ -122,8 +358,8 @@ block stays red. The 2-by-1 `Gray8` result is `[0x40, 0x36]`.
 | R1 | H1–H3, H6–H8 |
 | R2 | H4–H6, C1 |
 | R3 | I1–I4, I6 |
-| R4 | H1, H5, H8, I4–I5, P3 |
-| R5 | P1–P4 |
+| R4 | H1, H5, H8–H9, I4–I5, P3 |
+| R5 | P1–P4, P7 |
 | R6 | P2–P3, P5–P6 |
 | R7 | H1–H8, P1–P3, P6, and I3–I5 on both targets, plus C1 |
 | R8 | I1–I6, P4 |
@@ -142,11 +378,11 @@ block stays red. The 2-by-1 `Gray8` result is `[0x40, 0x36]`.
 
 ## Selected design
 
-Use a managed heap kind and a **typed live-value entry**, with **one host registry for
-two kinds of calls**. A required foreign import names an operation on live resources. An
-optional substitution names an existing K relation by hash. Both use the same slot
-manifest and outcome protocol. Each slot declares its argument ABI. A closed-wire slot
-marshals frames, and a live slot can pass session references.
+Use one logical binding contract for the two kinds of calls. Each compiled slot declares
+its argument and result representation. A closed-wire slot marshals frames. A typed
+live-value entry can carry session references in a managed heap object. Required
+foreign operations can also take and return entirely ordinary K data, as in the list
+example. The binding context supplies enough information to generate the selected ABI.
 
 This keeps the existing `UVal` width and portable wire format, lets images stay
 resident, and lets a verified implementation specialize a K-defined call without
@@ -156,14 +392,12 @@ calls once the same eligibility and equivalence checks are in place.
 
 ### Types, artifacts, and the data path
 
-1. **Declaring a type and operation.** A host-loaded manifest supplies a versioned,
-   namespace-qualified ID for each opaque leaf, such as `image.example/Image@1`. It also
-   declares typed operator signatures, such as
-   `dimensions : Image -> {width: Nat, height: Nat}` and `half : Image -> Image`. The
-   manifest imports names through normal scope resolution. Its declarations enter the
-   compiler as foreign symbols with typed contracts, without using a synthetic K
-   definition as a placeholder. A host binding supplies implementation and capability
-   information separately from the portable declarations.
+1. **Declaring a type and operation.** The external context describes the foreign
+   operation, any nominal resource types, and its K relation contract. A resource
+   family can have a versioned foreign ID such as `image.example/Image@1`. The
+   compiler resolves canonical K references and emits typed call descriptors. The host
+   supplies implementation and capability information for the target. How the context
+   pattern represents a nominal resource leaf is one of the decisions still open.
 2. **Type derivation.** Preserve the existing canonical graph for ordinary wire
    patterns. An internal live contract can also contain a nominal opaque leaf under the
    same product and variant structure. Unification of two opaque leaves requires the
@@ -173,15 +407,11 @@ calls once the same eligibility and equivalence checks are in place.
    denote the same resource. A field projection or tag test on the enclosing structure
    is valid. Operations on the leaf require its registered contract. Wire patterns have
    their current grammar and carry ordinary wire data.
-3. **Physical layout.** Keep the four low-bit tags of the 64-bit word. Use an explicit
-   heap-object discriminator, distinct from ordinary tags and fused constructors, for a
-   handle wrapper. A wire-backed handle retains its source frame, source schema node,
-   and bounds. A foreign handle retains a reference to a session entry and a type
-   descriptor. Values with a reachable live-only leaf use structural representation
-   through the whole containing product or variant. Packed kernels and the portable
-   writer receive only wire-representable inputs. A foreign image has a host export
-   relation such as readback followed by encode. It does not acquire a generic implicit
-   bit representation.
+3. **Physical layout.** Keep the four low-bit tags of the 64-bit guest word. A
+   refcounted heap wrapper carries a request lease and a local type index. A product
+   or variant with a reachable live-only leaf uses structural representation. Packed
+   kernels and the portable writer receive only wire-representable inputs. An explicit
+   export, such as readback followed by encoding, turns an image into portable K data.
 4. **Execution entries.** The opt-in native embedding links generated C into a host
    process with a versioned callback table. The opt-in Wasm embedding supplies a
    dispatch import and validates linear-memory argument blocks in its host shim. A
@@ -191,17 +421,98 @@ calls once the same eligibility and equivalence checks are in place.
    A separate live entry accepts checked live input and returns an owned host value,
    ordinary K failure, or a host error. The session table issues opaque references with
    generations, and entries can own native pointers or device resources. Guest Wasm
-   code works with tokens scoped to that table. Existing standalone byte entries and
-   the native subprocess protocol keep their current signatures and framing. Explicit
+   code works with tokens scoped to that table. Standalone byte entries and
+   the native subprocess protocol can use ordinary k-wire framing. Explicit
    export of foreign data produces an ordinary portable k-wire result.
 5. **Direct polymorphic adaptation.** Bind the arriving envelope with the existing joint
-   contract and scan the whole frame. Use the same presence masks, row data, and tag
+   contract. Safe ingress scans the whole frame. Trusted ingress may defer locating an
+   opaque span's end until the adapter needs it. Use the same presence masks, row data, and tag
    recoding to assemble a live carrier. Fill opaque positions with managed wire-backed
    handles to the original spans. Compile the retained operations against this live
    layout, using the plan's checked opacity restrictions. The kernel returns live
    structure and handles. The adapter consumes those handles to restore output under the
-   bound envelope. The original framed carrier remains a compatibility path and an
-   independent differential-test oracle while the direct path is introduced.
+   bound envelope. The framed carrier supplies an independent differential-test oracle
+   for the direct path.
+
+### What a live reference denotes
+
+Consider a live call that returns its input image. The host will observe the same
+image even though the reference used to pass it changes at each boundary.
+
+| Where | Reference in the prototype | Who interprets it |
+| --- | --- | --- |
+| Inside compiled K | A `UVal` points to a guest wrapper containing a request lease and a type index. | The guest duplicates or drops the wrapper. Its final drop releases the lease. |
+| Between the guest and the live adapter | The agreed layout determines which word represents an image. An input leaf carries a lease checked against the active request and nominal type. | The provider borrows the argument. Returning that image requires a fresh claimable lease per result occurrence. The adapter can acquire these leases on the same underlying resource. |
+| In the embedding | A session owns durable references to resources. The native reference carries a session, slot, and generation. | The host validates the guest's result with its staged export indices, then publishes owned session references. An aborted request discards staged exports. |
+
+The external context refers to K declarations by canonical name. Addresses, slot
+numbers, lease words, export indices, and session references have meaning only in
+their respective scopes. The host can change their representation without renaming a
+relation. Portable interchange of an image requires an explicit export.
+[Guest live encoding](../uvm/runtime/live-runtime.h) · [Host session](../uvm/runtime/live-session.c)
+
+A pattern variable and a nominal resource type grant different operations. A generic
+relation can carry, duplicate, discard, or return a value of an unknown type. Its
+joint signature says which type variable each output belongs to. In the framed
+carrier a token indexes spans saved for this call. In the direct carrier a lease
+denotes a span in the adapter's retained source frame. The Wasm adapter checks that
+the returned span belongs to that frame and currently rejects carriers with any
+foreign imports. Sharing a wrapper representation with an image grants no operation
+on the span's contents. Keep that restriction when adding optional live slots for
+nominal resources. Opening generic spans to foreign providers would require a
+separate contract for which values a provider may inspect, return, or retain.
+[Direct span adapter](../uvm/live-polymorphic.mjs) · [Span restoration](../codecs/runtime/polymorphic-wire.mjs)
+
+The current packed guest span has 31-bit bit offsets. The uVM wire entry therefore
+accepts frames of at most 268,435,455 bytes, including the header. This limit applies
+where the implementation addresses frame bits. The size of a live image's backing
+storage is governed by the provider's descriptor and device limits.
+[Wire entry and span representation](../uvm/runtime/uvm_runtime.h)
+
+### Shared resources in a product
+
+Each field of a K product receives the same input. If the input is a handle to a
+counter at 5, a product that increments it in one field and reads it in the other
+must yield an updated counter at 6 and a reading of 5. Two increment fields each
+yield 6. To obtain 7, compose the increments so the second receives the first result.
+These statements hold whether the evaluator runs fields sequentially or overlaps
+their work. Ordinary failure in a later field leaves the original 5 available to
+an enclosing ordered choice. [K evaluation rules](SEMANTICS.md)
+
+**A mutex alone cannot give a shared mutable cell these semantics.** It lets one
+operation access the cell at a time, but the order of acquisition determines which
+value a reader sees. A small Wasm live-provider probe started the counter at 5 and
+ran the foreign callbacks serially. Updating the borrowed cell made a sibling read
+6 when increment ran first and 5 when read ran first. After a failed product the
+fallback read 6. Running the same destructive increment on a private copy made the
+sibling, the caller, and the fallback all read 5. A second probe queued both fields
+using two handles to one counter, then released both caller handles. Completing the
+jobs in either order gave 6 and 5 for increment/read, and 6 and 6 for two increments.
+The current borrow API entrusts this guarantee to the provider.
+[Live session](../uvm/live-session.mjs)
+
+| Access to the same logical input | Rule for the binding |
+| --- | --- |
+| Two readers | Share a stable version. If a host or device can overwrite the bytes, obtain a stable read lease or take a coherent snapshot when importing them. |
+| A reader and a transform | The reader keeps the original version. Give the transform private output storage or use copy-on-write with the same observable result. |
+| Two transforms | Both start from the original version. Each returns its own logical result. The provider may share storage wherever doing so preserves every observation. |
+| A command that must alter the actual shared object | K returns a description of the command. The host executes it after selection. Two selected commands with conflicting effects need an explicit sequence or a specified merge rule before execution. Product field order supplies neither. |
+
+In-place reuse is an optimization with a proof obligation. Before overwriting any
+bytes, establish that no possible observer can still read the old contents. Account for
+sibling fields, the caller, saved choice inputs, overlapping views under different
+handles, external owners, and queued device work. A single guest reference proves
+little about these other owners. A provider can enforce physical exclusion with locks
+or fences and reuse storage after readers finish. If it cannot establish exclusive
+reuse, it must preserve the old version, for example by copying. Lock contention
+alone never produces a type error or `<>`.
+
+This rule needs no linear types in K. An operation whose purpose is to change shared
+state, such as advancing a device's only read cursor, belongs at the host commit
+boundary. Even a single-use handle could be consumed in a choice arm that later
+fails. The host can coordinate
+with other writers at commit, including checking an expected version when a command
+depends on an earlier snapshot. A rejected commit has a host outcome of its own.
 
 ### Ownership and asynchronous calls
 
@@ -212,12 +523,15 @@ ledger outside the evaluation arena. Acquiring a lease records an entry before g
 code can use it. A normal drop consumes that entry. The host stages exports in the
 request ledger, then commits the lease transfers and publishes the result after the
 guest returns success and the host validates it. The result's structural data and
-leases then belong to host-owned state before the arena resets. The provider holds
-independent leases for submitted work until it confirms completion or safe cancellation.
-A failing branch can release its wrapper while device work continues.
-For imported buffers, the provider adopts an immutable view only when the owner
-promises stable storage and the required access or fence can be acquired. Otherwise it
-copies to stable storage.
+leases then belong to host-owned state before the arena resets. Before submitting device
+work, the provider retains an independent owner for each resource the queue may still
+use. Failing a branch can release the guest wrapper, and cancelling an activation can
+invalidate its ticket. The queue releases its owners only on completion or confirmed
+safe cancellation.
+For imported buffers, the provider may adopt an immutable view while the owner
+guarantees stable contents. It can also take a snapshot while external writers are
+excluded or through a device-supported snapshot operation. If neither is possible,
+the import cannot promise a stable K value.
 
 Host calls use one ownership convention. Arguments are borrowed for the duration of the
 call. A provider that holds a resource beyond return takes an explicit lease. A success
@@ -226,14 +540,16 @@ argument slots according to the usual last-use rules. Drop dispatch checks the n
 kind before traversing algebraic children. Constructing, unwinding, serializing, and
 tearing down a live result follow the same ownership contract.
 
-Keep call outcomes distinct at the ABI boundary.
+These are outcomes of the **K-facing adapter**. Foreign functions keep their own return
+convention. The wire and live ABIs can represent the outcomes their operations require.
 
 | Outcome | Meaning | Evaluator action |
 | --- | --- | --- |
 | `OK(value)` | An owned, contract-checked result, possibly a live image with a readiness token | Continue evaluation. A consumer observes readiness before reading pixels. |
-| `FAILED` | Ordinary failure within the declared relation contract | Run the K failure continuation. In a choice this exposes the original input to the next arm. |
-| `DECLINED` | An optional slot is unbound or its eligible providers decline the call | Enter the corresponding compiled K body. Each provider declines before submitting work or acquiring effects visible to the program. |
-| `WAIT(ticket)` | The evaluator needs a K result or a failure decision from work already submitted | Suspend the activation. Resume it once with checked success, ordinary failure, or host error. |
+| `FAILED` | The adapter applied the undefined policy, or an optional substitute reproduced ordinary failure of its K body | Run the K failure continuation. In a choice this exposes the original input to the next arm. |
+| Type error (proposed) | The adapter established a domain failure and applied the type-error policy | Stop the evaluation at the call and report the type error. |
+| `DECLINED` | An optional provider declines before submitting work or producing visible effects | Try the next eligible provider. When none is available, enter the corresponding compiled K body. |
+| `WAIT(ticket)` | The evaluator needs a K result or a failure decision from work already submitted | Suspend the activation. Apply the same result validation and failure policy when the operation completes. |
 | `HOST_ERROR` | A classified boundary or execution error, such as an invalid handle, bad provider result, or device loss | Report the error category to the embedding and unwind. |
 
 An enqueue-only image transform whose ordinary success is decided before submission can
@@ -266,9 +582,10 @@ A late device event can still settle its own submission and release its provider
 
 ### Registry and compiler integration
 
-Use two keys in a versioned host registry. A required foreign call uses the qualified
-operation ID and its canonical live signature. An optional provider uses the **original
-canonical relation hash** and the **closed specialized input/output contract**. Both
+For a required call the compiler records the **derived canonical K relation name**.
+Its adapter uses the foreign operation's pinned identity and specialized signature to
+select a provider, so several K relations can share the provider. An optional provider
+uses the **original canonical K relation name** and the **specialized input/output contract**. Both
 entries name an ABI version, target requirements, ownership convention, implementation
 identity and version, and entry symbol or host callback. Optional provider entries also
 specify a pure applicability guard or an unconditional domain. Resolve exact signatures
@@ -276,20 +593,16 @@ and capabilities at bind time. The provider implementation is trusted code suppl
 the embedding. The registry's validation checks compatibility. Differential tests and
 proofs supply evidence about correctness.
 
-Two representative rows are shown below. The loader obtains `h_mul` by resolving `mul`
-in the chosen K library. The contracts in a manifest are canonical layouts. This example
-uses aliases for readability.
-
-| Row | Key and contract | Binding |
-| --- | --- | --- |
-| Required import | `image.example/dimensions@1`, `Image -> {width: Nat, height: Nat}` | `image-host@1`, entry `dimensions`, value ABI v1, borrow one `Image` and return an owned product. Requires the image host binding. |
-| Optional provider | `h_mul`, `{x: float64[], y: float64[]} -> mul_result[]` | Candidate `wasm-binary64@1`, entry `multiplyExact`, closed-wire dispatch ABI v1, borrowed input and owned bundle result. Requires Wasm binary64 multiplication and a verified exact-normal guard. |
+For example, a dimensions provider borrows a checked image and returns an owned
+product containing its width and height. The IEEE multiplication slot above takes a
+closed operand frame and returns an owned result bundle. The Wasm provider requires
+binary64 multiplication and applies the exact-normal guard. A loader can report source
+aliases in diagnostics. Binding uses the canonical references recorded in the context.
 
 For multiple eligible optional providers, the application supplies a deterministic order
 as part of the registry. A decline tries the next eligible entry, then the compiled K
-body. Required foreign calls have a single bound implementation or an explicitly
-supplied policy that resolves it during loading. A missing required import fails
-instantiation. Bind an immutable registry snapshot to each artifact instance, so an
+body. A required foreign call must resolve to exactly one selected implementation at
+its declared binding time. Bind an immutable registry snapshot to each artifact instance, so an
 update goes through a new instantiation or build and cannot change a running activation.
 Returning an incompatible owned result is a host contract error and the rejected value
 must be released.
@@ -300,7 +613,7 @@ binding. This equality covers the selected output envelope, all observable field
 ordinary failure. A substitute must preserve observable effects and evaluation order.
 Initially, register only pure substitutes. First exercise registration and fallback
 with the finite `onlyRed` fixture. Test multiplication against the exact K relation
-identified by `h_mul`. Two observed examples show why using the hardware result for
+identified in the canonical reference table above. Two observed examples show why using the hardware result for
 all operands would change that relation's behavior.
 
 | Inputs | Current K result bits and flags | Host binary64 result bits |
@@ -390,6 +703,14 @@ The Wasm host binding includes K value decoding and encoding in JavaScript,
 alongside the `f64.mul` kernel in a separate Wasm module. Fixed-target lowering
 avoids that host round trip.
 
+A separate exploratory comparison on ARM64 with Node.js 22.23.4 measured scalar
+calls on the guard's admitted inputs. The medians were 1.16 µs through native
+late binding and 0.71 µs through an experimental fixed-target path. On Wasm they
+were 2,624 µs and 4.81 µs respectively. Ordinary compiled K took 1,308 µs on
+native and 2,479 µs on Wasm in that comparison. The fixed-target probe inserted
+the guarded kernel into generated code. It establishes the cost of these particular
+paths and leaves a general static linker as proposed work.
+
 Standards conformance of the K library is a separate question. A semantic correction
 changes the canonical hash and requires fresh provider validation. Any later guard
 expansion must account for the full result bundle. For example, an expansion to NaNs
@@ -419,7 +740,8 @@ The implementation will use the following lowering boundaries.
    `compileObjectToKTVM` requires a concrete k-wire schema. Keep the concrete kTVM
    path for wire-only artifacts and for validated wire-only regions of a live program.
    Use explicit bridges between representations at their boundaries. A required foreign
-   call carries its qualified symbol and live contract. The live validator tracks
+   call carries its derived canonical K identity, resolved foreign operation and live
+   contract. The live validator tracks
    channels and temporaries that may contain opaque leaves and guards the use of
    packed operations. Treat a host call and any suspension as boundaries for moving
    or fusing operations. Strict product and ordered-choice continuations determine
@@ -457,11 +779,27 @@ and [fences](https://docs.kernel.org/driver-api/dma-buf.html) if the devices agr
 format, layout, access, and synchronization. Residency and copy counts must be observed
 at the provider boundary for each backend.
 
+A 3840-by-2160 exploratory WebGPU run checked the output bytes and both arms of
+ordered choice on the SwiftShader software adapter. Median completion times over
+five runs were 74.0 ms for a single host pipeline, 78.4 ms for K coordinating live
+handles, and 85.0 ms when the intermediate was read back and uploaded again. The
+last path moved an extra 16,588,800 logical bytes. Both resident paths avoided that
+transfer. A physical GPU run is still needed to quantify hardware performance.
+
 ## Implementation plan
 
-Phases 1–4 run on native and Wasm without accelerator hardware. Each phase adds tests
-against the delivered boundary and runs C1 as a regression check. The two hardware
-pilots have independent prerequisites and acceptance gates.
+For the proposed external context, first implement the pattern reader and canonical
+identity test vectors. Then exercise one required call and one optional substitute
+through static linking and runtime binding. The [context acceptance
+tests](#prototype-status-and-acceptance) specify the observable results.
+
+Use P7 as the first experiment for an optional live slot. It exercises the K fallback,
+binding by canonical name, ownership, and equivalent results with two distinguishable
+resources. It needs neither GPU hardware nor access to a generic span's contents.
+
+The table records the prototype work and its acceptance gates. Phases 1–4 run on
+native and Wasm without accelerator hardware. Each phase uses C1 as a regression
+check. The two hardware pilots have independent prerequisites and acceptance gates.
 
 | Phase | Prerequisite | Work and primary code areas | Acceptance gate |
 | --- | --- | --- | --- |

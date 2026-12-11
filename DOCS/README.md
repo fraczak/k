@@ -23,7 +23,7 @@ The published [paper](https://zenodo.org/records/23652382) has a
 
 - [Compiler and runtime](ARCHITECTURE.md)
 - [Semantics and compiler verification](SEMANTICS.md)
-- [Design for foreign relations and accelerated K implementations](FOREIGN_RELATIONS_DESIGN.md)
+- [Foreign relations and acceleration](FOREIGN_RELATIONS_DESIGN.md) covers the proposed K binding context, canonical naming, failure policies, and the uVM prototype.
 - [Contract derivation](TYPE_DERIVATION.md)
 - [KIR-P export](KIR_V1.md)
 - [kVM execution](KVM_EXECUTION_MODEL.md)
