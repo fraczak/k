@@ -6,7 +6,7 @@ unions).
 
 ## Features
 
-- **Syntax highlighting** for all current k constructs:
+- **Syntax highlighting** for K source
   - Line comments (`--`, `//`, `%`, `#`) and block comments (`/* … */`)
   - Relation definitions: `name = …;`
   - Named pattern definitions and templates: `name[...] = …;`
@@ -15,7 +15,7 @@ unions).
   - All three operators: `.field` (product projection), `/tag` (union projection), `|tag` (variant introduction)
   - Filter expressions: `?< … > = X`, `?{ … } = X`, `? name[...]`
     with pattern variables
-  - Canonical content-addressed references: `@base58hash`
+  - Canonical content-addressed references: `@` followed by 44 base-56 characters for a full K name
   - Quoted label strings: `"label"`, `'label'` (with escape sequences)
   - The `...` any/open pattern marker
 - **Code navigation & symbol resolution**:
@@ -31,12 +31,12 @@ unions).
 
 | Prefix | Inserts |
 |--------|---------|
-| `fn` | Function definition |
+| `fn` | Relation definition |
 | `pat` | Named pattern definition `name[] = …;` |
 | `patpoly` | Parameterized pattern definition `name[X] = …;` |
 | `comp` | Composition `(f g)` |
-| `merge` | Merge `< f, g >` |
-| `prod` | Product combinator `{ f l, g l }` |
+| `merge` | Ordered choice `< f, g >` |
+| `prod` | Product `{ f a, g b }` |
 | `filtunion` | Filter union `?< … > = X` |
 | `filtprod` | Filter product `?{ … } = X` |
 | `dot` | `.field` |

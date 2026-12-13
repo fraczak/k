@@ -9,31 +9,45 @@ or [try the browser REPL](https://fraczak.github.io/k/).
 | --- | --- |
 | [Patterns and relations](PATTERNS.md) | Core syntax, filters, named patterns, scope, and canonical identity |
 | [REPL](REPL.md) | Session state, loading, codecs, engines, and exports |
-| [File formats and tools](FILE_FORMATS.md) | Source, objects, libraries, kVM, and CLI workflows |
-| [Standalone binaries](STANDALONE.md) | Build and run native and Wasm artifacts for kVM, kTVM, and UVM |
+| [File formats and tools](FILE_FORMATS.md) | [Object commands](FILE_FORMATS.md#object-commands), source, libraries and kVM artifacts |
+| [Standalone binaries](STANDALONE.md) | Native and Wasm compilers, polymorphic entry points and runners |
+| [Embedding uVM](STANDALONE.md#embedding-interfaces) | Implemented wire providers, live imports, suspension and CPU images |
+| [Foreign binding context and resource write contracts](FOREIGN_RELATIONS_DESIGN.md) | Proposed K data format, canonical names, failure policies, ownership and acceptance cases |
 | [Textual values](TEXTUAL_VALUES.md) | Boundary notation and singleton product/variant ambiguity |
-| [Writing codecs](CODECS.md) | Codec module contract and a complete example |
+| [Using and writing codecs](CODECS.md) | [Codec commands](CODECS.md#codec-commands), module contract and a complete example |
 | [Wire format](../codecs/WIRE_FORMAT.md) | Pattern framing, binary payload encoding, and safe vs. trusted ingress |
 | [Glossary](DICTIONARY.md) | The vocabulary used in these guides |
 
-The published [paper](https://zenodo.org/records/23652382) has a
-[local PDF](../paper/k-paper.pdf) and [LaTeX source](../paper/k-paper.tex).
+## Papers
+
+| Paper | Repository copy | Scope |
+| --- | --- | --- |
+| [K: the programming language](https://zenodo.org/records/23652382) | [PDF](../paper/k-paper.pdf) · [Source](../paper/k-paper.tex) | Language, contracts, and canonical definitions |
+| [kTVM: A Packed-Wire Execution Model and Compiler for K](https://zenodo.org/records/24653605) | [PDF](../paper/k-transducer-compiler.pdf) · [Source](../paper/k-transducer-compiler.tex) | Transducers, specialization, splicing and optimization |
+| uVM on general-purpose processors | [PDF](../paper/uvm.pdf) · [Source](../paper/uvm.tex) | Structural execution, synchronous kernels and foreign calls |
+
+The first two papers describe their published revisions. For example,
+the language paper's “concurrent choice” selects the first defined
+alternative in source order. These guides use “ordered choice”. A
+product supplies the same input to each field. An implementation can
+evaluate those fields sequentially.
 
 ## Implementation
 
 - [Compiler and runtime](ARCHITECTURE.md)
 - [Semantics and compiler verification](SEMANTICS.md)
-- [Foreign relations and acceleration](FOREIGN_RELATIONS_DESIGN.md) covers the proposed K binding context, canonical naming, failure policies, and the uVM prototype.
 - [Contract derivation](TYPE_DERIVATION.md)
 - [KIR-P export](KIR_V1.md)
 - [kVM execution](KVM_EXECUTION_MODEL.md)
 - [kTVM packed-wire transducer VM](KTVM_SPEC.md)
-- [kVM vs. kTVM comparative study](KVM_VS_KTVM_COMPARATIVE_STUDY.md)
-- [Profiling and benchmarks](PROFILING_AND_TRACING.md)
+- [Profiling and benchmarks](PROFILING_AND_TRACING.md) and [reproducing experiments](../harness/experiments/README.md)
 - [WebAssembly backend](../backends/wasm/README.md)
 - [LLVM backend](../backends/llvm/README.md)
 
 For contributions, read [AGENTS.md](../AGENTS.md) and the
-[test guide](../tests/README.md). Editor setup is documented in the
-[VS Code extension](../k-vscode/README.md); release history is in
-[CHANGELOG.md](../CHANGELOG.md).
+[test guide](../tests/README.md). See also the
+[VS Code extension](../k-vscode/README.md) and [release history](../CHANGELOG.md).
+
+## Archive
+
+- [kVM and kTVM measurements from November 2026](archive/KVM_VS_KTVM_COMPARATIVE_STUDY.md)

@@ -1,5 +1,5 @@
 PAPER = k-paper
-PAPERS = k-paper k-transducer-compiler
+PAPERS = k-paper k-transducer-compiler uvm
 TEX = pdflatex -interaction=nonstopmode
 
 .PHONY: all pdf clean arxiv

@@ -35,6 +35,12 @@ function runShell(script) {
   }).trim();
 }
 
+function runModule(source) {
+  return execFileSync(process.execPath, ["--input-type=module", "--eval", source], {
+    cwd: root, encoding: "utf8", env: { ...process.env, TMPDIR: scratch }
+  }).trim();
+}
+
 async function replLines(state, input) {
   for (const line of input.split("\n")) await evaluateInput(line, state);
 }
@@ -104,6 +110,19 @@ try {
   const standalone = blocks("DOCS/STANDALONE.md", "sh").join("\n");
   const output = runShell(standalone + '\nnode backends/wasm/bin/k-wasm-run.mjs "$out/uvm.wasm" "$out/unit.wire" | node codecs/k-print.mjs');
   assert.deepEqual(output.split("\n"), Array(7).fill('"ok"'));
+  assert.equal(runModule(example("DOCS/STANDALONE.md", "js", "compileUVMLiveWasm")), "8 4 Gray8");
+
+  const reader = example("codecs/WIRE_FORMAT.md", "js", "function readFrame");
+  runModule(reader + `
+    import assert from "node:assert/strict";
+    import { encodeToWire } from "@fraczak/k/codecs/runtime/prefix-codec.mjs";
+    import { Value } from "@fraczak/k/Value.mjs";
+    const frame = Buffer.from(encodeToWire(Value.product({})));
+    assert.deepEqual(Object.keys(readFrame(frame).product), []);
+    frame[frame.length - 1] |= 1;
+    assert.doesNotThrow(() => decodeWire(frame));
+    assert.throws(() => readFrame(frame), /padding/i);
+  `);
 
   const codec = join(scratch, "yesno.mjs");
   const sdk = new URL("../codecs/runtime/codec-sdk.mjs", import.meta.url).href;

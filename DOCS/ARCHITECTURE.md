@@ -1,6 +1,6 @@
 # Compiler and runtime
 
-This guide maps the current JavaScript implementation. Start with the
+This guide maps the compiler and its execution targets. Start with the
 [walkthrough](GETTING_STARTED.md) for language use.
 
 ## Source and contract derivation
@@ -31,13 +31,13 @@ ordinary undefinedness is a separate partial-function result.
 
 The envelope-free `run_converged` path requires converged derivation.
 Specialized execution can use static patterns instead of carrying them through
-every operation. At `k-wire` ingress boundaries, runtimes always verify the
-leading `pattern[]` header and support `safe` (default full payload validation)
-and `trusted` (`--trusted` / `{ trusted: true }`) payload ingress; see
-[WIRE_FORMAT.md](../codecs/WIRE_FORMAT.md#ingress-validation-safe-and-trusted-modes).
+every operation. Sharing a schema variable constrains the shape of
+two values without determining which input occurrence a result contains.
 
-Shared input/output pattern nodes express shared schema constraints. They are
-not a value-provenance analysis.
+The command-line runners validate whole frames by default. Callers of
+[`decodeWire`](../codecs/WIRE_FORMAT.md#javascript-decoder) must request
+full validation explicitly. A trusted producer can let the consumer
+defer some work, including the scan for the end of a uVM input span.
 
 ## Artifacts and execution layers
 
@@ -52,7 +52,7 @@ The execution representations have distinct roles:
 | KIR-P | `kir.mjs` | Portable export of object relations and pattern graphs |
 | kVM | `kvm.mjs` | Register instructions, polymorphic templates, and specialization |
 | kTVM | `ktvm/` | Packed-wire transducers with WebAssembly and native C targets |
-| UVM | `uvm/` | Tagged runtime values and synchronous kernels with a shared C11 emitter |
+| uVM | `uvm/` | Tagged runtime values and synchronous kernels with a shared C11 emitter |
 
 KIR-P envelope specialization can rerun contract derivation. The
 `specializeKVM` pass works on already lowered kVM templates and their
@@ -60,11 +60,25 @@ principal contracts.
 
 The kVM target emitters are `backends/wasm/src/kvm2wasm.mjs` and
 `backends/llvm/src/kvm2llvm.mjs`. kTVM emits WAT from `ktvm/wasm/` and
-C from `ktvm/llvm/`. UVM specializes through the kTVM front end,
+C from `ktvm/llvm/`. uVM specializes through the kTVM front end,
 analyzes schema layouts in `uvm/schema-analyze.mjs`, and plans
 control flow and ownership in `uvm/plan-procs.mjs`. Its C emitter
 produces one translation unit for both targets, with Clang emitting
 the native executable or the freestanding Wasm module.
+
+For a polymorphic entry, [`objects/polymorphic.mjs`](../objects/polymorphic.mjs)
+builds a joint input and output plan. The [wire adapter](../codecs/runtime/polymorphic-wire.mjs)
+binds the arriving envelope, replaces opaque payloads with handles,
+and restores the result. All three engines can run a closed kernel on
+this representation.
+
+uVM also has two hosting paths. [Wire providers](../uvm/wire-providers.mjs)
+can accelerate an existing K relation on a closed layout. The separate
+[live lowerer](../uvm/live-lower.mjs) accepts required imports and typed
+resources. These interfaces supply the implementation examples in the
+[uVM paper](../paper/uvm.pdf). The external
+[binding context](FOREIGN_RELATIONS_DESIGN.md#external-binding-context)
+and its resource write declarations are proposals.
 
 The [standalone guide](STANDALONE.md) covers the three compiler CLIs.
 See the [KIR-P](KIR_V1.md), [kVM](KVM_EXECUTION_MODEL.md), and
@@ -81,11 +95,11 @@ See the [KIR-P](KIR_V1.md), [kVM](KVM_EXECUTION_MODEL.md), and
 - `repl.mjs` manages sessions; `repl-codecs.mjs` handles codec loading/rendering.
 - `browser/repl-browser.mjs` implements the browser UI.
 - `scripts/build-repl-html.mjs` bundles browser shims, VFS libraries, codecs,
-  kVM and kTVM runtime resources, and the UVM compiler worker into one HTML file.
+  kVM and kTVM runtime resources, and the uVM compiler worker into one HTML file.
 
 `core.k` defines the fixed `pattern[]` schema used to decode a stream's leading
 pattern value. This does not automatically import the library into user scope.
 
 The [wire specification](../codecs/WIRE_FORMAT.md) and
-[codec authoring guide](CODECS.md) define these boundaries.
+[codec module contract](CODECS.md#module-contract) define these boundaries.
 Verification commands and suite registration are in [tests/README.md](../tests/README.md).

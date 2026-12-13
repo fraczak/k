@@ -1,12 +1,24 @@
-# Foreign relations and accelerated K implementations
+# K foreign binding context and resource write contracts
+
+This document specifies the proposed contract, its acceptance cases,
+and the evidence from the uVM prototype. For runnable host APIs, start
+with [embedding interfaces](STANDALONE.md#embedding-interfaces).
+The [uVM paper](../paper/uvm.pdf) explains why the same sharing rules
+apply to structural, packed, and foreign operations.
+
+| Available in this branch | Proposed extensions |
+| --- | --- |
+| Required live imports identified by qualified operation IDs | External K context, derived names for foreign-defined relations, and selectable domain-failure policies |
+| Optional closed-wire providers keyed by existing K names and layouts | Optional live providers and compiler-selected direct calls |
+| Host-managed lifetimes, suspension, and queued work in the device tests | Write declarations checked by the compiler and loader, including isolation of overlapping inputs |
+| CPU image and PNG operations, guarded binary64 multiplication | Measurement of a resident pipeline on a physical GPU |
 
 ## External binding context
 
-**Design draft for `uvm-paper`.** A K program calls a relation by ordinary K
+A K program calls a relation by ordinary K
 composition. An external **binding context** describes how foreign code supplies that
 relation. The context file is an ordinary K value written in K syntax and checked
-against a K pattern. The project author will define that pattern. This draft specifies
-the information it must express. Field names, constructors, file naming, and the
+against a K pattern. The sections below specify the information the pattern must express. Field names, constructors, file naming, and the
 invocation used to supply the file remain open.
 The design requires no changes to K source syntax.
 
@@ -206,20 +218,13 @@ Marking an input writable never authorizes such an effect during K evaluation.
 
 ### Prototype status and acceptance
 
-The branch implements optional closed-wire dispatch keyed by a K relation hash and
-specialized layouts. Its separate live path accepts required imports supplied by the
-embedding, with qualified operation IDs, typed handles, and support for suspension.
-There is no optional live dispatch path yet. Native code can link a provider today
-and still select it through the runtime registry. Direct compiler lowering has been
-tried in the multiplication experiment below and remains outside the compiler's
-ordinary build path. The direct polymorphic span adapter is available on Wasm.
-Native polymorphic calls use the framed carrier.
-The external K context, canonical naming for foreign-defined relations, selectable
-failure policy, and provider write sets are proposals. The existing host APIs and
-generated slot metadata are implementation evidence. Their formats can change as
-the design is tested.
-[Wire provider slots](../uvm/wire-providers.mjs) · [Live import lowering](../uvm/live-lower.mjs) ·
-[Current embedding interfaces](STANDALONE.md)
+The [wire registry](../uvm/wire-providers.mjs) and
+[live import lowerer](../uvm/live-lower.mjs) implement separate paths.
+A native application can already link a provider and select it through
+the runtime registry. The experimental direct multiply described below
+bypassed that registry. General compiler selection remains open.
+The following cases specify how to evaluate the proposed context reader
+and binder once the configuration pattern is defined.
 
 | Test for the proposed interface | Acceptance criterion |
 | --- | --- |
@@ -260,33 +265,22 @@ declarations for the proposed interface. For visible effects, K first selects an
 as data, then the embedding commits that action once. A handle belongs to its session.
 An explicit export operation can make its contents available as portable data.
 
-### Starting point before the hosted prototype
+### Implementation map
 
-- The framed adapter in [`objects/polymorphic.mjs`](../objects/polymorphic.mjs) and
-  [`codecs/runtime/polymorphic-wire.mjs`](../codecs/runtime/polymorphic-wire.mjs) binds
-  a joint input/output contract, scans and records opaque payload spans, and emits a
-  closed carrier frame. The native and Wasm wrappers restore the result after
-  evaluation. Carrier handles in this path are encoded identifiers. A borrowed span in
-  uVM's value word refers to the frame the kernel is evaluating.
-- [`uvm/compile-c.mjs`](../uvm/compile-c.mjs) lowers through concrete kTVM and emits
-  C11. [`uvm/runtime/uvm_runtime.h`](../uvm/runtime/uvm_runtime.h) uses four low-bit
-  tags in its 64-bit `UVal`. Heap and packed objects are reference-counted. The current
-  standalone wire entry resets its request arena through `uvm_prepare`. The original
-  [Wasm wrapper](../uvm/wasm.mjs) called the byte-oriented entry and instantiated the
-  module without host call imports. The [native wrapper](../uvm/index.mjs) runs a
-  persistent byte-frame subprocess. The generated runtime exits on a native
-  `uvm_trap` and traps without unwinding on Wasm.
-- [`export.mjs`](../export.mjs) assigns canonical relation hashes. Libraries resolve
-  aliases and internal references to those hashes. [Relation specialization](../kir.mjs)
-  can give clones local names such as `pick$1` and `pick$2`. The [concrete lowerer](../ktvm/lower-kir.mjs)
-  can resolve a reference to such a local name. Provider binding therefore needs
-  explicit provenance from before those transformations. The [generated entry](../uvm/codegen-c.mjs)
-  needed a dispatch point because the standalone entry called the compiled body directly.
-- [`Examples/ieee-arithmetics.k`](../Examples/ieee-arithmetics.k) exports `mul` as an
-  alias of `float64_mul`. It returns `{result, flags}`. `mul_float64` projects the
-  result and has a separate hash. The [reference evaluator](../run.mjs) and
-  [semantics guide](SEMANTICS.md) define the distinctions between successful evaluation,
-  ordinary K failure, and boundary errors used below.
+- The [polymorphic planner](../objects/polymorphic.mjs) and
+  [wire adapter](../codecs/runtime/polymorphic-wire.mjs) bind a joint
+  contract, retain opaque spans and restore the output. The framed path
+  runs on both targets. The direct live span adapter runs on Wasm.
+- The [wire compiler](../uvm/compile-c.mjs) uses concrete kTVM lowering.
+  [KIR-P provenance](KIR_V1.md#optional-relation-provenance) links
+  specialized clones to their original canonical names. The compiler
+  matches slots against concrete layouts, preserves selected calls and
+  emits the K body for fallback.
+- [Live lowering](../uvm/live-lower.mjs) uses a separate structural
+  representation. [The ABI](../uvm/runtime/live-abi.h) and
+  [session API](../uvm/runtime/live-session.h) define how the native
+  host supplies bindings and manages requests. See the
+  [Wasm host](../uvm/live-wasm.mjs) for the corresponding callbacks.
 
 ## Use cases and acceptance tests
 
@@ -392,12 +386,15 @@ calls once the same eligibility and equivalence checks are in place.
 
 ### Types, artifacts, and the data path
 
+The following is the target design. The [implementation map](#implementation-map)
+identifies the parts already available.
+
 1. **Declaring a type and operation.** The external context describes the foreign
    operation, any nominal resource types, and its K relation contract. A resource
    family can have a versioned foreign ID such as `image.example/Image@1`. The
    compiler resolves canonical K references and emits typed call descriptors. The host
-   supplies implementation and capability information for the target. How the context
-   pattern represents a nominal resource leaf is one of the decisions still open.
+   supplies implementation and capability information for the target. The representation of a nominal resource leaf in the
+   context pattern remains open.
 2. **Type derivation.** Preserve the existing canonical graph for ordinary wire
    patterns. An internal live contract can also contain a nominal opaque leaf under the
    same product and variant structure. Unification of two opaque leaves requires the
@@ -418,8 +415,8 @@ calls once the same eligibility and equivalence checks are in place.
    hosted byte entry suffices for optional providers on closed wire contracts. Its
    dispatch adapter marshals closed call arguments using the slot input layout and
    validates returned frames against the slot output layout before exposing results.
-   A separate live entry accepts checked live input and returns an owned host value,
-   ordinary K failure, or a host error. The session table issues opaque references with
+   A separate live entry accepts checked live input and can return an owned host
+   value, ordinary K failure, a suspension ticket, or an error. The session table issues opaque references with
    generations, and entries can own native pointers or device resources. Guest Wasm
    code works with tokens scoped to that table. Standalone byte entries and
    the native subprocess protocol can use ordinary k-wire framing. Explicit
@@ -463,7 +460,7 @@ nominal resources. Opening generic spans to foreign providers would require a
 separate contract for which values a provider may inspect, return, or retain.
 [Direct span adapter](../uvm/live-polymorphic.mjs) · [Span restoration](../codecs/runtime/polymorphic-wire.mjs)
 
-The current packed guest span has 31-bit bit offsets. The uVM wire entry therefore
+A packed guest span stores two 31-bit offsets. The uVM wire entry therefore
 accepts frames of at most 268,435,455 bytes, including the header. This limit applies
 where the implementation addresses frame bits. The size of a live image's backing
 storage is governed by the provider's descriptor and device limits.
@@ -582,12 +579,20 @@ A late device event can still settle its own submission and release its provider
 
 ### Registry and compiler integration
 
-For a required call the compiler records the **derived canonical K relation name**.
-Its adapter uses the foreign operation's pinned identity and specialized signature to
-select a provider, so several K relations can share the provider. An optional provider
-uses the **original canonical K relation name** and the **specialized input/output contract**. Both
-entries name an ABI version, target requirements, ownership convention, implementation
-identity and version, and entry symbol or host callback. Optional provider entries also
+The [live compiler](../uvm/live-lower.mjs) takes required calls from its
+`imports` option. Each slot records the operation ID, input and output
+layouts, and whether the call may suspend.
+
+Under the proposed binding context, the compiler also records the
+**derived canonical K relation name** for a required call. The adapter
+selects a provider by the foreign operation's pinned identity and
+specialized signature. Several K relations can therefore share a provider.
+For an optional substitute, the registry uses the **original canonical K
+relation name** and the **specialized input/output contract**.
+
+Both kinds of registry entry specify an ABI version, target requirements,
+ownership convention, implementation identity and version, and entry
+symbol or host callback. Optional provider entries also
 specify a pure applicability guard or an unconditional domain. Resolve exact signatures
 and capabilities at bind time. The provider implementation is trusted code supplied by
 the embedding. The registry's validation checks compatibility. Differential tests and
@@ -717,44 +722,35 @@ expansion must account for the full result bundle. For example, an expansion to 
 must reproduce the K policy even on targets that permit multiple arithmetic NaN
 encodings. [WebAssembly numeric rules](https://webassembly.github.io/spec/core/exec/numerics.html#nan-propagation)
 
-The implementation will use the following lowering boundaries.
+#### How the compiler preserves calls
 
-1. Resolve an optional call's canonical source hash before relation specialization and
-   carry it as compiler provenance through cloning, retyping, and lowering. Local
-   relation keys continue to identify compiled bodies. Keep provenance separate from
-   aliases and from the independently derived closed input and output layouts of each
-   call. Treat a selected substitution site as a dispatch boundary and preserve it
-   when the caller is inlined or fused. Emit the normal specialized body for fallback.
-   Route both the top-level artifact entry and internal calls through the matching
-   slot when the compile policy selects them.
-2. For late binding, write a versioned slot manifest into the artifact. A slot records
-   the required import or optional substitution, original identity, specialized
-   contract, ABI version, and target requirements. Compile policy can declare slots
-   for selected hashes before any provider is available. A hosted artifact has a
-   dispatch shim even with an empty registry. The shim reports an unbound optional
-   slot as `DECLINED`, and the generated code calls its compiled K fallback. Include
-   the slot policy and emitted slot contracts in the artifact cache key. Start with
-   optional slots and closed wire contracts, carrying dispatch metadata through the
-   wire lowering into uVM code generation.
-3. Add a uVM-private typed live lowering path at the KIR boundary, before
-   `compileObjectToKTVM` requires a concrete k-wire schema. Keep the concrete kTVM
-   path for wire-only artifacts and for validated wire-only regions of a live program.
-   Use explicit bridges between representations at their boundaries. A required foreign
-   call carries its derived canonical K identity, resolved foreign operation and live
-   contract. The live validator tracks
-   channels and temporaries that may contain opaque leaves and guards the use of
-   packed operations. Treat a host call and any suspension as boundaries for moving
-   or fusing operations. Strict product and ordered-choice continuations determine
-   when a host call executes and which owners it releases.
-4. For a fixed-target build, a compatible provider can emit a direct call or
-   instruction. Keep the candidate's guard and compiled fallback unless call-site
-   analysis establishes the guard on every admitted input. Key the compiled artifact
-   by the compile policy and slot contracts, ABI and target capabilities, and any
-   static provider identity, implementation version and guard revision. Bind runtime
-   providers in the instance's immutable registry snapshot. That snapshot can vary
-   independently of the compiled-artifact cache key.
+[Wire compilation](../uvm/compile-c.mjs) accepts an explicit
+`wireProviderHashes` policy. With a nonempty policy the lowerer preserves
+call order. When slots match, simplification protects their procedures
+from inlining, disables transformations that could eliminate or move a
+call, and retains the slots whose procedures remain in the module.
+That path bypasses the normal kernel fusion and table pipeline. Its
+overhead can therefore extend beyond the call itself.
 
-The [existing continuation theorem](../formal/UVM.lean) treats a call's outcomes
+The [Wasm compiler](../uvm/index.mjs) keys hosted artifacts by generated
+C source, normalized policy, slot manifest, linker flags, and optimization
+level. A provider is selected at instantiation. Changing the available
+rows can change dispatch while the module bytes stay the same. The
+native embedding links generated C and builds a registry per instance.
+The standalone native runner accepts ordinary byte frames.
+
+[Live calls](../uvm/live-lower.mjs) use required imports. The compiler
+checks structural layouts and records suspension points. A host call
+can affect which continuation owns a lease. Any future pass that moves
+or fuses such a call must preserve strict products, branch priority,
+and cleanup on every exit.
+
+For direct static selection, include the provider, guard revision,
+target features, dependencies and access assumptions in the build
+identity. Keep the guard and fallback unless the compiler establishes
+the guard for every input that reaches the call.
+
+The [continuation theorem](../formal/UVM.lean) treats a call's outcomes
 abstractly. The new obligations are to establish provider equivalence on its registered
 domain, preserve outcomes across host suspension and resumption, and preserve resources
 across evaluation and queue lifetimes. Successful differential tests establish the
@@ -763,9 +759,10 @@ unconditional compiler substitution.
 
 ### Accelerator boundary
 
-The initial image provider represents `Image` with a checked pixel format, extent,
-stride or texture layout, color and alpha convention, read permissions, context,
-retained resource, and readiness token. Test
+The [CPU provider](../uvm/cpu-images.mjs) snapshots a checked pixel buffer
+and allocates fresh results. A device provider must additionally track
+access permissions, device context, the retained resource and readiness
+dependencies. Check `stride >= rowBytes` and
 `offset + (height - 1) * stride + rowBytes <= capacity` for each linear plane using
 checked arithmetic and positive dimensions. A tiled or imported device resource needs
 the provider's own layout validation. Plan image operations to keep compatible
@@ -797,25 +794,19 @@ Use P7 as the first experiment for an optional live slot. It exercises the K fal
 binding by canonical name, ownership, and equivalent results with two distinguishable
 resources. It needs neither GPU hardware nor access to a generic span's contents.
 
-The table records the prototype work and its acceptance gates. Phases 1–4 run on
-native and Wasm without accelerator hardware. Each phase uses C1 as a regression
-check. The two hardware pilots have independent prerequisites and acceptance gates.
+### Evidence and remaining work
 
-| Phase | Prerequisite | Work and primary code areas | Acceptance gate |
-| --- | --- | --- | --- |
-| 1. Wire-only provider dispatch | Existing closed wire compilation | Carry canonical provenance in `kir.mjs` and through concrete lowering. Add optional slot dispatch and K fallback to root and nested calls in uVM code generation. Bind the same slot manifest in the native in-process harness and Wasm host. Pass closed wire values to a mock provider. Key cached artifacts by slot policy. | P1–P3 and P6. Observe actual dispatch, ordinary failure, guarded fallback, and independent instance bindings. |
-| 2. Synchronous live entry | Phase 1 host shims and call status | Add the minimum typed live lowering for a compiled program that imports, routes, duplicates, and releases a nominal handle. Extend `uvm/runtime/uvm_runtime.h` and the host shims with the heap kind, synchronous required import, token validation, and request lease ledger. Implement recoverable status and host cleanup after a Wasm trap. | H1–H2 and H7–H8. Owners and token checks are exercised using the deterministic `dimensions` fixture on both targets. |
-| 3. Direct polymorphic adaptation and CPU export | Phase 2 live entry and ownership | Extend live layout to recursive structures and implement the direct span carrier in the existing polymorphic adapter. Add a CPU image descriptor, pixel transform, and explicit PNG import and export. Use the old framed carrier and CPU pixels as independent oracles. | H3–H6 and I1–I2. The direct adapter performs zero internal carrier frame round trips. Check the full pixel and export results. |
-| 4. Mock-device suspension and teardown | Phase 3 CPU image oracle and live lifetimes | Add device submission leases, readiness dependencies, host wait tickets, and explicit continuation lowering for suspending observations. Test completion, cancellation, and device loss with a deterministic mock queue. | I3–I5. Exercise both targets with pending work, a dropped branch, cancellation, and stale completion. |
-| 5a. Resident image pilot | Phase 4 mock device gates | Implement a resident image backend such as WebGPU and connect it through the supported embedding shims. Measure the pipeline against intentional intermediate materialization. | I6. Verify pixels and report logical and physical transfers, peak device memory, backend configuration, and elapsed time through completion. |
-| 5b. Guarded multiplication pilot | Phase 1 optional dispatch and equivalence evidence for the candidate guard | Expose a verified hardware multiply on native and Wasm. Compare late binding with fixed-target lowering while retaining the guarded K fallback. Include static binding and compile policy in build caching. | P4–P5. Observe hits and declines with exact bits and flags, and verify cache separation. Measure the enabled paths against the K body, including dispatch and conversion costs. |
+The case identifiers above describe the target contract. The checks
+below exercise specific parts of it. Passing a suite does not imply
+that every proposed case in its group is implemented.
 
-Place new ownership, mock, and dispatch tests with the uVM and polymorphic boundary
-suites, or register separate files in
-[`scripts/run-tests.mjs`](../scripts/run-tests.mjs). Run the focused suites and
-`npm test` on each integration step. Run `npm run test:backends` when common lowering or
-artifact loading changes, and include installed-package smoke tests for new host entry
-points. Report hardware cases separately from mock results. Each pilot has its own
-deliverable. The image pilot validates the resident pipeline against the CPU oracle.
-The multiplication pilot validates the K results of the same portable artifact with
-its guarded provider enabled and omitted.
+| Area | Evidence in this branch | Remaining work |
+| --- | --- | --- |
+| Wire dispatch (P1–P6) | [Registry and generated calls](../tests/test-uvm-wire-providers.mjs), [guarded multiply](../harness/experiments/uvm-guarded-ieee.mjs) | Compile direct substitutions with build identity checks, including P5. |
+| Live values (H1–H8) | [Session ownership](../tests/test-uvm-live-session.mjs), [live imports](../tests/test-uvm-live.mjs), [direct Wasm adapter](../tests/test-uvm-live-polymorphic.mjs) | Direct native span adaptation and optional nominal live dispatch (P7). |
+| CPU reference (I1–I2) | [Image transforms and PNG round trip](../tests/test-uvm-cpu-images.mjs) | Exercise the same operations through the proposed context. |
+| Asynchronous work (I3–I6) | [Mock queue](../tests/test-uvm-live-device.mjs) and the SwiftShader experiment above | Verify pixels, residency, transfers and elapsed time on a physical device (I6). |
+| Ordinary callers (C1) | [Framed boundaries](../tests/test-polymorphic-boundary.mjs), [arithmetic](../tests/test-ieee-arithmetic.mjs), [uVM](../tests/test-uvm.mjs) | Keep these checks when adding context processing. |
+
+Follow the [test guide](../tests/README.md) for suite registration,
+backend and installed-package checks.

@@ -47,8 +47,9 @@ For expression `e`, write `in(e)` and `out(e)` for its pattern roots.
 | `?P` | Input and output unify with `P` |
 | Relation reference | Clone the callee boundary graph and unify with the reference boundaries |
 
-An empty union is undefined. Ordered choice retains its source order at runtime;
-contract unification does not change that ordering.
+The empty choice `<>` is undefined. An empty union pattern has no
+inhabitants. Ordered choice retains its source order at runtime after
+contract unification.
 
 ## Dependency groups and convergence
 

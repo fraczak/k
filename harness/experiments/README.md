@@ -1,6 +1,40 @@
-# kTVM compiler bottleneck experiments
+# Compiler experiments
 
-Run from the repository root with Node.js 22+, the project dependencies, and Clang. The suite compiles the K libraries and uses temporary native executables. Progress and compiler diagnostics go to stderr. The JSON on stdout contains the environment, compiler revision, raw samples, sizes, pass settings (by variant name below), and counters.
+These scripts run from the repository root in a source checkout with
+Node.js 22+, project dependencies and Clang. The npm package excludes
+this directory. See the [profiling guide](../../DOCS/PROFILING_AND_TRACING.md)
+for other benchmarks.
+
+## Reproducing the uVM paper
+
+```sh
+node harness/experiments/uvm-fusion.mjs
+node harness/experiments/uvm-guarded-ieee.mjs
+node harness/experiments/uvm-compare.mjs --workload lsb_add > addition.json
+```
+
+- `uvm-fusion.mjs` rotates three configurations, warms each with three
+  calls and times 21 more. It emits one JSON line per configuration
+  with times in milliseconds and event counts. Two final lines report
+  the `keep_sum` listing read from [the manuscript](../../paper/uvm.tex).
+  The script checks every output frame against a sum computed with
+  JavaScript `BigInt` and checks for unreleased reference-counted objects.
+- `uvm-guarded-ieee.mjs` compares ten input pairs against the interpreter
+  and checks provider acceptance, decline and lookup by canonical name.
+  The timing loop uses only admitted pairs. Both sides pay for a hosted
+  call. See the [guard argument](../../DOCS/FOREIGN_RELATIONS_DESIGN.md#equivalence-on-the-exact-normal-domain).
+- `uvm-compare.mjs` compares complete engines. Use `--target llvm,wasm`,
+  `--vm uvm,kvm,ktvm` and `--workload` to select cases. The full matrix
+  includes JSON parsing. For the full matrix or the `append` and
+  `identity` cases, pass `--append-k path/to/append.k`. The default path
+  refers to a sibling benchmark directory outside the repository.
+  Use the `append` and `reverse` definitions from `appendProgram` in
+  [the uVM suite](../../tests/test-uvm.mjs). Progress goes to stderr.
+  The JSON report distinguishes failed cells from completed runs.
+
+## kTVM compiler bottleneck experiments
+
+The suite compiles the K libraries and uses temporary native executables. Progress and compiler diagnostics go to stderr. The JSON on stdout contains the environment, compiler revision, raw samples, sizes, pass settings (by variant name below), and counters.
 
 ```sh
 node harness/experiments/bottlenecks.mjs > results.json
@@ -50,7 +84,7 @@ For **time to first result after a native build**, investigate the build policy 
 
 **Lower priority on these inputs.** The eight-object parser restored 16 bits across eight rollbacks, with a peak of two bits at the rolling-back site. Its other completed choice peaked at eight bits. The late-failure diagnostic remains a reason to measure replay on other inputs. The 4 KiB and default 64 KiB budgets both selected 4,096 table bytes for addition. A larger global budget has little basis here. Keep the existing tables as a control: disabling tables raised Wasm time on 128-bit multiplication in both runs.
 
-## UVM selection over opaque list elements
+## uVM selection over opaque list elements
 
 ```sh
 node harness/experiments/uvm-opaque-list.mjs --target wasm

@@ -1,19 +1,55 @@
-# Writing codecs
+# Using and writing codecs
 
-A codec converts an external representation into an enveloped k `Value` and
-back again. The common runner makes the same module usable from a shell pipeline
-and the [REPL](REPL.md).
+A codec converts between external data and a K value with a pattern.
+The shell tools exchange [binary wire frames](../codecs/WIRE_FORMAT.md).
+The [REPL](REPL.md) uses the same codec modules directly.
+
+## Codec commands
+
+Run the modules with `node` from the repository root or use the installed
+commands after `npm link`. Each command supports `--help`.
+
+| Installed command | Module from the repository root | Purpose |
+| --- | --- | --- |
+| `k-parse` | `codecs/k-parse.mjs` | Encode a [textual K value](TEXTUAL_VALUES.md) as a wire frame |
+| `k-print` | `codecs/k-print.mjs` | Render a wire frame as a textual K value |
+| `k-show` | `codecs/show.mjs` | Print the value and filter to stderr and forward the frame unchanged on stdout |
+| `k-unit` | `codecs/unit.mjs` | Produce unit without reading stdin, or print it |
+| `k-int` | `codecs/int.mjs` | Convert decimal integers and integer lists to and from signed bit trees |
+| `k-ieee` | `codecs/ieee.mjs` | Convert floating-point text to and from binary64 records |
+| `k-utf8` | `codecs/utf8.mjs` | Convert UTF-8 text to and from the Unicode scalar list `string[]` |
+| `k-utf16` | `codecs/utf16.mjs` | Convert UTF-16 bytes to and from the same `string[]` representation |
+| `k-json` | `codecs/json.mjs` | Derive a schema per document, mapping objects to products and arrays to indexed products |
+| `k-djson` | `codecs/djson.mjs` | Use one recursive JSON schema with binary tries for objects and arrays |
+
+The external codecs (`k-unit` through `k-djson`) use `--parse` to encode
+data and `--print` to decode it. This round trip prints `42`.
+
+```sh
+printf '42\n' | node codecs/int.mjs --parse | node codecs/int.mjs --print
+```
+
+Choose `k-json` when a program can use the fields of a particular document
+directly. Choose `k-djson` when it needs one schema across documents, as
+in the [JSON library example](#ieee-and-json-libraries).
 
 ## Module contract
 
-A standard text codec exports:
+The runtime stores the pattern in `value.pattern`. On the wire, the
+[frame header](../codecs/WIRE_FORMAT.md#pattern-framing) encodes that
+pattern under the fixed `pattern[]` schema defined in [core.k](../core.k).
+The wire format does not bring those definitions into a K program's scope.
+See [library names and scope](FILE_FORMATS.md#library-names-and-scope)
+for how to import them.
 
-- `parse(text)`: return a `Value` with a pattern; throw on invalid input.
-- `print(value)`: return external text; throw when the value cannot be represented.
-- `doc`: optional help text describing syntax and representation.
+A standard text codec exports two functions and may include help text.
 
-The REPL identifies a codec by its file name. Input uses a selected codec;
-output tries all loaded codecs and displays each successful rendering.
+- `parse(text)` returns a `Value` with a pattern and throws on invalid input.
+- `print(value)` returns external text and throws if it cannot represent the value.
+- `doc` describes the syntax and representation.
+
+The REPL identifies a codec by its file name. Input uses a selected codec.
+Output tries all loaded codecs and displays each successful rendering.
 
 Import helpers from `codecs/runtime/codec-sdk.mjs`:
 
@@ -27,8 +63,12 @@ Import helpers from `codecs/runtime/codec-sdk.mjs`:
 | `decodeWireLazy` | Decode with bitstream-backed value access |
 | `runCodecCLI` | Entrypoint detection, flags, stdin/stdout, and wire conversion |
 
-Derive fixed schemas through `patternFromFilter` rather than maintaining a
-duplicate handwritten graph. Codecs whose structure depends on external input,
+For external buffers use `decodeWire(buffer, { trusted: false })`.
+The [low-level decoder](../codecs/WIRE_FORMAT.md#javascript-decoder)
+skips the full payload scan when called without options. The CLI runner
+requests validation by default.
+
+Use `patternFromFilter` to derive fixed schemas from K source. Codecs whose structure depends on external input,
 such as JSON, can derive document-specific patterns.
 
 ## Complete example
@@ -102,36 +142,29 @@ The pattern is selected from the parsed value, a module-supplied pattern, or
 witness derivation. General wire semantics are specified in
 [WIRE_FORMAT.md](../codecs/WIRE_FORMAT.md).
 
-## Existing codecs
-
-| Module / installed command | Representation |
-| --- | --- |
-| `int.mjs` / `k-int` | Decimal integers and integer lists as signed bit trees |
-| `ieee.mjs` / `k-ieee` | Binary64 floats as sign/exponent/fraction records |
-| `utf8.mjs` / `k-utf8` | UTF-8 text as the Unicode scalar list `string[]` from core.k |
-| `utf16.mjs` / `k-utf16` | UTF-16 external bytes mapped to the same string structure |
-| `unit.mjs` / `k-unit` | Unit |
-| `json.mjs` / `k-json` | Document-specific schemas: objects as products, arrays as indexed products |
-| `djson.mjs` / `k-djson` | One recursive JSON representation using binary tries for objects and arrays |
+## IEEE and JSON libraries
 
 `lib/djson.k` supplies operations such as `get`, `nth`, `set`,
-`del`, `push`, `keys`, and `values`. The specializing JSON codec and dynamic
-JSON codec serve different schemas; they are not interchangeable encodings.
+`del`, `push`, `keys`, and `values` for the `k-djson` representation.
 
-`lib/integer.k` is completely self-contained, `lib/generic.k` and `lib/ieee.k`
-depend on `core.k`, and `lib/djson.k` composes `core.k`, `lib/generic.k`,
-and `lib/ieee.k`. Its `number[]` is the IEEE `float64[]`; the sign, exponent,
-and fraction schemas are shared too. In the REPL, load `core.k`,
-`lib/generic.k`, `lib/ieee.k`, then `lib/djson.k`. When compiling on the CLI,
-chain each module in order with `--lib` so the single compiled `.klib` carries
-forward all accumulated definitions.
+`lib/integer.k` and `lib/ieee.k` each define their own bit patterns
+and can be compiled independently. `lib/generic.k` uses text patterns
+from `core.k`. `lib/djson.k` combines definitions from all three of
+`core.k`, `lib/generic.k` and `lib/ieee.k`. Its `number[]` uses the IEEE
+`float64[]` representation.
 
-`lib/ieee.k` contains the binary64 representation, constructors, identity
+In the REPL, load `core.k`, `lib/generic.k`, `lib/ieee.k`, then
+`lib/djson.k`. On the CLI, pass each library to the next compilation
+with `--lib`. In the example below, compiling IEEE with the preceding
+library carries its definitions forward for JSON. IEEE itself needs
+no imports.
+
+`lib/ieee.k` contains the binary64 representation, constructors, classification
 predicates (`zero_float64?`, `finite_float64?`, `inf_float64?`, `nan_float64?`),
 negation (`negate_float64`), and rational/integer conversions
 (`ratio_to_float64`, `bits_to_float64`). Its `float64[]` fields (`0_sign`,
 `1_exp11` with MSB-to-LSB bit fields `00`..`10`, and `2_fraction` with
-MSB-to-LSB bit fields `00`..`51`) sort alphabetically so that the 64 payload
+MSB-to-LSB bit fields `00`..`51`) sort in UTF-8 byte order so that the 64 payload
 bits on `k-wire` appear in IEEE-754 big-endian word order. Heavy floating-point
 arithmetic is in `Examples/ieee-arithmetics.k`; load that file after
 `lib/ieee.k` when arithmetic is needed. IEEE text parsing and formatting are
@@ -147,11 +180,9 @@ For example, decode UTF-8 to a k string, then parse that string in k:
 ```sh
 node objects/compile.mjs core.k /tmp/core.klib
 node objects/compile.mjs --lib /tmp/core.klib \
-  --use 'bit[] bits[] list[X] byte[] ascii[] bmp_hi_common[] bmp_hi_private_use[] plane0[] plane_02_10[] unicode[] string[]' \
+  --use 'byte[] ascii[] bmp_hi_common[] bmp_hi_private_use[] plane0[] plane_02_10[] unicode[] string[]' \
   lib/generic.k /tmp/generic.klib
-node objects/compile.mjs --lib /tmp/generic.klib \
-  --use 'bit[] bits[]' \
-  lib/ieee.k /tmp/ieee.klib
+node objects/compile.mjs --lib /tmp/generic.klib lib/ieee.k /tmp/ieee.klib
 node objects/compile.mjs --lib /tmp/ieee.klib \
   --use 'bit[] bits[] list[] byte[] ascii[] bmp_hi_common[] bmp_hi_private_use[] plane0[] plane_02_10[] unicode[] string[]' \
   --use 'bool[] false? true? order[] lt? eq? gt? opt[] reverse trim_bits inc_bits btrie[] btrie_empty btrie_get btrie_set btrie_del btrie_entries_raw btrie_max_key btrie_bfs_values string_to_bits bits_to_string' \
@@ -162,9 +193,7 @@ printf '%s' '{"answer":42}' | node codecs/utf8.mjs --parse |
   node codecs/djson.mjs --print
 ```
 
-This prints `{"answer":42}`. Exact conversion near binary64 limits is expensive
-in the envelope-aware JavaScript interpreter; the Wasm backend runs the same
-relation with much less overhead.
+This prints `{"answer":42}`. The parser and the output codec use the same recursive JSON schema.
 
 The IEEE library can also convert bit sequences directly to `float64[]` and
 format them with `codecs/ieee.mjs`:
@@ -175,7 +204,7 @@ node codecs/unit.mjs --parse |
   node codecs/ieee.mjs --print
 ```
 
-For arithmetic, compile the optional layer against the same IEEE library
+The result is `42`. For arithmetic, compile the optional layer against the same IEEE library
 using explicit `--use` bindings:
 
 ```sh
@@ -183,9 +212,6 @@ node objects/compile.mjs --lib /tmp/ieee.klib \
   --use 'bit[] sign[] exp11[] frac52[] float64[] all_ones_exponent? exp0 finite_float64? frac0 inf_float64? nan_float64? neg_inf neg_zero negate_float64 pos_inf pos_zero qnan zero_exponent? zero_float64?' \
   Examples/ieee-arithmetics.k /tmp/ieee-arithmetics.klib
 ```
-
-`k-parse` and `k-print` use [textual k values](TEXTUAL_VALUES.md), rather than
-the external integer/string/JSON interpretations above.
 
 ## Browser bundling and verification
 

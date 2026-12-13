@@ -1,7 +1,8 @@
 # Profiling and benchmarks
 
-Benchmarks compare reference JavaScript, kVM, Wasm, LLVM, and kTVM execution.
-Run commands from the repository root; LLVM lanes need Clang.
+Run from a source checkout with Node.js 22 or newer. Native targets
+need Clang. Choose the experiment by the comparison you want to make.
+The engines are kVM, kTVM and uVM. Wasm and native are targets.
 
 ## Entry points
 
@@ -14,11 +15,14 @@ Run commands from the repository root; LLVM lanes need Clang.
 | `npm run perf:ieee` | Binary64 arithmetic |
 | `npm run perf:mult` | Multiplication algorithm comparison |
 | `node harness/experiments/bottlenecks.mjs > results.json` | Paired kTVM compiler-pass, wire, arithmetic, JSON and native build experiments |
+| `node harness/experiments/uvm-fusion.mjs` | Isolate fusion and table lookup on a 65,536-bit addition and check the uVM paper's opening example |
+| `node harness/experiments/uvm-guarded-ieee.mjs` | Compare optional binary64 multiplication dispatch with the hosted K fallback |
+| `node harness/experiments/uvm-compare.mjs --workload lsb_add` | Compare all three compiled engines on both targets |
 | `npm run benchmark` | End-to-end artifact/execution measurements |
 | `npm run benchmark:html` | Render generated benchmark-results.json |
 
-Use each script's `--help` for its flags and environment variables. For a small
-list trace:
+See the [experiment guide](../harness/experiments/README.md) for inputs,
+prerequisites and output formats. For a small list trace, run
 
 ```sh
 ITERATIONS=1 LIST_LENGTH=10 npm run perf:poly:trace
@@ -66,11 +70,10 @@ Wasm profiling globals and arena access are emitted by
 The kVM interpreter increments `context.profile` counters, and backend
 performance helpers collect profiles and phase timings.
 
-Generated benchmark reports are measurements of a particular run, not language
-or performance guarantees. For an in-depth architectural comparison of kVM and
-kTVM across arithmetic, list, IEEE 754, and JSON workloads, see the
-[kVM vs. kTVM comparative study](KVM_VS_KTVM_COMPARATIVE_STUDY.md). Use the
-[test suites](../tests/README.md) for regression verification.
+The [archived kVM and kTVM comparison](archive/KVM_VS_KTVM_COMPARATIVE_STUDY.md)
+reports a November 2026 run. The [uVM paper](../paper/uvm.pdf) separates
+its comparison of complete engines from a controlled experiment within
+one engine. Use the [test suites](../tests/README.md) for regression checks.
 
 The kTVM experiments include two ARM64 baseline runs, per-phase timings and
 an ordered list of candidate compiler improvements. To compare a new revision,

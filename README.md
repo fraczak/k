@@ -46,10 +46,11 @@ The processes exchange `k-wire`, a binary schema and payload.
 [Getting started](DOCS/GETTING_STARTED.md) covers recursive relations,
 libraries, and codecs.
 
-The `k` command and both REPLs default to `uvm-wasm`. The `k` command
-uses the JavaScript interpreter for open wire schemas or to confirm UVM
-failure when no engine is specified. Use `--engine=js-interpreter` to
-select it explicitly.
+The `k` command and both REPLs default to `uvm-wasm`. They can reuse a
+compiled kernel across compatible input schemas through a polymorphic
+adapter. See [engine selection](DOCS/FILE_FORMATS.md#how-k-selects-an-engine)
+for the CLI fallback rules. Use `--engine=js-interpreter` to run the
+reference evaluator directly.
 
 To build the offline browser REPL, run `npm run build:repl-html` and
 open `repl.html`. The [REPL guide](DOCS/REPL.md) lists the terminal and
@@ -66,7 +67,7 @@ Each compiler builds a native executable by default. Pass
 | `ktvm-compile` | Transducers over packed wire data |
 | `uvm-compile` | Structural values, wire spans, and synchronous transducer kernels |
 
-For example, build and run a UVM WebAssembly program that accepts a unit input.
+For example, build and run a uVM WebAssembly program that accepts a unit input.
 
 ```sh
 out=$(mktemp -d)
@@ -76,11 +77,10 @@ node codecs/unit.mjs --parse |
   node codecs/k-print.mjs
 ```
 
-It prints `"ok"`. kTVM and UVM specialize to a closed input schema,
-such as the `?{}` contract above. Native builds use Clang. UVM Wasm uses
-the bundled WebAssembly compiler on every platform. The
-[standalone guide](DOCS/STANDALONE.md) shows how to build and run all six
-engine and target combinations.
+It prints `"ok"`. This example fixes the input schema with `?{}`.
+The [standalone guide](DOCS/STANDALONE.md) covers all six engine and
+target combinations, polymorphic entries, and hosting a relation.
+Native builds use Clang. uVM Wasm uses the bundled compiler.
 
 ## Learn more
 
@@ -89,7 +89,8 @@ engine and target combinations.
   [semantic guarantees and verification](DOCS/SEMANTICS.md)
 - [K language paper](paper/k-paper.pdf),
   [kTVM paper](paper/k-transducer-compiler.pdf), and
-  [UVM paper draft](paper/uvm.tex)
+  [uVM paper](paper/uvm.pdf)
+- [Foreign binding context and resource write contracts](DOCS/FOREIGN_RELATIONS_DESIGN.md)
 - [Built-in libraries and examples](DOCS/GETTING_STARTED.md) and
   [VS Code extension](k-vscode/README.md)
 

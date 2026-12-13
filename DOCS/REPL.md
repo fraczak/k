@@ -111,7 +111,7 @@ renderings appear as `codec.mjs: text`; failed renderings are suppressed.
 Use module `--help` for codec documentation, for example
 `node codecs/int.mjs --help`. The REPL's `:help` displays general command help.
 
-See [writing codecs](CODECS.md) for the module contract.
+See the [module contract](CODECS.md#module-contract) for writing codecs.
 
 ## Engines and output
 
@@ -119,7 +119,7 @@ See [writing codecs](CODECS.md) for the module contract.
 | --- | --- |
 | `kvm-wasm` | kVM compiled to WebAssembly |
 | `ktvm-wasm` | Packed-wire kTVM compiled to WebAssembly |
-| `uvm-wasm` (default) | UVM C11 compiled to WebAssembly |
+| `uvm-wasm` (default) | uVM C11 compiled to WebAssembly |
 | `js-interpreter` | Envelope-aware JavaScript reference evaluator |
 
 ```sh
@@ -136,10 +136,14 @@ platform. To use it in the browser, run
 `npm run build:repl-html` and open `repl.html`.
 The page embeds the compiler and linker, loads them on first use of
 `uvm-wasm`, and runs entirely offline.
-If UVM cannot specialize an open input envelope, the REPL evaluates the
-expression with the JavaScript interpreter and reports that engine in the timing.
-If compiled UVM returns failure, the REPL retries with kVM Wasm to distinguish
-an undefined relation from a failure of UVM's concrete specialization.
+For an open input or relation contract, the Wasm engines first try a
+cached polymorphic kernel. Ordinary failure from that kernel is final.
+If the adapter cannot handle the relation, the REPL tries the selected
+engine's input-specific path. On that path uVM can fall back to JavaScript
+on a schema specialization error for an open envelope, or retry ordinary
+failure with kVM Wasm. The timing line names the engine that provided
+the result. The [`k` command](FILE_FORMATS.md#how-k-selects-an-engine)
+has different fallback rules.
 
 Large values are rendered iteratively and truncated at the configured limit.
 Use `:limit none` to disable truncation.

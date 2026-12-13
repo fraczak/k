@@ -8,19 +8,18 @@ client. The source parser and runtime can run without a browser.
 
 | Command | Coverage |
 | --- | --- |
-| `npm test` | Registered runtime, patterns, paper and documentation examples, codecs, hashes, objects, REPL, browser, kVM, kTVM, library, and shell suites |
+| `npm test` | Registered runtime, patterns, paper and documentation examples, codecs, hashes, objects, REPL, browser, kVM, kTVM, uVM, polymorphic boundary, library, and shell suites |
 | `npm run conformance` | Shared source/object/KIR-P fixtures |
 | `npm run test:wasm` | Wasm runtime/lowering and backend shell integration |
 | `npm run test:llvm` | LLVM runtime/lowering, field-layout regression, shell integration, and shared fixtures |
 | `npm run test:backends` | Both backend suites |
-| `npm --prefix k-vscode test` | Editor grammar and expression-background tests |
+| `npm --prefix k-vscode test` | Editor grammar, expression backgrounds, and symbol navigation |
 | `node tests/test-paper-examples.mjs` | Publication examples, including canonical hashes and the half adder |
-| `node tests/test-doc-examples.mjs` | Checked README, REPL, compiler, kTVM, and codec examples |
-| `lean formal/UVM.lean` | Abstract control lowering and the fixed-width UVM value layout |
+| `node tests/test-doc-examples.mjs` | Selected README, REPL, compiler, live uVM, kTVM, wire and codec examples |
+| [Lean check](../DOCS/SEMANTICS.md#mechanically-checked-results) | Abstract control lowering and the fixed-width uVM value layout |
 | `npm run test:package -- /path/to/installed/@fraczak/k` | Packed installation, API, command help, codec pipeline, objects, and all six standalone engine and target combinations |
 
-The backend and editor suites are separate commands; `npm test` does not run
-every suite in this table. The paper command is also available as a focused check.
+Run the backend, editor, Lean and installed-package checks separately.
 
 The main runner starts the longest suites early and runs up to four suites in
 separate processes, limited by available CPU parallelism. It reports each suite's
@@ -31,6 +30,20 @@ verification if Chromium is found. Without Chromium, that browser execution
 portion is skipped. LLVM execution checks require Clang; individual optional
 checks report skips when their toolchain is unavailable.
 The package smoke test requires Clang for the native standalone builds.
+
+## Papers and reproduction
+
+Run `make -C paper pdf` to build all three manuscripts with pdfLaTeX.
+`node tests/test-paper-examples.mjs` extracts examples from the K language
+paper. The documentation suite runs both reverse listings in the kTVM
+specification. `node paper/replay-diagnostic.mjs` exercises late failure
+in the transducer machine.
+
+For the uVM paper, run `node harness/experiments/uvm-fusion.mjs` to check
+the opening listing and compare the three adder configurations. Run
+`node harness/experiments/uvm-guarded-ieee.mjs` for the binary64 provider.
+These [experiments](../harness/experiments/README.md) run separately
+from `npm test`. Timings depend on the host.
 
 ## Registration and organization
 
@@ -48,7 +61,7 @@ cases; shared helpers live outside the discovered directory.
 | Wire values and codecs | `test-codecs.mjs`, `test-deep-wire-value.mjs`, `test-structural-values.mjs`, `test-trusted-wire.mjs` |
 | Objects and portable export | `test-k-object.mjs`, `test-kir.mjs`, `test-validate-object.mjs` |
 | Interactive state and browser UI | `test-repl.mjs`, `test-repl-html.mjs`, `test-tree-view.mjs` |
-| Execution layers | `test-kvm.mjs`, `test-kvm-polymorphic.mjs`, `ktvm/test-ktvm.mjs`, `ktvm/test-conformance.mjs`, `ktvm/test-optimize.mjs`, `ktvm/wasm/test-wasm.mjs`, `ktvm/llvm/test-llvm.mjs`, `test-uvm.mjs`, `test-uvm-wire-providers.mjs`, `test-uvm-live-session.mjs`, `test-uvm-live.mjs`, `test-uvm-live-device.mjs`, `test-uvm-live-polymorphic.mjs`, `test-uvm-cpu-images.mjs` |
+| Execution layers | `test-kvm.mjs`, `test-kvm-polymorphic.mjs`, `ktvm/test-ktvm.mjs`, `ktvm/test-conformance.mjs`, `ktvm/test-optimize.mjs`, `ktvm/wasm/test-wasm.mjs`, `ktvm/llvm/test-llvm.mjs`, `test-uvm.mjs`, `test-polymorphic-boundary.mjs`, `test-polymorphic-tdd.mjs`, `test-uvm-wire-providers.mjs`, `test-uvm-live-session.mjs`, `test-uvm-live.mjs`, `test-uvm-live-device.mjs`, `test-uvm-live-polymorphic.mjs`, `test-uvm-cpu-images.mjs` |
 | Libraries | `test-generic.mjs`, `test-integer.mjs`, `test-ieee.mjs`, `test-djson.mjs`, `test-lib.mjs`, and example suites (`test-arithmetics.mjs`, `test-poly.mjs`, `test-ieee-arithmetic.mjs`, `test-djson-methods.mjs`) |
 | JSON text parsing | `test-parse-json.mjs`: RFC 8259 grammar, Unicode escapes, binary64 rounding, Wasm, and CLI |
 

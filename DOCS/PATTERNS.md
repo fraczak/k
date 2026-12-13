@@ -1,6 +1,6 @@
 # Patterns and relations
 
-k source defines relations, named patterns, and a terminal expression.
+K source can include relations, named patterns, and a terminal expression.
 The terminal expression is the entry relation when executing a source file.
 The REPL also accepts definitions on their own.
 
@@ -30,7 +30,7 @@ source priority; an earlier nonterminating branch does not fall through.
 Definitions use `name = expression;`. There are no builtin numeric or string
 values in relation syntax: a numeric identifier such as `5` is a relation
 name, and quoted strings in label positions are labels. Use
-[codecs](../codecs/README.md) for external numbers, text, or JSON.
+[codecs](CODECS.md#codec-commands) for external numbers, text, or JSON.
 
 Relations can refer to other definitions in the same source, including recursive
 references. Labels can be identifiers or quoted strings with escapes. Line
@@ -38,13 +38,9 @@ comments use `--`, `//`, `#`, or `%`; block comments use `/* ... */`.
 
 ### Source dependency comments
 
-Files can document expected library dependencies and imported symbols using ordinary `#` comments near the top of the file:
-
-```k
-# --lib <dependency-path> --use <spec1> <spec2> ...
-```
-
-Because `#` is a standard line comment character in k, these lines are ignored completely by the compiler and tools. When compiling with `--lib`, definitions from the library are available in memory strictly by their content hashes (`@<hash>`), and `--use` brings requested friendly names or aliases into the local compilation scope. See [file formats and tools](FILE_FORMATS.md#source-dependency-comments) for complete details.
+A comment such as `# --lib core.k --use bit[] bits[]` documents a
+dependency. See [library names and scope](FILE_FORMATS.md#library-names-and-scope)
+for how the compiler imports definitions.
 
 ## Pattern syntax
 
@@ -180,6 +176,11 @@ example, the current implementation distinguishes different unproductive
 recursive structures.
 
 ## Inspection and persistence
+
+A full [canonical name](../hash.mjs) has `@` followed by 44 base-56
+characters derived from SHA-256. A pattern reference also carries its
+arguments. The proposed [foreign binding context](FOREIGN_RELATIONS_DESIGN.md#what-names-a-foreign-relation)
+requires full names for every K reference.
 
 In the REPL, `:pats` lists aliases with parameters, skeleton hashes, and routing
 arguments. `:pat name` shows the alias definition; `:pat @hash` inspects a

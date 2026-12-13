@@ -1,4 +1,4 @@
-# WebAssembly backend
+# kVM WebAssembly backend
 
 The experimental Wasm backend compiles k relations to standard WebAssembly
 modules using kVM and WABT. The terminal and browser REPLs also use its
@@ -60,7 +60,8 @@ For a library example using only a small definition:
 
 ```sh
 node objects/compile.mjs 'greet = {} |hello;' /tmp/k-demo.klib
-node backends/wasm/bin/k-wasm-compile.mjs --lib /tmp/k-demo.klib   --use greet '?{} greet' /tmp/k-greet.wasm
+node backends/wasm/bin/k-wasm-compile.mjs --lib /tmp/k-demo.klib \
+  --use greet '?{} greet' /tmp/k-greet.wasm
 node codecs/unit.mjs --parse |
   node backends/wasm/bin/k-wasm-run.mjs /tmp/k-greet.wasm |
   node codecs/k-print.mjs
@@ -71,7 +72,12 @@ module can subsequently run without the original source/library files.
 
 ## Artifact and execution contract
 
-A module contains the reachable functions, the arena runtime from
+The following metadata and arena ABI apply to kVM modules. `k-wasm-run`
+also recognizes kTVM and uVM modules and dispatches to their own hosts.
+A [polymorphic entry](../../DOCS/STANDALONE.md#reuse-a-compiled-relation-across-input-schemas)
+carries a separate contract for the wire adapter.
+
+A kVM module contains the reachable functions, the arena runtime from
 [runtime.wat](runtime.wat), and one `k.metadata` custom section.
 
 | Metadata field | Meaning |

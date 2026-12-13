@@ -1,4 +1,8 @@
-# LLVM backend
+# kVM LLVM backend
+
+For the three engine compilers, including the C emitters for kTVM and
+uVM, see [standalone programs](../../DOCS/STANDALONE.md). The commands
+and boxed ABI below are specific to kVM.
 
 The experimental LLVM backend lowers k programs to LLVM IR and links them with
 the C runtime. It supports source/object execution, compiled native executables,

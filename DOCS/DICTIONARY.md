@@ -28,9 +28,14 @@ These terms are used throughout the [documentation](README.md).
 | **Object / library** | Stored compiled definitions: `.ko` has an entry relation; `.klib` has no main entry. |
 | **KIR-P** | Portable relation and pattern export from compiled objects. |
 | **kVM** | Register-based execution representation, with polymorphic templates and specialized artifacts. |
-| **kTVM** | Packed-wire transducer virtual machine that executes k relations directly over canonical prefix-coded bit-streams (with JS, WebAssembly, and LLVM backends). |
+| **kTVM** | Transducers over packed channels with a demand-driven scheduler. |
+| **uVM** | Structural control and synchronous transducer kernels sharing a tagged value representation. |
+| **Carrier** | A closed layout used by a compiled kernel. A polymorphic adapter can replace opaque subtrees with handles in this layout. |
+| **Provider** | A host implementation of an operation. A required import supplies a foreign relation. An optional provider can substitute for an existing K body. |
+| **Lease** | A request's claim on a live resource. A queued operation needs its own reference until completion or safe cancellation. |
+| **Write set** | Proposed upper bound on the input resource positions a provider may overwrite. The adapter must preserve all observable input versions. |
 
-A contract's input pattern is a static constraint, not necessarily the exact
+A contractA contract's input pattern is a static constraint, not necessarily the exact
 mathematical domain of the relation. A relation can be undefined for values
 whose schemas satisfy that constraint.
 
@@ -38,5 +43,6 @@ Canonicalization normalizes structural graphs; the implementation does not
 provide general semantic equality of programs. For patterns, distinguish the
 canonical skeleton from the routing constraints of an alias.
 
-See [patterns](PATTERNS.md), [file formats](FILE_FORMATS.md), and
-[compiler architecture](ARCHITECTURE.md) for the corresponding details.
+See [patterns](PATTERNS.md), [file formats](FILE_FORMATS.md),
+[compiler architecture](ARCHITECTURE.md), and the
+[foreign binding design](FOREIGN_RELATIONS_DESIGN.md).

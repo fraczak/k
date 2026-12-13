@@ -7,9 +7,10 @@
 \usepackage{microtype}
 \usepackage[hidelinks,pdfusetitle]{hyperref}
 
-\title{\texorpdfstring{uVM\@:}{uVM:} A Unified Execution Model for K}
+\title{\texorpdfstring{uVM\@:}{uVM:} Structural and Transducer Execution for K\\
+on General-Purpose Processors}
 \author{Wojciech Fraczak}
-\date{December 2026 \quad Draft}
+\date{December 2026}
 
 \newcommand{\uvm}{uVM}
 \newcommand{\kvm}{kVM}
@@ -22,52 +23,86 @@
 \maketitle
 
 \begin{abstract}
-K relations combine structural operations on products and variants with
-bit-stream transformations and ordered failure. Those operations benefit
-from different layouts for values and different ways of executing
-recursive code. The Unified Virtual Machine (\uvm) compiles relations
-with closed layouts to C11, using one tagged value representation for
-wire spans, immediate values, packed buffers, and heap objects.
-Structural procedures compile to direct functions, loops, or explicit
-continuations. Fused transducer kernels execute synchronously over bit
-cursors. Backward liveness analysis places reference-count operations
-along successful paths and failing alternatives. A host adapter lets a
-compiled kernel serve supported polymorphic relations across input
-schemas. It binds each arriving envelope and routes opaque payloads
-through the kernel by handle. A list selector and a binary tree mirror
-illustrate the translation and its correctness conditions. We report
-preliminary native and WebAssembly measurements for the concrete
-execution path.
+A tree representation gives a K program direct access to children and lets
+several computations share a subtree. A packed representation lets a
+transducer process a sequence of constructors in a tight loop. We present
+the Unified Virtual Machine (\uvm), a practical compromise between
+conventional structural execution and transducer execution on general-purpose
+processors. It compiles structural control to C11 procedures, loops, and
+continuations, and runs fused transducers synchronously over bit cursors.
+A tagged word lets a procedure pass an unexamined subtree as a span and
+use the result of a kernel as an ordinary value. In a controlled experiment
+on 65,536-bit addition, fusion replaced 65,536 continuation pushes with
+one kernel call on both native and WebAssembly targets. We extend the
+same account of sharing to a proposed foreign binding context expressed
+as K data. A provider declares which arguments it may overwrite. The
+implementation must preserve the input observed by sibling computations
+and by an alternative resumed after failure.
 \end{abstract}
 
-\section{The execution boundary}
+\section{Two ways to execute a K relation}
 
-K describes partial transformations over finite values built from products
-and tagged unions \cite{klanguage}. A relation can return a value or fail.
-In an ordered choice $\langle f,g\rangle$, evaluation tries $f(x)$ first
-and tries $g(x)$ on the original input if $f(x)$ fails. Recursive schemas
-describe families of finite values such as lists and bit strings. A
-\kwire{} frame contains a schema header followed by its bit-encoded
-payload and byte padding. The schema determines field order and the
-encoding of each union ordinal.
+Consider a program that locates two integers in a tree, adds them, and
+returns the sum alongside an untouched subtree. Locating a child in a
+record of pointers takes a load at a known offset. On a packed wire, the
+same child may follow a variable-length field whose end must first be
+found. The balance changes during addition. A digit-by-digit traversal of
+two pointer chains repeatedly follows links, while a transducer can
+read successive digits from two contiguous bit strings and carry a
+single bit of arithmetic state. Finally, both the result and the original
+subtree must be available to the caller. If the subtree is large, decoding
+and re-encoding it can dominate the addition.
 
-\kvm{} lowers structural operations to register code over pointer-linked
-values. \ktvm{} specializes a channel graph whose edges carry packed
-wire data and whose kernels can consume and produce several bits per
-transition \cite{ktvmpaper}. \uvm{} combines \kvm{}'s structural
-execution model with \ktvm{}'s packed-wire kernels. A list transformation
-can build ordinary cons cells, retain an unexamined input subtree as a
-span, and invoke a fused bit-stream kernel in the same execution. The representation choice
-belongs to the compiler and runtime. The source language and wire
-interface expose the same values and relation failures.
+Here is the computation in K. A \texttt{bits[]} value is a chain of
+\texttt{0} and \texttt{1} tags ending in \texttt{\_}. The field
+\texttt{pair} holds two numbers, least significant bit first.
+The \texttt{data} field passes through unchanged.
+\begin{verbatim}
+keep_sum = ?{ bits[] data, { bits[] x, bits[] y } pair }
+           { .data data, .pair lsb_add sum };
+\end{verbatim}
+
+K relations are first-order partial functions over finite trees of
+products and tagged variants~\cite{klanguage}. A product applies every
+field relation to the same input and succeeds only when all fields
+succeed. Ordered choice \(\langle f,g\rangle\) tries \(f(x)\) and, on
+ordinary failure, tries \(g(x)\) on the original \(x\). These rules
+constrain both the execution order and the lifetime of a value. A
+\kwire{} frame carries a schema header followed by the bit-encoded
+payload and final byte padding. The schema gives the field order and
+the encoding of each variant tag.
+
+The register machine \kvm{} typically decodes the input into
+pointer-linked values. It can share a subtree by copying a pointer. The transducer machine
+\ktvm{} specializes relations into networks of channels carrying packed
+bits~\cite{ktvmpaper}. Its pull scheduler can run a consumer after a
+prefix becomes available. It tracks producer state, pending failures,
+and the bits a speculative alternative might have to replay.
+
+On a conventional CPU these two models make different demands on
+memory and control flow. Heap nodes take space for links and headers.
+A network implemented in software pays for channel state and for
+dispatch between producers and consumers. Our compromise is to schedule
+dependencies within a procedure at compile time and give a complete
+packed traversal to a synchronous kernel where fusion permits it.
+The processor runs ordinary calls, branches, and loops. A caller waits
+for the kernel to return, giving up the opportunity to consume a prefix
+of its output early. In exchange, a fused loop can advance its cursors
+without returning to a network scheduler.
+
+The design turns on two questions. When can a change of representation
+avoid copying a value? When can a computation reuse storage without
+changing what a later computation observes? We examine both questions
+in the compiler, in a polymorphic adapter that carries opaque data,
+and at a foreign call where another program controls the storage.
 
 \section{From a relation to C11}
 
 For a concrete entry, the compiler takes K source or a compiled object,
 an entry relation, and a closed input schema. It uses the existing
 \ktvm{} specializer to obtain a monomorphic module with concrete channel
-schemas. Supported polymorphic entries also use this pipeline, with a
-closed carrier layout (Section~\ref{sec:polymorphic}). The optimizer
+schemas. The framed adapter for polymorphic entries also uses this
+pipeline with a closed carrier layout (Section~\ref{sec:polymorphic}). The optimizer
 simplifies the module and, when applicable, fuses kernels and builds
 transition tables. \uvm{} then uses the following stages.
 
@@ -90,18 +125,20 @@ transition tables. \uvm{} then uses the following stages.
     Clang to a native executable or a freestanding WebAssembly module.
 \end{enumerate}
 
-The kernel runtime checks the header of the frame it receives and
-iteratively validates the entire payload before evaluation. The general header
+At the default wire entry, the runtime checks the header and iteratively
+validates the entire payload before evaluation. The general header
 path can accept a differently numbered schema graph that preserves the
 ordered wire structure. Validation checks even fields that the program
-never projects. Successful evaluation emits the output schema and
+never projects. A trusted entry retains the header check and assumes a
+well-formed payload supplied by the producer. It can defer finding the end
+of an uninspected field. Successful evaluation emits the output schema and
 payload with an iterative writer. The runtime distinguishes successful
 output, ordinary K failure, and malformed input.
 
 \section{Values and ownership}
 
-Each live value fits in a 64-bit word. Its low two bits select the
-representation. The schema supplies the meaning of payload bits and
+The evaluator holds a value in a 64-bit word. Its low two bits select
+the representation. The schema supplies the meaning of payload bits and
 the layout of fields.
 
 \begin{center}
@@ -109,10 +146,10 @@ the layout of fields.
 \toprule
 Tag & Representation & Meaning \\
 \midrule
-\texttt{00} & Heap or failure & Reference-counted product or variant.
+\texttt{00} & Heap or failure & Reference-counted product, variant, or live handle.
   The all-zero word denotes relation failure. \\
 \texttt{01} & Input span & Start and end bit offsets into the current
-  validated frame. A span borrows its storage for the duration of the run. \\
+  input frame. A span borrows its storage for the duration of the run. \\
 \texttt{10} & Packed slice & Reference-counted view of an owned bit buffer.
   A uniquely owned buffer can prepend within its reserved headroom. \\
 \texttt{11} & Immediate & Up to 56 wire bits and their length in the
@@ -122,8 +159,10 @@ Tag & Representation & Meaning \\
 \end{tabularx}
 \end{center}
 
-An input span can represent a large subtree with a pair of offsets.
-Validation scans the input once and records selected variable-width
+A span stores two 31-bit offsets. The current input limit of
+\(2^{28}-1\) bytes per frame leaves the all-ones endpoint available
+to mark a deferred scan. In the default mode, validation scans the
+input once and records selected variable-width
 boundaries. Projection uses fixed offsets or cached boundaries where
 available and can scan on a miss. Forwarding such a span avoids
 materializing the subtree. The final writer still copies its bits
@@ -189,6 +228,7 @@ size of that storage still depends on how many pending calls and
 alternatives a program retains.
 
 \section{Synchronous transducer kernels}
+\label{sec:kernels}
 
 A fused kernel accepts input cursors and produces output through
 bit writers. It runs to completion as a synchronous call in the
@@ -202,6 +242,41 @@ time. During evaluation a caller consumes a kernel's completed
 outputs through the same value representation it uses for structural
 operations. A lexical scratch mark lets the kernel reclaim temporary
 cursor and writer storage after handing off owned results.
+
+The important cost is at the call boundary. A cursor on an input span
+starts at its bit offset in the frame. A cursor on a packed slice reads
+the underlying buffer, and an immediate fits in a local word. For a
+heap tree the runtime must first walk the constructors and encode them
+into a temporary buffer. On return, a kernel that simply forwards an
+unread suffix can often return a span or share a packed buffer. A
+suffix backed by temporary storage must be copied before that storage
+is reclaimed. Thus two calls to the same transducer can have quite
+different costs even when they consume the same bits.
+
+In the adder from the opening example, let \(a_i,b_i\)
+be input bits and \(c_i\) the carry. With \(c_0=0\), the step computes
+\[
+ t_i=a_i+b_i+c_i,\qquad s_i=t_i\bmod 2,\qquad
+ c_{i+1}=\lfloor t_i/2\rfloor .
+\]
+The K definition constructs a variant for \(s_i\) around the sum of the
+remaining digits. The recursive call has work pending on its return.
+Fusion turns that work into writes along a bit stream. When one operand
+ends and the carry is zero, the other operand supplies the remaining
+digits. Section~\ref{sec:fusion} measures the change in control flow
+and the additional effect of a transition table.
+
+We compiled \texttt{keep\_sum} with the definitions in
+\path{ktvm/fixtures/integer-streaming.k}. The generated procedure
+splits the outer product, saves the span for \texttt{data}, and
+splits \texttt{pair}. It passes the two operands and a zero carry to
+one kernel, then constructs the result from the saved span and the
+packed sum. With a 4,096-digit payload and the operands of
+Section~\ref{sec:fusion}, both targets reported two hits in the field
+boundary cache, one kernel call, one packed buffer allocation, and one
+heap constructor. Both output frames matched the independently encoded
+sum and original payload. The wire writer still has to emit that
+payload once.
 
 \section{Polymorphic entry points}
 \label{sec:polymorphic}
@@ -248,7 +323,7 @@ adapter and compiled kernel take the following path.
 \item \textbf{Bind and adapt the input.} Intersect the arriving envelope
   \(P\), including its open markers, with the original input contract.
   The intersection binds \(\sigma = \{X\mapsto T_X,Y\mapsto T_Y\}\) or
-  reports a schema error. Scan and validate the full payload using the
+  reports a schema error. In the default mode, validate the payload using the
   listed layout of \(P\). For each opaque payload, record its source
   schema node and half-open bit span \([s,e)\) in a call-local table
   \(M\), indexed by its handle. The host retains the input frame through
@@ -275,7 +350,7 @@ For the projection above, the input can supply \(x=a\) under \(T_X\),
 fields and supplies handles \(h_0\) and \(h_1\) for the two payloads.
 The compiled projection returns those handles, and restoration emits
 \(\{x:a,y:b\}\) under \(\{x:T_X,y:T_Y\}\). An adapter handle indexes the
-original frame through \(M\). A borrowed span in the UVM value word
+original frame through \(M\). A borrowed span in the \uvm{} value word
 indexes the frame currently being evaluated by the kernel, which is the
 carrier frame in this path.
 
@@ -411,10 +486,245 @@ Wasm artifacts embed the original contract in a custom section read by
 \path{k-wasm-run}. Native artifacts pair the executable with a contract
 file read by \path{k-native-run}. Both use the shared host adapter. The
 suite \path{tests/test-polymorphic-boundary.mjs} checks complete output
-frames, ordinary failure, and schema errors for kVM, kTVM, and UVM on
+frames, ordinary failure, and schema errors for \kvm{}, \ktvm{}, and \uvm{} on
 native and WebAssembly targets.
 
-\section{Verification and preliminary measurements}
+\section{A foreign binding context for K}
+\label{sec:context}
+
+The mirror illustrates how little the evaluator needs to know about a
+leaf. Suppose a leaf now denotes an image that resides on a device.
+The mirror can move a reference to the image without reading its pixels. A
+relation that reads its dimensions, however, needs a host operation
+qualified to interpret that resource. The distinction between carrying
+a value and inspecting it determines the interface.
+
+We propose an external \emph{binding context}, written as a K value
+and checked against a K pattern. The call is an ordinary unary K
+relation. Multiple arguments or results form a product. This convention
+leaves K syntax unchanged. The context supplies the declarations
+needed to type a call and the rules for choosing an implementation.
+The prototype exercises both kinds of call through embedding APIs.
+The context reader, the configuration pattern, and the rules for
+deriving new names and selecting a failure policy remain proposals.
+
+\subsection{Meaning and binding time}
+
+A \emph{foreign-defined relation} obtains its meaning from an operation
+specified outside K, together with a K signature and a rule for interpreting
+domain failure. Its implementation is required. A \emph{substitute}
+implements an existing K definition on a stated domain. The body provides
+both the reference result and a fallback. Either kind of call admits
+two binding times.
+
+\begin{center}
+\small
+\begin{tabularx}{\linewidth}{@{}lXX@{}}
+\toprule
+Source of meaning & At build time & At instantiation \\
+\midrule
+Foreign operation & Resolve a conforming provider and link it into the
+executable. & Fill a required typed slot from the host's providers. \\
+\addlinespace
+K body & Emit a linked call or instruction. Retain the body wherever the
+guard may decline. & Try compatible providers in the specified order.
+On exhaustion, run the compiled body. \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+A required binding must resolve unambiguously by its chosen binding
+time. At instantiation the embedding fixes the selected bindings for
+that instance. Together with the session owning its resources, they
+form the \emph{host context}. The same artifact can run with different
+providers in two instances. A library routine, a WebAssembly import,
+or an adapter to a separate process can implement a slot. The joint
+signature determines which representations are possible. A pure
+calculation can exchange ordinary frames. A call that must preserve a
+resident image needs access to the session holding it.
+
+\subsection{Canonical names and provider identity}
+
+Every reference to a K pattern or relation in the context uses its full
+canonical name, written as \texttt{@} followed by 44 base-56 digits. This includes the configuration pattern when referenced,
+both sides of a signature, K guards, and conversions. Resolution rejects
+aliases, hash prefixes, unresolved names, and references of the wrong
+kind. The signature binds its pattern
+arguments jointly. For example, in \(\List{X}\rightharpoonup X\) the
+result has the element type fixed by the argument. Two independently
+instantiated pattern skeletons could lose this constraint.
+
+For a new relation, let \(D\) identify an immutable specification of the
+foreign operation, \(S\) the canonical joint signature, \(A\) the domain
+and conversion rules that affect K observations, and \(p\) the failure
+policy. We propose the following construction for its canonical name.
+\[
+   h = H_{\rm K}\bigl(\operatorname{encode}
+        (\mathsf{foreign},v,D,S,A,p)\bigr).
+\]
+Here \(H_{\rm K}\) produces a full K name. The encoding has a reserved
+tag, a version \(v\), and unambiguous component boundaries. It normalizes
+bound variables while retaining their sharing. The compiler derives the names of all foreign declarations before
+resolving references and naming their callers. Reordering
+unrelated context entries leaves \(h\) invariant. For a substitute,
+the compiler carries the existing K body's name through specialization
+and matches the concrete argument and result layouts at the call site
+(Appendix~\ref{app:substitution}).
+
+A qualified operation name such as \texttt{image.example/dimensions@1}
+can identify a specification within a provider's namespace. If the
+source function itself defines the operation, \(D\) pins the repository,
+Git hash algorithm and full commit identifier, path, entry point, and
+any dependencies or numeric assumptions needed to fix its meaning.
+When an independent specification fixes \(D\), several implementations
+can satisfy it. Their source revisions, binary digests, target features,
+and calling conventions identify the code selected for a build or
+instance. A new build of such a provider can implement the same \(h\).
+
+\subsection{What happens on failure?}
+
+The foreign function is total on its own domain. Its adapter can check
+a precondition or recognize a documented failure signal. For example,
+an operation that takes the first element of a nonempty list can serve
+two K relations that both admit the empty list. The adapter detects
+an empty input before entry. Under one policy it produces ordinary K
+failure (\verb|<>|), so a surrounding choice can supply a default.
+Under the other it stops evaluation with a type error at the call.
+The two relations have different canonical names even when they share
+a foreign entry point.
+
+The adapter needs evidence for a domain failure. A process adapter
+can observe a specified child exit. A crash that terminates the evaluator
+destroys the continuation needed to try another branch. A malformed
+result, stale handle, or device fault is an execution error. A substitute
+can decline before accepting the call, in which case dispatch continues.
+Once it accepts, its ordinary failure must match that of the K body
+and passes to the caller's failure continuation.
+
+\subsection{Handles as live values}
+\label{sec:live-handles}
+
+The prototype implements required calls through a structural live entry
+on native and WebAssembly targets. A nominal resource type fixes which
+host operations may interpret a leaf. A guest heap wrapper holds a type
+index and a lease for this request. A lease keeps the resource alive
+while the guest holds the wrapper. Duplicating the wrapper increments
+its reference count. Its last drop releases the lease, including on a
+failed branch. The host holds the actual resource and checks durable
+references against the session, slot, and generation.
+
+The live entry traverses the agreed layout in preorder. A variant carries
+an ordinal and its payload, a product carries its fields in layout order,
+and a unit occupies zero words. Each resource leaf contributes one
+64-bit word. At entry the guest claims a lease of the expected type.
+A provider borrows its arguments and transfers a fresh lease for each
+returned resource occurrence, even when it returns the same image.
+At exit the guest writes staged export indices. The host validates the
+result before publishing session references. A request ledger lets the
+host release outstanding leases after a trap.
+
+The direct WebAssembly carrier uses the same mechanism for a retained
+wire span. Restoration checks that the span belongs to this input frame.
+The adapter keeps these spans private and rejects foreign imports in
+this carrier. The framed path of Section~\ref{sec:polymorphic} runs on
+both targets. The other implemented path, optional substitution, operates
+on closed wire frames. General static selection, optional live slots,
+and the context reader are extensions to these mechanisms.
+
+\section{Resource write contracts}
+\label{sec:writes}
+
+A reference count answers a lifetime question. A destructive foreign
+routine raises a second question. Who can observe the bytes it is about
+to overwrite? Let \(x\) denote the input value at entry. Whenever both
+fields succeed, the product law requires
+\[
+  \{f\ a,\,g\ b\}(x) = \{a\mapsto f(x),\,b\mapsto g(x)\}.
+\]
+With a counter initially at 5, an increment and a read must yield
+\((6,5)\), and two increments must yield \((6,6)\). Composing the
+increments yields 7. A mutex can serialize two accesses to a cell,
+but a reader acquiring the mutex after an in-place increment sees 6.
+Even serial evaluation can violate the law. Moreover, if a later
+field fails, an enclosing choice can still need the original 5.
+
+\subsection{What a provider may overwrite}
+
+We propose that a provider declare a set \(W\) of input resource
+positions that its routine may write. Positions are selected within
+the bound signature by field and variant, with a rule able to cover
+repeated occurrences in a recursive structure. The same image type can
+occur as a source and as a writable destination in one call. An explicit
+\(W=\varnothing\) promises read-only inputs. An omitted declaration
+requires the adapter to protect every potentially writable argument.
+An argument in \(W\) may be read as well as written. Every position
+outside a declared \(W\) is read-only. Writing beyond the declaration
+violates the provider contract.
+
+For example, suppose a vector operation returns the elementwise sum
+of two input views. The provider adds into the destination, so
+\(W=\{\mathsf{dst}\}\). The two handles might refer to a single array.
+\[
+ \begin{array}{c|ccc}
+  \text{storage index}&0&1&2\\ \hline
+  \text{value at entry}&1&2&3\\
+  \mathsf{src}&1&2&\\
+  \mathsf{dst}&&2&3
+ \end{array}
+ \qquad
+ \begin{aligned}
+  \text{specified sum} &= (2+1,3+2)=(3,5),\\
+  \text{forward in-place loop} &= (2+1,3+3)=(3,6).
+ \end{aligned}
+\]
+The first write replaces the second source element before the loop
+reads it. A private copy of the destination restores the prescribed
+result. This example requires only one call and one thread.
+
+\subsection{When storage can be reused}
+
+A conservative adapter gives each writable argument private storage
+initialized from its entry value and publishes only a successful result.
+To see when it can elide a copy, let \(B(p)\) denote the storage region
+of input occurrence \(p\), and let \(L\) contain all regions from which
+another observer may still read the old version. A sufficient condition
+for reusing the storage at a writable position \(p\) is
+\[
+  B(p)\cap\bigcup_{R\in L} R=\varnothing,\qquad
+  B(p)\cap B(q)=\varnothing\quad\text{for every other resource argument }q.
+\]
+The adapter must also hold write access for the duration of the work.
+The second condition can be weakened when the routine has a specified
+behavior on overlapping arguments that preserves the K result.
+
+The compiler can establish the last use of a local slot. The embedding must
+also account for the caller, overlapping views, external owners, and
+outstanding work on devices. A saved input in a failure continuation
+counts as a future use. In the absence of sufficient evidence the adapter
+preserves the old version, for example by copying on write.
+
+For a late-bound call the compiled slot records the assumptions used
+to share storage. A provider whose writes exceed those assumptions
+needs an adapter that isolates the extra writes before it can bind.
+If isolation is impossible, the provider is ineligible. The artifact's
+build identity includes the access assumptions at either binding time.
+A provider returning a fresh vector and one overwriting a private
+destination can thus implement the same canonical relation. The current
+embedding relies on provider discipline. The proposed declaration makes
+the obligation available to the compiler and loader.
+
+A command whose purpose is to change a shared external object, such as
+advancing a device cursor, requires a different contract. K can construct
+a description of the command as data. The host commits it after the
+computation has selected its result. Conflicting commands require an
+explicit order or a specified merge operation. A product supplies
+neither an order of effects nor a way to undo one when a sibling fails.
+Appendix~\ref{app:accelerators} applies these rules to asynchronous work.
+
+\section{Verification and measurements}
+\label{sec:measurements}
+
+\subsection{Scope of the checks}
 
 The dedicated suite exercises the 56-bit immediate boundary, shared
 packed and constructor values, release after failed branches, malformed
@@ -432,6 +742,19 @@ callee outcomes and shared primitive operations. The link from that
 model to the full compiler and the emitted target code remains a
 verification obligation.
 
+The live tests use a deterministic queue to exercise a failed branch
+with work in flight, device loss, and suspension through recursive calls.
+We also exercised the counter and overlapping views of
+Section~\ref{sec:writes} through the WebAssembly live adapter. A callback
+that incremented its borrowed cell made the fallback read 6 after the
+first branch failed. Incrementing a private copy restored the fallback's
+5. Two queued increments on private outputs returned 6 each in both
+completion orders. With overlapping views the forward loop produced
+\((3,6)\) on shared storage and \((3,5)\) with a private destination.
+These probes test the consequences of the provider's access discipline.
+
+\subsection{Comparison of complete engines}
+
 Table~\ref{tab:results} gives representative measurements for \uvm{},
 \kvm{}, and \ktvm{} across four workload regimes. The benchmark revision
 predates the shared handle adapter. It uses the concrete compilation path, including
@@ -443,7 +766,8 @@ recorded separately. For each completed configuration it checks the first
 output against a reference value, using byte equality or decoded value
 equality. It then takes up to seven timings, checking each repeated
 result's length, and reports the median subject to a sampling budget.
-A sufficiently slow case can use its first measurement.
+A first call that exhausts the four-second sampling budget supplies
+the only measurement for that configuration.
 
 \begin{table}[ht]
 \centering
@@ -475,69 +799,111 @@ used \kvm{} on lists of length 200. The harness reports native child
 process peak RSS and WebAssembly linear-memory size. For \uvm{} these
 were 1.2--6.6\,MiB and 2.2--6.5\,MiB, respectively. The latter
 excludes memory used by the embedding process. These measurements
-compare complete engines on one host. The individual effects of representation, ownership, and dispatch
-remain open to ablation experiments.
+compare complete engines on one host. The failed configurations identify
+limits encountered under the stated budget. They supply no latency
+estimate for a completed run.
 
-The implementation and tests are in \texttt{uvm/} and
-\texttt{tests/test-uvm.mjs}. The comparison driver is
-\path{harness/experiments/uvm-compare.mjs}. Its \texttt{--append-k}
-option specifies the append fixture. The experiment used the \uvm{}
-implementation at revision \texttt{1d4530f}.
+\subsection{Isolating fusion and table lookup}
+\label{sec:fusion}
 
-\section{Outlook on foreign relations}
+We varied two compiler switches within \uvm{} to isolate the effect
+of changing the control structure of the adder in Section~\ref{sec:kernels}.
+The input and the K definition were identical across runs. With fusion
+disabled, the compiler emits a recursive component using the continuation
+dispatcher. With fusion enabled, an acyclic procedure invokes a packed
+kernel. Enabling tables adds one 8\,KiB transition table.
 
-The handles in Section~\ref{sec:polymorphic} let compiled K code carry
-values whose contents are unknown to it. The same separation suggests
-a foreign interface. A host could register a named opaque type such as
-$\mathsf{Image}$ and supply foreign relations with K contracts, such as
-$\mathsf{dimensions}:\mathsf{Image}\rightharpoonup
-\{\mathsf{width}:\mathsf{Nat},\,\mathsf{height}:\mathsf{Nat}\}$.
-K code could carry the foreign reference through ordinary products and
-unions. The implementation of \(\mathsf{dimensions}\), written in
-another language, could resolve the handle, inspect the image, and
-return ordinary K data.
-This extension would need rules for handle lifetime, conversion to
-portable \kwire{} data, and how foreign failures and effects interact
-with ordered choice.
+\begin{table}[ht]
+\centering
+\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+& \multicolumn{2}{c}{Median time (ms)} & \multicolumn{2}{c}{Events per call}\\
+\cmidrule(lr){2-3}\cmidrule(l){4-5}
+Generated code & Native & Wasm & Continuation pushes & Kernel calls\\
+\midrule
+Unfused procedures & 10.202 & 18.275 & 65,536 & 0\\
+Fused kernel, scalar steps & 0.584 & 0.791 & 0 & 1\\
+Fused kernel, table enabled & 0.524 & 0.614 & 0 & 1\\
+\bottomrule
+\end{tabular}
+\caption{Addition of two 65,536-bit operands. The event counts agreed
+on both targets. Times include the wire boundary.}
+\label{tab:fusion}
+\end{table}
 
-\subsection{Handles as live values}
-\label{sec:live-handles}
+Let \(b=2^{65535}\). The operands were \(b+\lfloor(b-1)/3\rfloor\)
+and \(b+\lfloor(b-1)/5\rfloor\), encoded least significant digit first.
+We used Node.js 22.23.4 on Linux AArch64, native Clang 23.1.6, and
+the bundled WebAssembly toolchain, both at \texttt{-O3}. For each
+target we rotated the starting configuration across rounds, warmed
+each configuration with three calls, and timed 21 further calls per
+configuration. Each measurement covered a call on a prebuilt frame,
+including validation and result transfer. Native execution used a
+persistent subprocess. WebAssembly ran inside Node.js. Outside the
+timer we compared every output frame byte for byte with the encoded
+arbitrary-precision sum and checked the live-object count at exit.
 
-The 64-bit value word could keep its four low-bit tags. A separate heap
-kind would identify a managed handle object, with a descriptor for its
-type and release operation. The referent could be a span in a retained
-input frame, a native object held by the embedding process, or an entry
-in a WebAssembly host table. The existing duplication and drop rules
-would govern the wrapper. Its last drop would release the referent
-according to the descriptor, including during cleanup of a failed branch.
-A handle exported beyond the call would need host-owned storage that
-survives the request arena.
+The largest reduction in Table~\ref{tab:fusion} came from replacing
+the recursive path with a packed loop. The table gave a smaller further
+reduction on each target. Fusion also changes allocation and data
+movement, so this experiment measures their combined effect. Its single
+operand pair exercises a long regular traversal. The earlier comparison
+includes short structural operations for which the register machine
+was competitive.
 
-A value-level entry point could let the adapter pass these handles
-directly through the kernel, avoiding the encoding and decoding of
-handle identifiers in the internal carrier. The adapter would still
-bind the input schema, recode inspected structure, and restore the
-result at the wire boundary. Products and variants that contain handles
-could use the structural representation. Bit-stream operations require
-a wire view under a concrete layout. The adapter could restore a
-wire-backed handle as before. A foreign object would need an explicit
-conversion to K data before it could appear in a portable frame.
-Appendix~\ref{app:accelerators} develops this design for an accelerated
-image pipeline. Appendix~\ref{app:substitution} considers a second use
-of the foreign interface, selecting a hardware implementation of a
-relation already defined in K.
+\subsection{Reproduction}
+
+The sources are in the \href{https://github.com/fraczak/k}{K repository}.
+The engine comparison used revision \texttt{1d4530f} and
+\path{harness/experiments/uvm-compare.mjs}. The driver's
+\verb|--append-k| argument takes the two definitions of \texttt{append}
+and \texttt{reverse} reproduced in \path{tests/test-uvm.mjs}.
+For Table~\ref{tab:fusion} we used revision \texttt{1604944}, the
+driver's operand construction, and \texttt{lsb\_add} from
+\path{ktvm/fixtures/integer-streaming.k}. We passed the closed input
+schema to \texttt{compileUVMTarget} with
+\((\mathtt{fuse},\mathtt{tables})\) set successively to
+\((0,0),(1,0),(1,1)\), where 1 denotes true. The runtime exposes
+the two event counts as \texttt{contPushes} and \texttt{kernelCalls}.
+
+Run \verb|node harness/experiments/uvm-fusion.mjs| from the repository
+root to repeat the comparison and check the \texttt{keep\_sum} listing
+on both targets using the sources accompanying this paper.
+The model is in \path{formal/UVM.lean}. The binding proposal and the
+hosted tests are in \path{DOCS/FOREIGN_RELATIONS_DESIGN.md} and
+\path{tests/test-uvm-*.mjs}.
+
+\section{Conclusion}
+
+In the opening example, a structural procedure can locate the operands,
+keep a reference to the untouched subtree, and pass the digits to a
+packed kernel. This division of work suits a general-purpose processor
+when a kernel can do enough work to repay any conversion at its boundary.
+The price is a complete result at each synchronous return and, for some
+inputs, a scan or a temporary copy. The adder shows how much control
+and allocation a regular traversal can eliminate. Append-based reversal
+shows the complementary limit. Reusing storage and bounding host stack
+depth still leave the algorithm's quadratic work.
+
+The foreign interface extends the sharing rule from the opening
+example. The runtime may change a
+value's representation and location, but each observer must see the
+version required by the K program. The proposed context identifies
+the operation and its failure behavior. A provider's write set tells
+the compiler where to establish exclusive access or preserve a copy.
+This lets a destructive routine participate in an ordinary K product
+while keeping the input available for ordered choice.
 
 \appendix
 \section{Device-resident images and accelerator-backed relations}
 \label{app:accelerators}
 
-This appendix proposes an embedding interface for images. The aim is to
-let K express composition, selection, and failure while image-specific
-hardware processes the pixels. An embedding could wrap an image supplied
-by a decoder, a camera, or a device API as a managed live value
-(Section~\ref{sec:live-handles}). Compiled K code would pass and select
-the handle. A registered foreign relation would submit the operation to
-the device that can access the image.
+An image illustrates the required binding of Section~\ref{sec:context}.
+A decoder, camera, or device can supply a resource. K selects and
+composes operations on this resource through a typed handle. The
+provider interprets its storage and submits work. The practical question
+is where pixels must cross the boundary between host and device.
 
 \subsection{Image contracts and physical storage}
 
@@ -564,21 +930,17 @@ Device image & A managed texture, buffer, or imported resource. Foreign
 \end{tabularx}
 \end{center}
 
-The handle's descriptor would identify the format, extent, color encoding
-and alpha convention, device and context, permitted uses, and owner. It
-would also carry the provider's resource reference and any readiness
-dependency. An operation such as \(\mathsf{dimensions}\) can return
-ordinary K metadata from that descriptor. The runtime would check type,
-context, and access at each foreign operation. Host imports would
-create references scoped to the embedding session. K could share an
-image through a product or variant while keeping its storage private
-to the provider. In the notation below, \(\mathsf{Image}(p,\ell)\)
-denotes an opaque image with pixel format \(p\) and locality \(\ell\).
-Dimensions remain checked descriptor fields.
+The image contract specifies format, extent, color encoding, alpha
+convention, permitted uses, and ownership. A device provider also
+tracks the device, context, and readiness dependency. An operation
+such as \(\mathsf{dimensions}\) reads only the descriptor. A pixel
+transform must check that it can access the samples. In the notation
+below, \(\mathsf{Image}(p,\ell)\) denotes an opaque image with pixel
+format \(p\) and locality \(\ell\).
 
 For a linear \texttt{RGBA8} buffer with positive width \(w\) and height
 \(h\), base byte offset \(o\), row stride \(s\), and buffer length
-\(B\), an importer would check
+\(B\), an importer checks
 \[
   s \geq 4w, \qquad o+(h-1)s+4w \leq B.
 \]
@@ -586,8 +948,8 @@ The offsets are nonnegative and the importer evaluates these bounds with
 checked arithmetic. The formula permits row padding. For a multiplane
 image, each plane needs its own bounds and subsampled extent. For a tiled
 device image, the provider validates the layout. An external producer
-would grant read access for the lifetime of the imported image or the
-importer would copy it into a stable buffer.
+must guarantee a stable view while the image is live or allow the
+importer to take a coherent snapshot.
 
 \subsection{A thumbnail pipeline}
 
@@ -612,12 +974,11 @@ one accelerator context.
       \mathsf{PNGBytes}.
 \end{aligned}
 \]
-Each arrow denotes a proposed foreign relation. An embedding can resolve
-these relations to native calls or to a host dispatch interface for
-WebAssembly. The compiler would retain each foreign call as a typed
-operation on live values. The provider would select an implementation
-whose device and format capabilities meet that operation's contract.
-A CPU fallback, if supplied, would implement the same pixel semantics.
+The arrows denote operations of the example, written here with short
+mathematical labels. The context resolves the corresponding K references
+by canonical name. Keeping the intermediate resident requires a common
+device context, compatible pixel contracts, and a way to express the
+dependency of the grayscale operation on the resize.
 For instance, a WebGPU backend can enqueue buffer-to-texture copies,
 compute work, and texture-to-buffer readback on a device queue
 \cite{webgpu}. The two transforms can execute in sequence on that queue
@@ -663,72 +1024,64 @@ also depends on completion. Dropping the last K reference can release
 the wrapper immediately. The provider recycles the backing resource
 after its last in-flight use completes.
 
-A first interface can expose immutable image views and have transforms
-allocate fresh outputs. Reusing storage for an in-place transform would
-require proving that K references, external aliases, and already submitted
-commands cannot observe the write. A single K reference count covers only
-the first of these conditions. Imported resources need a provider-specific
-ownership and synchronization contract. For example, Linux DMA-BUF can
+The CPU provider snapshots the imported pixels and allocates fresh
+outputs for both transforms. Each has \(W=\varnothing\). A provider
+that writes the grayscale result into its input allocation must
+satisfy the conditions of Section~\ref{sec:writes}, including the
+lifetime of queued reads. For example, Linux DMA-BUF can
 share pixel buffer allocations between subsystems. A consumer needs a
 compatible format, memory layout, and per-plane offsets and strides
 \cite{dmabufpixels}. Fences can convey when asynchronous access has
 finished \cite{dmabuffences}. An import path may still require a copy or
 layout conversion depending on the two devices' capabilities.
 
-K's ordered choice needs a failure boundary. A relation can reject a
-malformed image or an out-of-range crop before submitting a command.
-A data-dependent predicate evaluated by a device must report its answer
-before K chooses the next alternative. A transform with a validated
-domain can return a pending image. An embedding that returns the live
-image also exposes its readiness and error status. A portable result
-waits for the images it materializes. Device loss at either boundary is
-an execution error. In a failing branch the runtime can discard pending
-pure results and defer resource release until the work finishes.
-External effects such as displaying a frame or writing a file need an
-explicit commitment point outside speculative evaluation.
+The host can return a pending image when the transform's success is
+already decided. A predicate whose answer determines an ordered choice
+must instead suspend the evaluation. A declared suspending call returns
+a ticket for this instance. Resuming or cancelling consumes the ticket
+once. Cancellation abandons the continuation and releases its request
+leases. A queued job retains its own references until completion or
+confirmed safe cancellation. An event arriving after cancellation can
+therefore release device storage without resuming the branch. Device
+loss is an execution error.
 
-\subsection{A prototype and its checks}
+\subsection{Checks and scope of the experiment}
 
-A first prototype would use the same image contracts with a CPU reference
-backend and one device backend. The CPU backend would establish the
-expected samples, including rounding, dimensions, and row padding. Tests
-would check invalid descriptors, an aliased input used by two consumers,
-drops before completion, and a failed alternative with work still in
-flight. A device test should compare the read-back bytes under the same
-contract and verify that backing allocations are released after the last
-completion, including when the image handle is discarded.
+The CPU test starts with two rows of four opaque pixels. The first
+contains black followed by three reds. The second contains green, blue,
+and two reds. The left block averages to \((64,64,64)\) and the right
+block stays red. The expected grayscale bytes are 64 and 54. The test
+uses a four-byte offset and a 20-byte stride, checks the exact output
+after PNG encoding and decoding, and rejects an undersized buffer.
+Native and WebAssembly tests with a mock device check dependency order
+and release, including cancellation and stale completion tickets.
 
-The performance experiment would compare a pipeline that reads back the
-intermediate after each stage with one that keeps it on the device. It
-would record bytes transferred, peak live device memory, and latency
-through final completion. Decode, upload, execution, readback, and encode
-should be timed separately, with compilation or pipeline setup reported
-separately from steady-state calls. This would show when composing over
-handles avoids transfers and when the cost of getting pixels onto or off
-the accelerator dominates.
+An exploratory WebGPU run used the SwiftShader software adapter. For
+the \(3840\times2160\) case, median completion times over five runs
+were 74.0\,ms for a single host pipeline, 78.4\,ms for K coordinating
+live handles, and 85.0\,ms with intermediate readback and upload.
+The two resident paths avoided the extra 16,588,800 logical bytes
+calculated above. The experiment checks the transfer accounting and
+control paths on software. Physical transfer volume and latency on a
+discrete accelerator remain open measurements.
 
 \section{Hash-indexed implementations of K relations}
 \label{app:substitution}
 
-A foreign interface can also accelerate a relation whose semantics are
-fully defined in K. The K body supplies the reference behavior and a
-portable implementation. An embedding can load a table that associates
-the canonical hash of such a relation with implementations provided by
-the compiler, a native library, or a device. This lets the same K
-definition use a machine instruction on one target and its compiled
-body on another.
+The optional binding in Section~\ref{sec:context} has a built-in
+reference implementation. A machine instruction can replace a K
+calculation on the inputs for which the provider establishes
+equivalence. The operand guard and the result contract are both
+essential in the following example.
 
 \subsection{Registration and equivalence}
 
-K libraries already associate local aliases with canonical relation
-hashes. A table row would specify the reference hash, the accepted input
-and output patterns, the target and required capabilities, and a
-provider entry point with its calling convention and version. It could
-also supply a guard for a restricted domain. Two aliases that resolve
-to the same hash can use the same row. A change that yields a new hash
-requires a separate registration. The pattern and calling-convention
-checks let a provider cover a particular concrete specialization of a
-polymorphic relation.
+A compiled slot identifies the original canonical relation and its
+specialized input and output layouts. Aliases of one definition select
+the same relation. Clones at different layouts can require different
+slots. The loader checks the target, capabilities, interface version,
+and calling convention. An optional guard restricts the provider's
+domain further.
 
 Write \(F_h\) for the K relation identified by hash \(h\), \(P\) for
 the provider in a compatible environment, and \(G\) for its domain
@@ -745,61 +1098,96 @@ compiled K body if no compatible row applies or the guard declines the
 input. A result of ordinary failure from an accepted call propagates as
 K failure.
 
-\subsection{Selection during compilation and execution}
+\subsection{The cost of preserving a call}
 
-At compilation, resolve each eligible call to its canonical relation
-hash before inlining removes the call boundary. Match the table against
-the specialized input and output patterns and the target. For a fixed
-target the compiler could lower a matched call to a machine instruction
-or a statically linked routine. If the call site's constraints imply the
-provider guard, the compiler can discharge it at compile time. A portable
-artifact could reserve a dispatch slot carrying the hash, contract, and
-ABI version alongside the compiled K path, even when the build host has
-no such provider. At load time the host fills compatible slots from its
-table and leaves the K path available. A guard on actual operands can
-then select the provider at the call site.
+The compiler records the canonical hash before specialization. For
+selected calls the prototype preserves a dispatch point through
+simplification and retains the specialized body for fallback. The host
+matches providers at instantiation. Dispatch serializes the argument
+to a closed frame and validates the returned frame before exposing its
+value. Even when a guard declines, preparing the call can cost time.
+In the present compiler, if any provider slot matches, the module
+takes a restricted simplification path that preserves the selected
+procedures and bypasses the usual kernel fusion and table passes.
+Even an instance with an empty registry runs this version of the code.
 
-An artifact with a provider linked or inlined into its code would record
-that provider's identity and version in the build metadata and cache
-key. A late-bound slot would record its requirements, with the selected
-provider recorded by the embedding. The canonical K relation hash would
-remain the same in both cases. Provider selection changes how the
-relation executes. The original contract and body remain the reference
-for type checking and verification.
+A fixed-target compiler could link a routine or emit a direct instruction
+with the same guard. Eliminating the fallback requires establishing the
+guard for every input reaching that site. Linking a provider into the
+same process still incurs the frame conversion if the call continues to
+use the runtime registry.
 
-\subsection{Example: binary64 multiplication}
+\subsection{Guarded binary64 multiplication}
 
-In \path{Examples/ieee-arithmetics.k}, the public name \texttt{mul}
-refers to \verb|float64_mul|. On two binary64 operands it returns a
-product with a \texttt{result} field and a \texttt{flags} tag. In
-particular, multiplying infinity by zero produces the library's
-canonical quiet NaN and the \texttt{invalid} tag. An alternative for
-that relation would have to produce the whole bundle. A provider for
-the separately defined result-only relation \verb|mul_float64| would
-register under that relation's hash.
+In \path{Examples/ieee-arithmetics.k}, the alias \texttt{mul} denotes
+a relation returning a product of \texttt{result} and \texttt{flags}.
+The following full K names identify the example at revision
+\texttt{1604944}. Both patterns are closed.
+\begin{center}
+\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+Object & Canonical name \\
+\midrule
+Relation & \texttt{@BMicaFUgqZLmiuc655ANQXqQpQ9zdHV9ZEcCuEqZmb2Y}\\
+Operand pair & \texttt{@Cb5NpApgahqchp8DHpbwq3bfwUvJTfZhsFeCUNuqvmAt}\\
+Result and flags & \texttt{@hYExEfav5Q54ucFzK34XYfTCMjdhTfc53TqAn83qgpk8}\\
+\bottomrule
+\end{tabular}
+\end{center}
 
-A provider can extract the sign, exponent, and fraction under the K
-schema, assemble the two binary64 words, and use native floating-point
-multiplication or WebAssembly \texttt{f64.mul} on a verified domain.
-It then reconstructs K values from the result bits. The numeric
-instruction supplies a floating-point result. The provider must also
-implement the library's flag policy and any required normalization. For
-example, the WebAssembly core numeric rules can permit multiple NaN bit
-patterns as arithmetic results~\cite{wasmnum}. A provider could use a
-guarded fast path for exactly representable products within the normal
-range and send other inputs to the K body. Extending the guard requires
-checking the reference rounding, signed zeros, subnormals, overflow,
-and NaN behavior on the added domain.
+Write \(E_x,E_y\) for the biased exponents and \(m_x,m_y\) for the
+52-bit fraction fields. The provider accepts exactly the following
+operand pairs on a supported binary64 target.
+\[
+ m_x=m_y=0,\qquad
+ 1\leq E_x,E_y\leq2046,\qquad
+ 1\leq E_x+E_y-1023\leq2046 .
+\]
+Both operands are signed normal powers of two with an exactly
+representable normal product. In the K body each extended significand
+is \(2^{55}\). Their product \(2^{110}\) fits in the 112-bit
+accumulator. Normalization shifts it right by 55, leaving the guard,
+round, and sticky bits zero. Exponent arithmetic computes the biased
+result modulo 2048. The guard puts the mathematical result in range,
+so the residue equals that result even if the intermediate addition
+loses a carry. The sign is the exclusive-or of the input signs. The
+fraction is zero and the flag is \texttt{none}. A native binary64
+multiply or WebAssembly \texttt{f64.mul} gives the same bits on this
+domain~\cite{wasmnum}.
 
-A prototype could check raw result bits and exception tags against the
-K evaluator, with cases for boundary exponents, ties in rounding,
-signed zeros, infinities, and distinct NaN inputs. It should exercise
-both dispatch paths, including loading the same artifact without any
-provider. Runtime measurements should include the cost of dispatch and
-representation conversion. A single hardware instruction and an
-offloaded operation over a batch have different costs at that boundary.
-A K-defined batch operation could have its own registered provider, with
-the equivalence obligation covering the whole batch contract.
+The guard matters outside this domain. For \(2^{-1022}\times 0.5\)
+the referenced K definition returns zero with flag \texttt{none}.
+A binary64 multiply with gradual underflow returns \(2^{-1023}\).
+The provider declines and the compiled K body determines the result.
+Similarly, extending the domain to NaNs would require matching the
+library's particular encoding and flag policy.
+
+The experiment in \path{harness/experiments/uvm-guarded-ieee.mjs}
+checks four accepted pairs and six declines against the K evaluator
+on both targets. It also runs the same artifacts with an empty registry
+and with a provider keyed to the result-only projection. The test
+compares full frames and counts accepted calls and fallbacks.
+
+In \path{lib/ieee.k}, the fields \texttt{0\_sign}, \texttt{1\_exp11},
+and \texttt{2\_fraction} occur in that order on the wire. The bit
+labels within the last two fields run from \texttt{00} to \texttt{10}
+and from \texttt{00} to \texttt{51}, respectively, most significant
+bit first. The native adapter can therefore read a contiguous 64-bit
+word at the payload offset, even if the header ends inside a byte.
+The WebAssembly adapter decodes and re-encodes values in
+JavaScript around a separate multiplication module. These are distinct
+costs at the call boundary even though the arithmetic is the same.
+
+On the AArch64 host of Section~\ref{sec:fusion}, we timed five batches of
+32 calls on the four admitted inputs. The medians per call with the
+provider and with an empty registry were \(1.11\,\mu\mathrm{s}\) and
+\(5.09\,\mathrm{ms}\), respectively, for native C at \texttt{-O2}.
+For WebAssembly at \texttt{-O3} the corresponding times were
+\(2.62\,\mathrm{ms}\) and \(8.33\,\mathrm{ms}\). The baseline in each
+pair includes dispatch through the same hosted artifact. The native
+harness calls the embedding interface in process. The comparison
+measures the complete path on inputs that always pass the guard.
 
 \begin{thebibliography}{9}
 \bibitem{klanguage}

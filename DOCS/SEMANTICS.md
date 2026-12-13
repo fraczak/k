@@ -19,7 +19,7 @@ for divergence and target limits.
 ## Mechanically checked results
 
 The [Lean development](../formal/UVM.lean) models a value-level fragment
-of K and an abstract version of UVM's continuation lowering. It covers
+of K and an abstract version of uVM's continuation lowering. It covers
 identity, unit, failure, wrapping and matching a tag, field projection,
 composition, strict product construction, and ordered choice. Calls are
 parameters supplying a result, a failure, or a stop.
@@ -43,18 +43,18 @@ In the C emitter, the path through these operations uses success slots,
 failure labels, saved branch inputs, and continuation or speculation
 frames. The proof models the value-level effect of those paths.
 
-The same Lean file checks the bit-level layout for the UVM runtime.
+The same Lean file checks the bit-level layout for the uVM runtime.
 The input size guard keeps wire bit positions strictly below the lazy
 trusted-mode sentinel `0x7fffffff`, and packing and unpacking recover
 both span endpoints. An immediate recovers its length and retains only
 the declared high bits for lengths up to 56. The reference-count test
 selects exactly the nonzero words with the heap or packed-slice tag.
 
-Run the proof with Lean 4.19.0. The release includes the CaDiCaL
-solver used by `bv_decide` for the fixed-width statements.
+Run the proof with Lean 4.19.0. Put the toolchain's `bin` directory
+on `PATH` so `bv_decide` can find CaDiCaL for the fixed-width statements.
 
 ```sh
-lean formal/UVM.lean
+PATH="$(lean --print-prefix)/bin:$PATH" lean formal/UVM.lean
 ```
 
 The file prints the axioms used by each final theorem. The bit-vector
@@ -65,19 +65,22 @@ checks use Lean's native reduction to verify the solver certificates.
 | Check | Coverage |
 | --- | --- |
 | [Conformance fixtures](../conformance/) | Success results through source, objects, kTVM, and the backend paths that consume these fixtures |
-| [UVM suite](../tests/test-uvm.mjs) | Generated native and Wasm results, binary wire validation, reference-count cleanup, recursion, and standalone exit codes |
+| [uVM suite](../tests/test-uvm.mjs) | Generated native and Wasm results, binary wire validation, reference-count cleanup, recursion, and standalone exit codes |
+| [Polymorphic boundaries](../tests/test-polymorphic-boundary.mjs) | Frame equality, schema errors, missing fields, and CLI loading across three engines and two targets |
+| [Wire providers](../tests/test-uvm-wire-providers.mjs) | Optional substitution, fallback, failure propagation, and provider output checks |
+| [Live resources](../tests/test-uvm-live.mjs) and [queued work](../tests/test-uvm-live-device.mjs) | Required imports, ownership, suspension, cancellation, and simulated device loss |
 | [kTVM validator](../ktvm/validator.mjs) | Structural checks and symbolic checks of eligible lookup tables against their reference kernels |
 | [Standalone integration](../tests/integration.sh) | All three engine CLIs and both targets over binary wire frames |
 | [Documentation examples](../tests/test-doc-examples.mjs) | Expected outputs from the quickstart, compiler guide, and selected language and codec examples |
 
-The UVM suite checks every value of a four-value closed input schema for
+The uVM suite checks every value of a four-value closed input schema for
 a program with an overlapping choice, a branch that fails after a
 successful product field, and a total failure. For each input it
 compares both generated targets with the K evaluator and checks the
 exact bytes under the stipulated output schema. This establishes the
 tested program's finite cases under the tools and runtimes used.
 
-The input fast path in UVM matches only the compiled header. Other
+The input fast path in uVM matches only the compiled header. Other
 headers go through structural comparison before their payload is
 interpreted. The comparison checks node kinds, field and tag order, and
 related successor nodes. An open wire witness can share the compiled
@@ -89,12 +92,18 @@ checks still run, while payload well-formedness is assumed from the
 upstream producer so uninspected subtrees need not be scanned upfront; see
 [wire ingress validation](../codecs/WIRE_FORMAT.md#ingress-validation-safe-and-trusted-modes).
 
+The tests exercise the embedding interfaces. The proposed external
+context, foreign declaration hashes, failure policies and write-set
+checks in the [binding design](FOREIGN_RELATIONS_DESIGN.md) still need
+compiler and loader support. The Lean model uses abstract call outcomes.
+It does not verify a provider, its aliasing behavior or device completion.
+
 ## Remaining proof obligations
 
 A whole-compiler proof needs a verified link from the current K
 evaluator and envelope rules to KIR, from KIR through specialization
 and optimization to the engine program, and from that program to the
-actual generated code. For UVM, the final link includes aliasing and
+actual generated code. For uVM, the final link includes aliasing and
 reference counts, schema-directed bit operations, rollback cleanup,
 recursive control modes, and the native and WebAssembly toolchain
 assumptions. kVM and kTVM have their own instruction, scheduler, and
@@ -102,6 +111,7 @@ target-lowering obligations.
 
 The [kTVM paper](../paper/k-transducer-compiler.tex) proves the
 local splice invariant and describes the operational model. The
-[UVM draft](../paper/uvm.tex) describes the implemented execution
-strategies. The current merge evidence consists of local theorems,
+[uVM paper](../paper/uvm.tex) describes the implemented execution
+strategies and the proposed foreign binding and resource write contracts.
+The current verification evidence consists of local theorems,
 structural checks, and execution checks on selected compiled programs.

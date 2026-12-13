@@ -47,8 +47,11 @@ Use inline K source, a `.k` file, or a compiled `.ko` object. Use
 pass `-` or omit the source while specifying `-o`.
 
 All three compilers accept `--input-pattern` to specialize against a JSON
-pattern property list or a file containing one. kTVM and UVM use a closed
-entry contract as the default input schema, as in `?{}` above.
+pattern property list or a file containing one. For kTVM and uVM,
+a closed entry contract such as `?{}` supplies the default input
+layout. If the contract is open, the native compiler needs an explicit
+closed input layout or `--polymorphic`. Wasm builds can select the
+adapter automatically.
 
 ```sh
 node uvm/bin/uvm-compile.mjs --target=wasm \
@@ -57,11 +60,13 @@ node uvm/bin/uvm-compile.mjs --target=wasm \
 
 ## Reuse a compiled relation across input schemas
 
-The `k` command uses the polymorphic UVM adapter for open envelopes and
-polymorphic relations. Concrete specialization remains available when the
-input envelope is closed.
+The [`k` command](FILE_FORMATS.md#how-k-selects-an-engine) chooses a
+path when it sees the input frame. For a standalone artifact, choose
+at build time. Use `--input-pattern` for concrete specialization or
+`--polymorphic` for the shared adapter. The compiler rejects combining
+the two options and rejects `--polymorphic` on `.kvm` input.
 
-The Wasm compilers for kVM, kTVM, and UVM can compile a closed kernel over
+The Wasm compilers for kVM, kTVM, and uVM can compile a closed kernel over
 handles and embed the original polymorphic contract in the module.
 `k-wasm-run` loads the contract and adapts each input frame. Compilation
 can select this path from an open entry contract. Pass `--polymorphic`
@@ -88,20 +93,17 @@ an open product. A projection of a missing field in an open product can
 fail inside the compiled relation, leaving an ordered alternative available.
 Schema checking still uses the original relation contract.
 A closed input schema that omits a required field
-is a schema error. When the carrier would change a concrete code guard,
-the compiler uses the earlier carrier, which requires listed fields.
+is a schema error. If adding a presence bit would change a concrete code guard, the
+compiler selects a carrier that requires the listed fields to be present.
 
-The native builds use Clang. UVM Wasm uses the bundled WebAssembly compiler
-on every platform.
+Native builds use Clang. uVM Wasm uses the bundled compiler.
 kVM and kTVM use WABT for their Wasm builds.
 
 ## Safe and trusted wire ingress
 
-All standalone native executables, `k-wasm-run`, `k-native-run`, and `k`
-validate incoming `k-wire` payloads in `safe` mode by default. When piping K
-programs or codecs together (`P_1 | P_2`), pass `--trusted` to skip redundant
-upfront payload scanning on the downstream stage while still checking `EOF`
-and verifying the leading `pattern[]` header against the compiled contract:
+The runners default to full validation. When the producer guarantees
+well-formed frames, the consumer can skip redundant checks with
+`--trusted`. It still rejects empty input and checks the header.
 
 ```text
 set -o pipefail
@@ -115,6 +117,14 @@ invocation-time ingress policy. See
 [wire ingress validation](../codecs/WIRE_FORMAT.md#ingress-validation-safe-and-trusted-modes)
 for the exact boundary guarantees and per-engine behavior.
 
+## Embedding interfaces
+
+The following APIs describe what the branch implements. The
+[external K binding context and resource write sets](FOREIGN_RELATIONS_DESIGN.md#external-binding-context)
+are proposed extensions. Today the embedding supplies the bindings
+directly. Providers must preserve input values for sibling fields and
+for alternatives resumed after a failure.
+
 ## Host a closed relation with optional providers
 
 The uVM embedding API can substitute a provider for a K-defined relation at an
@@ -122,12 +132,14 @@ exact closed wire contract. Pass its canonical hash in `wireProviderHashes` to
 `compileUVMWasm` or `generateUVMC`. The resulting manifest gives each slot's hash,
 input and output layouts, ABI version, and calling convention.
 
-For Wasm, call `instantiateUVMWasm(wasmBytes, { providers, capabilities })`. Each
+For Wasm, import `compileUVMWasm` from `@fraczak/k/uvm/index.mjs` and
+`instantiateUVMWasm` from `@fraczak/k/uvm/wasm.mjs`. Pass the compiled
+bytes to `instantiateUVMWasm(wasmBytes, { providers, capabilities })`. Each
 provider row supplies the slot's `hash`, `input`, and `output`, plus an implementation
-`id`, `version`, `target: "wasm"`, `abiVersion`, `callingConvention`, and an
+`id`, `version`, `target: "wasm"`, `abiVersion: 1`,
+`callingConvention: "borrowed-wire"`, and an
 `invoke(inputWire, slot)` callback. A callback can return `{ status: "OK", wire }`,
-`{ status: "FAILED" }`, or `{ status: "DECLINED" }`. Its optional Boolean `guard`
-receives the same arguments. A decline tries the next matching row and finally
+`{ status: "FAILED" }`, or `{ status: "DECLINED" }`. An optional `guard(inputWire, slot)` callback returns a Boolean. A decline tries the next matching row and finally
 the K body. Ordinary failure from an accepted row follows the enclosing K relation's
 failure continuation. Faults and invalid results raise an embedding error.
 
@@ -158,24 +170,47 @@ inside a closed property list. Products and variants use the usual K field
 and tag layouts. A successful result owns its returned references, and the
 embedding releases each when it is finished with it.
 
+For example, the K product below keeps an 8-by-4 white image and
+builds a 4-by-2 grayscale thumbnail. The host supplies the operations.
+The two fields refer to separate images, both owned by the caller
+after a successful return.
+
 ```js
 import { compileUVMLiveWasm, instantiateUVMLiveWasm } from "@fraczak/k/uvm/index.mjs";
+import {
+  CPU_IMAGE_TYPE, CPU_IMAGE_IMPORTS, cpuImageBindings, importCPUImage
+} from "@fraczak/k/uvm/cpu-images.mjs";
 
-const type = "example/Image@1";
 const { wasmBytes } = await compileUVMLiveWasm(
-  "{ () first, () second } .first", [["opaque", type]]
+  "{ () original, half gray thumbnail }",
+  [["opaque", CPU_IMAGE_TYPE]],
+  { imports: CPU_IMAGE_IMPORTS }
 );
-const vm = await instantiateUVMLiveWasm(wasmBytes);
-const image = vm.session.adopt(type, { width: 4, height: 2 });
-const result = vm.execute(image);
-vm.session.release(image);
-console.log(vm.session.borrow(result.value, type).width); // 4
-vm.session.release(result.value);
-vm.close();
+const vm = await instantiateUVMLiveWasm(wasmBytes, { bindings: cpuImageBindings() });
+const pixels = new Uint8Array(8 * 4 * 4).fill(255);
+const image = importCPUImage(pixels, { width: 8, height: 4 });
+const input = vm.session.adopt(CPU_IMAGE_TYPE, image);
+try {
+  const result = vm.execute(input);
+  if (result.status !== "OK") throw new Error(result.status);
+  const { original, thumbnail } = result.value.product;
+  try {
+    const full = vm.session.borrow(original, CPU_IMAGE_TYPE);
+    const small = vm.session.borrow(thumbnail, CPU_IMAGE_TYPE);
+    console.log(full.width, small.width, small.format); // 8 4 Gray8
+  } finally {
+    vm.session.release(original);
+    vm.session.release(thumbnail);
+  }
+} finally {
+  vm.session.release(input);
+  vm.close();
+}
 ```
 
 Declare a required operation in the compiler's `imports` option with an
-`id`, `input`, and `output`. Provide a matching Wasm binding with
+`id`, `input`, and `output`. At instantiation, supply exactly one compatible
+entry in `bindings` with the same ID, layouts and suspension flag,
 `abiVersion: 1` and `invoke(value, host)`. Its argument references are valid
 for the call. The host can borrow their resources with `host.borrow`, adopt
 fresh result resources with `host.adopt`, or take an independent reference
@@ -222,12 +257,24 @@ live carrier and attaches the polymorphic contract. Open it with
 opaque payloads as leases on the input frame, and restores the output under its
 bound schema (skipping upfront opaque-span and padding scans when `trusted` is
 `true`).
-The direct compile path currently handles structural carriers. The framed
-path also supports relations that need compiled wire operations.
+The direct Wasm adapter handles structural carriers and rejects foreign
+imports. It keeps its span handles private to the request. The framed
+adapter supports native and Wasm targets, including relations that need
+compiled wire operations.
 
-The CPU provider exposes `half` and `gray` through
-`@fraczak/k/uvm/cpu-images.mjs`. In Node, the companion
-`@fraczak/k/uvm/cpu-png.mjs` module exposes `decodePNG` and `encodePNG` with
-portable K byte lists at the image boundary. It accepts noninterlaced
-8-bit grayscale and fully opaque RGBA images with the sRGB convention.
-An invalid PNG gives ordinary K failure. [PNG specification](https://www.w3.org/TR/png-3/)
+### CPU images and PNG
+
+[`uvm/cpu-images.mjs`](../uvm/cpu-images.mjs) exports
+`CPU_IMAGE_IMPORTS` and `cpuImageBindings()` for the `half` and `gray`
+relations. Importing a pixel buffer takes a snapshot. Both transforms
+require opaque sRGB RGBA8 input and allocate fresh outputs. Halving
+requires at least two pixels on each axis and discards an unpaired
+last row or column. Grayscale produces Gray8.
+
+In Node, [`uvm/cpu-png.mjs`](../uvm/cpu-png.mjs) exports `CPU_PNG_IMPORTS`
+and `cpuPNGBindings()` for `decodePNG` and `encodePNG` over K byte lists.
+The decoder accepts noninterlaced 8-bit grayscale and opaque RGBA with
+the sRGB convention. The binding translates a `UVMPngError` into ordinary
+failure. The JavaScript helpers `decodeCPUImagePNG` and `encodeCPUImagePNG`
+operate on host data directly. See the [image tests](../tests/test-uvm-cpu-images.mjs)
+for a complete pipeline.

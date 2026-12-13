@@ -13,13 +13,30 @@ Run the examples below from the repository root after `npm install`.
 | `.klib` | Compiled definitions with no main relation | `k-compile`, `:klib`, `--lib`, `:load` |
 | `.kvm` | JSON kVM artifact: polymorphic `KVM-P` template or specialized `KVM` program | `k-compile`, specialization API, backends |
 | `.ktvm` / `.ktvmp` | Textual DSL or JSON kTVM module (`format: "k-tvm"`, version 1) | JavaScript API (`ktvm/`) |
-| `.wasm` | WebAssembly module with k runner metadata | `k-wasm-compile`, `k-wasm-run` |
+| `.wasm` | A kVM, kTVM, or uVM module with runner metadata | Engine compilers with `--target=wasm`, `k-wasm-compile`, `k-wasm-run` |
+| Native executable | A compiled program with a wire entry | Engine compilers, `k-llvm-build` |
+| `.kpoly.json` | Polymorphic contract paired with a native kernel by executable hash | Engine compilers with `--polymorphic`, `k-native-run` |
 
 A source file executed directly needs a terminal expression. A library can
 contain definitions only. Definitions alone are also valid REPL input.
 
 The [binary wire stream](../codecs/WIRE_FORMAT.md) carrying an input or output
 value is separate from these program artifacts.
+
+## Object commands
+
+| Installed command | Module from the repository root | Purpose |
+| --- | --- | --- |
+| `k-compile` | `objects/compile.mjs` | Produce a `.ko`, `.klib` or `.kvm` file |
+| `k-inspect-object` | `objects/inspect.mjs` | Summarize an object or library, or export KIR-P with `--kir` |
+| `k-validate-object` | `objects/validate.mjs` | Validate an object or library. Use `--kir` to validate a KIR-P export |
+| `k-decompile` | `objects/decompile.mjs` | Render an object or library as K source |
+| `k-extract-aliases` | `objects/extract-aliases.mjs` | Recover alias definitions as K source |
+| `k-kir` | `kir.mjs` | Export [KIR-P](KIR_V1.md) from an object or library, optionally retyping a relation |
+
+The examples show how to [compile an executable](#compile-an-executable),
+[link a library](#compile-and-link-a-library) and
+[inspect, validate and decompile](#inspect-and-decompile) the resulting files.
 
 ## Run source or an object
 
@@ -40,6 +57,24 @@ program or codec (see
 [safe and trusted modes](../codecs/WIRE_FORMAT.md#ingress-validation-safe-and-trusted-modes)).
 
 The [textual-value guide](TEXTUAL_VALUES.md) explains `k-parse` and `k-print`.
+
+### How `k` selects an engine
+
+`k` defaults to `uvm-wasm`. The other choices are `--engine=uvm-native`
+and `--engine=js-interpreter`. The latter runs the reference evaluator
+directly. Both uVM targets follow the same selection rules.
+
+1. If the input envelope or relation contract is open, try the
+   [polymorphic adapter](STANDALONE.md#reuse-a-compiled-relation-across-input-schemas).
+   An ordinary failure here ends evaluation.
+2. If that path is unsupported, a closed input can still use concrete
+   specialization. For an open input, the default command falls back to
+   JavaScript. Explicit uVM selection reports the error.
+3. When both sides are closed, go straight to concrete specialization.
+   After ordinary failure of a concrete kernel, the default command
+   retries with JavaScript. An explicit uVM selection reports failure.
+
+See the [REPL guide](REPL.md#engines-and-output) for interactive behavior.
 
 ## Compile an executable
 
@@ -75,66 +110,48 @@ node objects/compile.mjs lib/integer.k /tmp/integer.klib
 node objects/compile.mjs --format klib lib/integer.k /tmp/integer.klib
 ```
 
-Only one `--lib` is accepted on the command line by current CLI tools. Chained
-libraries carry forward definitions from their predecessors, so compiling a
-series of libraries extends the environment cumulatively.
+### Library names and scope
 
-### Source dependency comments
+`k` and `k-compile` accept one `--lib` argument, either a source library
+(`.k`) or compiled definitions (`.klib`). Build a chain of libraries to
+carry several dependencies forward. A library makes definitions available
+by canonical name. Use `--use` to put aliases in scope. Repeat the option
+or quote a space-separated list.
 
-To document expected dependencies and recommended `--use` symbols without
-scattering hardcoded content hashes (`@hash`) throughout source code, `.k` files
-can include ordinary `# --lib ...` comments near the top of the file:
+| Import | Name available in the source |
+| --- | --- |
+| `inc` | `inc` |
+| `inc:next` | `next` |
+| `bit[]` | The pattern `bit[]` |
+| `float64[]:number[]` | The same pattern under `number[]` |
 
-```k
-# --lib <dependency-path> --use <spec1> <spec2> ...
+A bare name looks for a relation first. Brackets select a pattern.
+The parameter names inside import brackets are descriptive. The
+definition determines the arity. Redefining an imported name produces
+a warning and the later definition wins.
+
+For example, compile the list examples against the integer library,
+then use the integer library directly in a pipeline.
+
+```sh
+node objects/compile.mjs --lib /tmp/integer.klib \
+  --use 'int[] nat int pos? neg? zero? gt? inc dec' \
+  Examples/poly.k /tmp/poly.klib
+printf '42\n' | node codecs/int.mjs --parse |
+  node k.mjs --lib /tmp/integer.klib --use inc 'inc' |
+  node codecs/int.mjs --print
 ```
-
-Because `#` is a standard one-line comment character in k, these lines are valid
-k syntax and are ignored completely by the compiler and CLI tools (they are
-**not** parsed as compiler directives). By convention, `# --lib <path> --use ...`
-lists:
-
-- `<dependency-path>`: the expected dependency (for example, `core.k` or `lib/generic.k`).
-- `--use` specs:
-  - `name`: references a library relation or pattern under the same name.
-  - `libname:localname`: aliases a library relation or pattern `libname` under `localname`.
-  - `pattern[Params]`: references a named pattern with its parameter signature (e.g. `btrie[V]` or `byte[]`).
-  - `pattern[Params]:localname[Params]`: aliases a named pattern under `localname` (e.g. `float64[]:number[]`).
-
-Multiple `# --lib` comment lines may appear when a file uses several libraries:
-
-```k
-# --lib core.k --use bit[] bits[]
-```
-
-#### How `--lib` and `--use` Work
-
-When source code is compiled with library dependencies (`k-compile`, `k.mjs`, `compileLibrary`, `compileObject`, or the REPL's `:load`):
-
-1. **Content-Addressed Availability (Hash-Only)**: When `--lib file.klib` is supplied, all relations and patterns defined in the library are available in memory indexed strictly by their content hashes (`@<hash>`). Friendly names (the aliases recorded in library metadata) are **never** in scope by default.
-2. **Explicit Symbol Scope (`--use`)**: To bring a library relation or pattern into scope under a friendly name, `--use <spec>` must be specified (or `useSpecs` passed in the compiler API). The compiler resolves the spec against the library's metadata aliases and binds the friendly or aliased name directly in the in-memory symbol tables.
-3. **No Automatic Ingestion or Precedence Ambiguity**: Because library friendly names are not in scope without `--use`, there is no implicit shadowing or "precedence". Local definitions define local names; library definitions are accessed by `@<hash>` or by the names explicitly brought into scope via `--use`. If a name declared via `--use` is redefined (by another `--use` binding or by a local definition), the compiler emits a warning and the later definition wins.
-4. **No Text Synthesis or Line Offset**: The compiler never synthesizes source code or prepends preamble text to user files. Source text remains completely untouched, preserving exact 1-to-1 line numbers in AST nodes, diagnostics, warnings, and error messages.
-
-#### Command-Line Usage
-
-- Compile a library or dependent file using explicit `--lib` / `--use` flags:
-  ```sh
-  node objects/compile.mjs lib/integer.k /tmp/integer.klib
-  node objects/compile.mjs --lib /tmp/integer.klib \
-    --use "int[] nat int pos? neg? zero? gt? inc dec" \
-    Examples/poly.k /tmp/poly.klib
-  ```
-- Command-line `--use spec` flags bring relations into scope for evaluation:
-  ```sh
-  printf '42\n' | node codecs/int.mjs --parse |
-    node k.mjs --lib /tmp/integer.klib --use inc 'inc' |
-    node codecs/int.mjs --print
-  ```
 
 This prints `43`. `lib/integer.k` defines `0` and `1` as signed integers
 and `nat` to lift unsigned bit sequences such as `{} |_ |1 |0 |1 nat` (5);
 numeral names are not builtin literals.
+
+Lines such as `# --lib core.k --use bit[] bits[]` in source files
+document dependencies. They are ordinary comments. Supply the options
+yourself on the command line. The JavaScript functions `compileLibrary`
+and `compileObject` accept `libraries` and `useSpecs` arrays. The
+[REPL](REPL.md#loading-and-aliases) imports aliases into the session
+on `:load` by default.
 
 ## Inspect and decompile
 
@@ -223,17 +240,12 @@ node codecs/unit.mjs --parse | node kvm.mjs /tmp/k-ok.ko |
   node codecs/k-print.mjs
 ```
 
-## kTVM and target backends
+## Other compilation targets
 
-[kTVM](KTVM_SPEC.md) is the packed-wire transducer VM (`ktvm/`), which lowers
-KIR-P relations into polymorphic `.ktvmp` or concrete `.ktvm` modules
-(`format: "k-tvm"`, version 1) and executes them directly over `k-wire`
-bitstreams via its JavaScript interpreter, WebAssembly backend (`ktvm/wasm/`),
-and native LLVM backend (`ktvm/llvm/`).
-
-The kVM backend compile commands accept source, executable objects (`.ko`),
-and kVM programs (`.kvm`). A `.klib` library still needs an entry relation.
-
-See the [kTVM specification](KTVM_SPEC.md),
-[WebAssembly](../backends/wasm/README.md), and
-[LLVM](../backends/llvm/README.md) guides for target compilation and execution.
+The [kTVM specification](KTVM_SPEC.md) describes concrete modules and
+polymorphic templates. [Compiler architecture](ARCHITECTURE.md) explains
+how uVM uses the kTVM specializer. The [standalone guide](STANDALONE.md)
+covers all three compilers, including `--relation` for library entries,
+Wasm metadata, and native contract files. The kVM backend guides cover
+[WebAssembly](../backends/wasm/README.md) and [LLVM](../backends/llvm/README.md)
+tools for a single target.

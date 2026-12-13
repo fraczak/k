@@ -5,7 +5,7 @@
 
 This boundary notation is separate from relation source syntax. It resembles
 JSON, but its leaves and numeric-looking tokens represent structural k data;
-use `k-json`, `k-int`, or the other [codecs](../codecs/README.md) for external
+use `k-json`, `k-int`, or the other [codecs](CODECS.md#codec-commands) for external
 JSON and numeric meanings.
 
 ## Trees and shorthand
@@ -29,8 +29,8 @@ The last tree can therefore be written:
 ```
 
 Square-bracket notation such as `[a,b]` abbreviates a tree with numeric labels
-`0` and `1`. It is an indexed product, not the `cons`/`nil` list representation;
-a one-element array has the same singleton ambiguity described below.
+`0` and `1`. It denotes an indexed product. A one-element array has the same
+singleton ambiguity described below. K lists use `cons` and `nil`.
 
 In relation source, the corresponding constructor expression is:
 
@@ -65,7 +65,7 @@ printf '%s\n' '{"x":{},"y":{}}' |
   node codecs/k-parse.mjs | node codecs/k-print.mjs
 ```
 
-For a singleton product:
+This prints `{"x":{},"y":{}}`. To encode a singleton product, use
 
 ```sh
 printf '%s\n' '{"item":{}}' |
@@ -73,9 +73,12 @@ printf '%s\n' '{"item":{}}' |
   node codecs/k-print.mjs
 ```
 
+This prints `{"item":{}}`. Use `node codecs/show.mjs` in the pipeline to
+inspect the envelope on stderr while passing the frame to `k-print`.
+
 `--input-type` accepts a filter script or file.
 `--input-pattern` accepts a property-list pattern as JSON or a file.
-Choose one of those options. `k-parse` also accepts an input value filename;
+Supply at most one of these options. `k-parse` also accepts an input value filename;
 otherwise it reads stdin.
 
 `k-print` decodes the carried pattern and payload before rendering.

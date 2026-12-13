@@ -5,6 +5,19 @@ All notable changes to this project will be documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+- Add uVM embedding APIs for optional closed-wire providers and required
+  live imports, with request-scoped resource ownership, suspension and
+  cancellation. Support trusted wire ingress for hosted calls and direct
+  Wasm polymorphic carriers.
+- Add CPU image transforms, PNG bindings and guarded binary64 multiplication.
+- Change the `float64[]` wire layout to `0_sign`, `1_exp11` and `2_fraction`
+  with most-significant bits first. Update the IEEE and JSON codecs and
+  the arithmetic examples to match. Rebuild artifacts that use the old schema.
+- Add the [uVM paper](paper/uvm.pdf) and document the proposed
+  [foreign binding context and resource write contracts](DOCS/FOREIGN_RELATIONS_DESIGN.md).
+
 ## [9.4.0] — 2026-12-09 — Trusted Wire Ingress
 
 - Add `--trusted` (`{ trusted: true }`) wire-ingress mode across `k`, `k-vm`,
@@ -90,7 +103,7 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - Add `ktvm/llvm/` lowering concrete `kTVM` modules to C99 compiled with `clang -O3` into standalone wire-to-wire native executables (register-cached fixed-width/self-looping DPDA, zero-`memset` inline-channel node slabs, eager `const_unit`/`wrap`/`splice` lowering, and batched slab reclamation).
   - Integrate `ktvm-wasm` into the terminal and browser REPLs (`--ktvm`, `:ktvm`, `:engine ktvm`, and interactive 3-way badge cycling `wasm → ktvm → js`), and add `ktvm`, `ktvm-wasm`, and `ktvm-llvm` lanes to `harness/cli.mjs` and the five `ktvm/` test suites to `npm test`.
 - **Documentation & Packaging**:
-  - Add [DOCS/KTVM_SPEC.md](DOCS/KTVM_SPEC.md) and [DOCS/KVM_VS_KTVM_COMPARATIVE_STUDY.md](DOCS/KVM_VS_KTVM_COMPARATIVE_STUDY.md), document all execution backends and usage in [README.md](README.md), and update all architecture, REPL, file-format, backend, and test guides.
+  - Add [DOCS/KTVM_SPEC.md](DOCS/KTVM_SPEC.md) and the [kVM and kTVM comparison](DOCS/archive/KVM_VS_KTVM_COMPARATIVE_STUDY.md), document all execution backends and usage in [README.md](README.md), and update all architecture, REPL, file-format, backend, and test guides.
   - Tighten `.npmignore` (exclude `experiments/`, `DOCS/*.pdf`, `DOCS/ktvm-explainer.*`) and verify packed `ktvm/wasm/runtime.wat`, `ktvm/llvm/runtime.h`, and end-to-end kTVM Wasm execution in `scripts/test-package.mjs`.
 
 ## [8.9.0] — 2026-11-22 — Canonical Empty-Bit Zero Representation and BigInt-Free Integer Codec

@@ -8,8 +8,7 @@ npm install
 node repl.mjs
 ```
 
-Use Node.js 22+ for development. The examples below are REPL inputs; `>` is
-the prompt, not part of the program.
+Use Node.js 22+ for development. Enter the snippets below at the REPL prompt.
 
 ## Unit, variants, and products
 
@@ -149,10 +148,9 @@ printf '42\n' | node codecs/int.mjs --parse |
   node codecs/int.mjs --print
 ```
 
-This prints `43`. When compiling or evaluating with `--lib`, library
-definitions are carried in memory indexed by their canonical content hashes
-(`@<hash>`), and `--use` explicitly brings requested friendly names (or
-`libname:localname` aliases) into scope.
+This prints `43`. The `--lib` option supplies the definitions and `--use inc`
+imports the name `inc`. See [library names and scope](FILE_FORMATS.md#library-names-and-scope)
+for aliasing and dependency chains.
 
 To compile a small executable object and run it:
 

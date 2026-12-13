@@ -1,4 +1,4 @@
-# --lib core.k --use bit[] bits[] list[X] byte[] ascii[] bmp_hi_common[] bmp_hi_private_use[] plane0[] plane_02_10[] unicode[] string[]
+# --lib core.k --use byte[] ascii[] bmp_hi_common[] bmp_hi_private_use[] plane0[] plane_02_10[] unicode[] string[]
 
 -- =============================================================================
 -- lib/generic.k -- Reusable Algebraic Types and Generic Utilities

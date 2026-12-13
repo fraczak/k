@@ -1,6 +1,6 @@
 # Wire format
 
-A k wire value is a pattern envelope followed by a payload tree encoded under
+A `k-wire` frame is a pattern envelope followed by a payload tree encoded under
 that pattern:
 
 ```text
@@ -25,7 +25,8 @@ is one of five tagged variants:
 
 Edges pair a Unicode `string[]` label with a target node index encoded as
 `bits[]`. Node zero is the root. Edge labels are unique within a node and use
-canonical label order; graph nodes use canonical discovery order.
+ascending UTF-8 byte order. Canonical encoders number graph nodes in
+discovery order. Some receivers also accept equivalent numberings.
 
 The complete closed schema of `pattern[]` is a fixed decoder context, shared
 by both ends of the stream. It admits many pattern values; it is not a schema
@@ -76,23 +77,17 @@ are rejected. An empty union has no encodable values.
 
 Bits are packed most significant first. Header and payload share one bitstream;
 there is no byte-alignment gap between them. Output zero-pads the final byte.
-The decoder rejects truncation, invalid choices, and nonzero trailing padding.
+Full validation rejects truncation, invalid choices, extra bytes, and
+nonzero trailing padding.
 
 `any` cannot directly encode a payload. The pattern must first be refined with
 enough structure for each position reached by the value.
 
 ## Witness-derived patterns
 
-Without an explicit pattern, textual k values use these witness rules:
-
-- an empty node becomes a closed product;
-- a node with multiple children becomes a closed product;
-- a single-child node becomes an open union.
-
-An open product input filter disambiguates a parsed singleton product;
-fully closed patterns instead expect the value to already have the right kind.
-For example,
-`{a:{b:x,c:{}}}` derives:
+The [textual value rules](../DOCS/TEXTUAL_VALUES.md#singleton-ambiguity)
+interpret a single child as a variant unless disambiguated. For example,
+`{a:{b:x,c:{}}}` derives the following graph.
 
 ```json
 [
@@ -124,89 +119,73 @@ unrolling the pattern into a table of value nodes. The in-memory evaluator
 carries the selected subpattern through projections and constructs envelopes
 for new products and variants.
 
-`decodeWire` returns a bitstream-backed lazy value view (`{ eager: true }`
-materializes an eager tree, `{ trusted: false }` validates the entire packed
-payload upfront before returning the lazy view, and `{ trusted: true }` skips
-upfront payload validation). These are implementation choices over the same wire
-representation.
+### JavaScript decoder
+
+[`decodeWire`](runtime/prefix-codec.mjs) returns `{ pattern, value }`.
+The low-level function and the command-line tools have different defaults.
+
+| Call | Result and validation |
+| --- | --- |
+| `decodeWire(buffer)` or `decodeWireLazy(buffer)` | Lazy view. Checks the header and minimum fixed-width length. Skips the full payload scan. |
+| `decodeWire(buffer, { trusted: false })` or `{ validate: true }` | Lazy view after a complete payload and padding check. |
+| `decodeWire(buffer, { trusted: true })` | Lazy view with the same checks as the no-options call. |
+| `decodeWire(buffer, { eager: true })` | Materializes the tree and checks trailing bytes and padding. Adding `trusted: true` skips the trailing checks. |
+
+For external data, request full validation explicitly. For example, this
+function accepts a Node.js `Buffer` and returns a validated lazy value.
+
+```js
+import { decodeWire } from "@fraczak/k/codecs/runtime/prefix-codec.mjs";
+
+export function readFrame(buffer) {
+  return decodeWire(buffer, { trusted: false }).value;
+}
+```
 
 ## Ingress validation: safe and trusted modes
 
-Every `k-wire` consumer supports two ingress policies over the same wire format
-and the same compiled artifacts (`.ko`, `.kvm`, `.ktvm`, `.wasm`, and native
-executables):
+The K command-line runners, standalone executables, and codec print
+commands default to **safe** ingress. They check the payload even if the
+program discards it. Use **trusted** ingress only when the upstream
+producer guarantees a complete, well-formed frame. Select it at invocation
+with `--trusted` or the runner option `{ trusted: true }`. The frame and
+compiled artifact stay the same.
 
-- **`safe` mode (default):** For untrusted external inputs (files, network
-  streams, foreign encoders). Validates the entire frame upfront before
-  producing an output.
-- **`trusted` mode (`--trusted` on CLIs and standalone binaries, or
-  `{ trusted: true }` in host APIs):** For internal composition such as Unix
-  pipelines `P_1 | P_2` where the producer is already a K program or K codec.
-  Trusts that payload bits are syntactically well-formed under the frame's
-  declared pattern header.
+Both modes reject an empty input, read or match the `pattern[]` header,
+and locate the payload at its exact bit offset. A compiled entry checks
+the incoming layout against its contract. A fixed-width root needs enough
+bits for that layout. In a Bash pipeline, `set -o pipefail` lets the
+caller detect a failed stage even if a later command succeeds.
 
-### What both modes always check
+Safe validation checks the following properties of the payload.
 
-`trusted` mode is **not** headerless raw memory access. Both `safe` and
-`trusted` modes always enforce:
+- Every encountered union ordinal selects a listed tag.
+- The payload describes one complete finite tree.
+- At most seven trailing bits remain, all zero.
 
-1. **Non-empty stream and buffer bounds:** A `0`-byte input (`EOF`) is always
-   rejected cleanly. In a pipeline `P_1 | P_2`, if `P_1` fails with K partial
-   undefinedness ($\bot$), `P_1` writes `0` bytes to `stdout` and exits with a
-   non-zero status; `P_2` sees `EOF` and rejects cleanly without out-of-bounds
-   reads. Fixed-width schemas also check that at least `hdr_bits + fixed_bits`
-   bits are present. (In POSIX shells, enable `set -o pipefail` so `P_1`'s exit
-   status is preserved.)
-2. **Leading `pattern[]` header and schema compatibility:** Every frame begins
-   with `encode(pattern_value : pattern[])`. Even in `trusted` mode, the
-   consumer decodes (or prefix-matches) the header both to verify that the
-   incoming schema satisfies the compiled input contract and to determine the
-   exact bit offset `hdr_bits` where payload bit `0` starts.
+Trusted ingress transfers those obligations to the producer. A projection
+of `.x` may skip a malformed `.y`. Another operation may need to scan
+`.y` to locate a later field and reject the same frame. Malformed input
+in trusted mode has no portable K result. In particular, an invalid
+ordinal need not behave like ordinary failure in ordered choice.
 
-| Frame property | `safe` (default) | `trusted` (`--trusted`) |
-| --- | --- | --- |
-| Non-empty input (`EOF`) and buffer bounds | Checked | Checked |
-| Well-formed `pattern[]` header and contract compatibility | Checked | Checked |
-| Exact `hdr_bits` payload bit offset | Computed | Computed |
-| Union choice ordinals `< n` in **all** branches (including unused fields) | Validated upfront | Trusted |
-| Complete finite payload tree and `< 8` trailing bits | Validated upfront | Trusted |
-| Zero trailing byte-alignment pad bits (`0..7` bits) | Validated upfront | Trusted |
+### What each engine can skip
 
-### Behavior on malformed payload bits in `trusted` mode
+| Path | Work under trusted ingress |
+| --- | --- |
+| JavaScript interpreter and `k-vm` | Build a lazy root without `validatePackedPayload`. |
+| uVM concrete wire entry, including hosted wire calls | Use known bounds for fixed-width spans. Defer the end of a variable-width span with `UVM_SPAN_LAZY_END` until an operation needs it. |
+| Polymorphic wire adapters | Bind the envelope, skip known-width opaque spans, and defer eligible trailing spans. Output restoration may still need their bounds. |
+| kTVM | Use the fixed payload width when known. Variable-width framing still finds the end of the tree so padding stays outside the input channel. Internal drains can still traverse discarded data. |
+| Compiled kVM | Usually materialize the arena tree. A proven Wasm identity can forward a frame with a matching header without converting the tree. |
 
-Passing `--trusted` transfers the payload well-formedness obligation to the
-upstream producer. All runtimes remain memory-safe (no out-of-bounds buffer
-reads), but observable behavior on corrupted payload bytes differs from `safe`
-mode:
-
-- **Uninspected subtrees and trailing pad bits are not checked:** A projection
-  such as `{ .x }` on `{ x, y }` succeeds without scanning `.y`, even if `.y`
-  contains an out-of-range union ordinal, a truncated tail, or nonzero trailing
-  padding bits.
-- **Inspected out-of-range union ordinals behave as runtime data:** In a union
-  whose tag count is not a power of two (for example, 3 tags encoded in 2 bits,
-  where ordinal `3` is unused), `safe` mode rejects ordinal `3` at the boundary
-  before evaluation. In `trusted` mode, a `/tag` test on an inspected value
-  simply fails to match (triggering ordinary K partial failure or taking a
-  fallback choice branch).
-
-Keep `safe` mode at every external trust boundary.
-
-### How each runtime uses `trusted` mode
-
-Because `safe` vs. `trusted` is a boundary policy rather than a separate wire or
-object format, each engine exploits `trusted` mode according to its internal
-value representation:
-
-| Engine / target | `safe` ingress | `trusted` ingress |
-| --- | --- | --- |
-| JS evaluator (`k --engine=js-interpreter`) and JS `kVM` (`k-vm`) | `validatePackedPayload` scans the full payload, then constructs a lazy bitstream view | Skips `validatePackedPayload`; constructs the lazy root view in $O(\lvert\text{header}\rvert)$ ($O(1)$ in payload size) |
-| UVM (`uvm-wasm`, `uvm-native`, `uvm-compile`, hosted `uvm_wire_instance_run*`) | `uvm_scan_payload` validates all ordinals, tree completion, and zero pad bits upfront | $O(1)$ payload ingress: fixed-width roots slice `[hdr_bits, hdr_bits + fixed_bits)`; variable-width roots use a lazy `TAG_SPAN` (`UVM_SPAN_LAZY_END`) resolved on demand via `split_cache` only if copied whole to output, wrapped into `TAG_PACKED`, or passed to a `@kernel` |
-| Polymorphic handle adapter (`k`, `k-wasm-run`, `k-native-run`, direct live polymorphic Wasm) | Intersects header with contract, scans every opaque/extra subtree, and checks zero pad bits | Intersects header with contract; jumps fixed-width opaque/extra subtrees in $O(1)$, defers trailing variable-width opaque spans until output restoration, and skips pad checks |
-| kTVM (`ktvm/` JS, Wasm, native LLVM) | Framing DPDA validates and copies exact payload bits into `root_in`, verifying `< 8` zero pad bits | Fixed-width schemas slice `fixed_bits` directly into `root_in` in $O(1)$ without running the framing DPDA (internal `drain` / `drain_guard` nodes still step discarded channels); variable-width schemas still run the framing DPDA so `root_in` excludes `0..7` pad bits (required by channel `dup` and `drain_guard`), skipping the zero-pad check |
-| Compiled kVM (`k-wasm`, `k-llvm`, `kvm-compile`) | Decodes full pointer tree into arena memory and checks zero pad bits (or validates full payload on `wireIdentity`) | Pointer-tree materialization remains $O(\lvert\text{input}\rvert)$, skipping upfront packed-payload validation and trailing pad checks (`wireIdentity` Wasm modules forward matching headers in $O(\lvert\text{header}\rvert)$) |
+Skipping a scan does not eliminate input transfer or copying. In particular,
+knowing the length of a bit range takes constant time, while copying its
+contents into a channel takes time proportional to its length.
+[Ingress tests](../tests/test-trusted-wire.mjs) exercise the two policies
+on valid frames, invalid choices, bad padding, and empty inputs.
 
 See [textual values](../DOCS/TEXTUAL_VALUES.md),
-[codec authoring](../DOCS/CODECS.md),
+[codec authoring](../DOCS/CODECS.md#module-contract),
 [standalone binaries](../DOCS/STANDALONE.md), and
 [file formats](../DOCS/FILE_FORMATS.md) for the surrounding boundaries.

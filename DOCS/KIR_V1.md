@@ -52,9 +52,19 @@ Rules:
 - `kind` is `executable` when `main` names an entry relation.
 - `kind` is `library` when `main` is `null`.
 - `codes`, `relAlias`, `compileStats`, and `meta` preserve the current
-  object payload content, sorted for stable inspection.
+  object payload content. The exporter sorts the keys of `rels`.
 - KIR consumers must not infer backend eligibility from the top level
   alone. Each relation has its own `typeDerivation.status`.
+
+### Optional relation provenance
+
+The ordinary CLI export omits `relationOrigins`. Calling
+`objectToKIRP(object, { includeRelationOrigins: true })` adds a map
+from relation keys to known full canonical source names. Specialization
+can create several keys for the same original definition. The concrete
+lowerer uses the map to retain the identity needed by
+[optional uVM providers](STANDALONE.md#host-a-closed-relation-with-optional-providers).
+A provider must also match the specialized input and output layouts.
 
 ## Relations
 
@@ -172,16 +182,12 @@ npm run conformance
 
 ## Backend path
 
-The current kVM lowerer consumes KIR-P relation bodies directly:
-
-```text
-k source -> .ko / .klib -> KIR-P -> kVM template
-                                      + input envelope
-                                      -> specialized kVM -> interpreter / Wasm / LLVM
-                                 -> kTVM-P / kTVM (packed-wire)
-                                      -> interpreter / Wasm / LLVM
-                                      -> UVM C11 -> Wasm / LLVM
-```
+The register lowerer consumes KIR-P bodies to build kVM templates.
+The transducer compiler can lower KIR-P directly with a concrete input
+layout or produce a kTVM-P template for later specialization. uVM reuses
+the concrete route and emits structural procedures and synchronous kernels
+in C11. The [architecture guide](ARCHITECTURE.md#artifacts-and-execution-layers)
+maps the target emitters.
 
 KIR-P envelope specialization is also available as a separate derivation pass,
 producing another KIR-P object. It is distinct from specialization of a lowered

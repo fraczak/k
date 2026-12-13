@@ -85,12 +85,14 @@ context for referenced functions.
   arena in linear memory.
 - [LLVM](../backends/llvm/README.md) emits target functions and uses the C
   runtime.
-- [kTVM](KTVM_SPEC.md) is an alternative packed-wire transducer VM that lowers
-  KIR-P directly to bit-stream transducers with its own interpreter, Wasm, and
-  LLVM targets.
 
-The representation preserves branch order and partial failure across these
-paths. It does not specify a universal pointer layout for every backend.
+The [standalone compilers](STANDALONE.md) can also use the shared
+polymorphic wire adapter. It compiles a closed carrier kernel once
+and binds incoming envelopes at runtime. This is separate from
+specializing a kVM template for each input schema.
+
+[kTVM](KTVM_SPEC.md) and [uVM](../paper/uvm.pdf) take a separate
+lowering path from KIR-P. Neither uses kVM register instructions.
 
 ## Verification
 
