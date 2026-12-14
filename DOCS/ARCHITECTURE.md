@@ -73,7 +73,9 @@ and restores the result. All three engines can run a closed kernel on
 this representation.
 
 uVM also has two hosting paths. [Wire providers](../uvm/wire-providers.mjs)
-can accelerate an existing K relation on a closed layout. The separate
+can accelerate an existing K relation on a closed layout. Each call
+tries compatible providers in registry order and runs the compiled K
+body if none accepts. The separate
 [live lowerer](../uvm/live-lower.mjs) accepts required imports and typed
 resources. These interfaces supply the implementation examples in the
 [uVM paper](../paper/uvm.pdf). The external

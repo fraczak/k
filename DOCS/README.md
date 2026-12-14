@@ -24,7 +24,7 @@ or [try the browser REPL](https://fraczak.github.io/k/).
 | --- | --- | --- |
 | [K: the programming language](https://zenodo.org/records/23652382) | [PDF](../paper/k-paper.pdf) · [Source](../paper/k-paper.tex) | Language, contracts, and canonical definitions |
 | [kTVM: A Packed-Wire Execution Model and Compiler for K](https://zenodo.org/records/24653605) | [PDF](../paper/k-transducer-compiler.pdf) · [Source](../paper/k-transducer-compiler.tex) | Transducers, specialization, splicing and optimization |
-| uVM on general-purpose processors | [PDF](../paper/uvm.pdf) · [Source](../paper/uvm.tex) | Structural execution, synchronous kernels and foreign calls |
+| Integrating Transducers into a Procedural Virtual Machine for General-Purpose Processors | [PDF](../paper/uvm.pdf) · [Source](../paper/uvm.tex) | Structural execution, synchronous kernels and foreign calls |
 
 The first two papers describe their published revisions. For example,
 the language paper's “concurrent choice” selects the first defined

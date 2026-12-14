@@ -21,7 +21,7 @@ These terms are used throughout the [documentation](README.md).
 | **Content hash** | The `@hash` of a normalized definition. Named-pattern constraints also depend on their routing arguments. |
 | **Alias** | A local friendly name for a canonical relation or pattern. |
 | **Wire stream** | The binary representation of an envelope followed by a payload encoded under it. |
-| **Codec** | A translator between an external representation and enveloped k values. |
+| **Codec** | A translator between an external representation and enveloped K values. |
 | **Contract derivation** | Compiler propagation and unification of pattern constraints, with fixed-point iteration for recursive relation groups. |
 | **Specialization** | Adapting a relation or execution artifact to a particular input envelope. The KIR-P, kVM, and kTVM passes use different mechanisms. |
 | **Partial failure** | Ordinary undefinedness during execution, distinct from a schema contradiction or system error. |
@@ -35,9 +35,8 @@ These terms are used throughout the [documentation](README.md).
 | **Lease** | A request's claim on a live resource. A queued operation needs its own reference until completion or safe cancellation. |
 | **Write set** | Proposed upper bound on the input resource positions a provider may overwrite. The adapter must preserve all observable input versions. |
 
-A contractA contract's input pattern is a static constraint, not necessarily the exact
-mathematical domain of the relation. A relation can be undefined for values
-whose schemas satisfy that constraint.
+A contract's input pattern constrains the input schema. The relation can
+still be undefined for individual values that satisfy the pattern.
 
 Canonicalization normalizes structural graphs; the implementation does not
 provide general semantic equality of programs. For patterns, distinguish the

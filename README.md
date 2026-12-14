@@ -89,7 +89,7 @@ Native builds use Clang. uVM Wasm uses the bundled compiler.
   [semantic guarantees and verification](DOCS/SEMANTICS.md)
 - [K language paper](paper/k-paper.pdf),
   [kTVM paper](paper/k-transducer-compiler.pdf), and
-  [uVM paper](paper/uvm.pdf)
+  [Integrating Transducers into a Procedural Virtual Machine for General-Purpose Processors](paper/uvm.pdf)
 - [Foreign binding context and resource write contracts](DOCS/FOREIGN_RELATIONS_DESIGN.md)
 - [Built-in libraries and examples](DOCS/GETTING_STARTED.md) and
   [VS Code extension](k-vscode/README.md)

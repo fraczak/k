@@ -21,15 +21,19 @@ node harness/experiments/uvm-compare.mjs --workload lsb_add > addition.json
   JavaScript `BigInt` and checks for unreleased reference-counted objects.
 - `uvm-guarded-ieee.mjs` compares ten input pairs against the interpreter
   and checks provider acceptance, decline and lookup by canonical name.
-  The timing loop uses only admitted pairs. Both sides pay for a hosted
-  call. See the [guard argument](../../DOCS/FOREIGN_RELATIONS_DESIGN.md#equivalence-on-the-exact-normal-domain).
+  The timing loop uses only admitted pairs, one multiplication per
+  request. The empty registry measures fallback through the same hosted
+  module. The chained example in Appendix D illustrates composition and
+  is outside this timing loop. See the [guard argument](../../DOCS/FOREIGN_RELATIONS_DESIGN.md#equivalence-on-the-exact-normal-domain).
 - `uvm-compare.mjs` compares complete engines. Use `--target llvm,wasm`,
   `--vm uvm,kvm,ktvm` and `--workload` to select cases. The full matrix
   includes JSON parsing. For the full matrix or the `append` and
   `identity` cases, pass `--append-k path/to/append.k`. The default path
   refers to a sibling benchmark directory outside the repository.
-  Use the `append` and `reverse` definitions from `appendProgram` in
-  [the uVM suite](../../tests/test-uvm.mjs). Progress goes to stderr.
+  Copy the `append` and `reverse` definitions from `appendProgram` in
+  [the uVM suite](../../tests/test-uvm.mjs) into that file. Omit the final
+  standalone `reverse` expression because the harness compiles a library.
+  Progress goes to stderr.
   The JSON report distinguishes failed cells from completed runs.
 
 ## kTVM compiler bottleneck experiments

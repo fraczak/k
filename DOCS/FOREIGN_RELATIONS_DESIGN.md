@@ -233,7 +233,7 @@ and binder once the configuration pattern is defined.
 | Run the list example through static and runtime bindings, inside ordered choice. Inject a malformed provider result separately. | Both bindings return the same element on success, agree on the two empty-list outcomes, and report the malformed result as a provider error. |
 | Instantiate two contexts with different conforming providers. Remove a required provider and then, separately, remove an optional one. | Each instance uses its chosen provider. The missing required binding fails to load. The missing optional binding executes K. |
 | Bind the same foreign-defined relation on portable data through byte-frame and live adapters. Exercise success and the declared domain failure under each policy. | For each declaration the adapters agree on the canonical K name, returned value or failure, and behavior inside ordered choice. |
-| Bind allocating and destructive implementations of vector addition. Give them overlapping views in two distinct handles. Repeat with the input retained by a sibling and with an ordinary failure after addition. | Both bindings return `[3, 5]` on success. The caller, sibling, and fallback still see `[1, 2, 3]`. An incompatible write set requires isolation or an ineligible provider. |
+| Bind allocating and destructive implementations of vector addition. Give them overlapping views in two distinct handles. Repeat with the input retained by a sibling and with an ordinary failure after addition. | Both bindings return `[3, 5]` on success. The caller still sees `[1, 2, 3]`. A sibling or fallback returning the destination view sees `[2, 3]`. An incompatible write set requires isolation or an ineligible provider. |
 
 The first implementation decision is the context pattern. Once it is defined, publish
 a K value for each of the four binding cases above, canonical-name test vectors, and
@@ -310,9 +310,9 @@ Reuse the existing framed mirror and open-union fixtures for H4.
 ### 2. Process a device-resident image
 
 The golden fixture is an opaque 4-by-2 `RGBA8` pixel map with rows
-`[black, red, red, red]` and `[green, blue, red, red]`. Every primary sample is 255 and
-alpha is 255. Its byte offset is 4, its stride is 20, and its buffer length is 40. The
-final row ends at byte 40. Fill padding with distinguishable sentinel bytes. The
+`[black, red, red, red]` and `[green, blue, red, red]`. Each nonzero color
+sample is 255 and every alpha sample is 255. The byte offset is 4, the stride is 20,
+and the buffer length is 40. The final row ends at byte 40. Fill padding with distinguishable sentinel bytes. The
 [paper's reference transform](../paper/uvm.tex) halves both axes with a 2-by-2 integer
 box filter using `(sum + 2) >> 2` per channel. It then computes gray using
 `(54R + 183G + 19B + 128) >> 8`. The left block averages to `(64,64,64)`. The right
@@ -691,22 +691,16 @@ the same artifact with an empty registry. Both integrations record one
 accepted call on a hit or one K fallback on a miss. The separate
 `mul_float64` hash does not match the `mul` slot.
 
-On ARM64 with Node.js 22.23.4, a run measured the median of five
-batches of 32 admitted calls. The native build used `-O2` and the Wasm build
-used the bundled toolchain with `-O3`.
+Appendix D of the [uVM paper](../paper/uvm.pdf) reports the median of five
+batches of 32 admitted calls on each target. Each request evaluates one `mul`.
+The empty registry uses the same compiled module and includes dispatch and
+fallback. It does not measure a build compiled without provider slots.
 
-| Target | Late-bound provider per call | K fallback per call |
-| --- | ---: | ---: |
-| Native | 1.06 µs | 3.99 ms |
-| Wasm | 2.02 ms | 6.76 ms |
-
-These are end-to-end timings for the closed entry. Because `float64[]` orders
-`0_sign`, `1_exp11` (`00`..`10`), and `2_fraction` (`00`..`51`) alphabetically
-in IEEE-754 MSB-to-LSB bit order, the native binding loads and stores the
-64-bit IEEE words directly on the frame without per-bit scatter/gather tables.
-The Wasm host binding includes K value decoding and encoding in JavaScript,
-alongside the `f64.mul` kernel in a separate Wasm module. Fixed-target lowering
-avoids that host round trip.
+The wire order of `float64[]` is `0_sign`, `1_exp11` (bits `00` through `10`),
+then `2_fraction` (bits `00` through `51`). The native binding reads and
+writes contiguous 64-bit words at their bit offsets. The Wasm binding
+decodes and encodes the frame in JavaScript and calls `f64.mul` in a
+separate Wasm module.
 
 A separate exploratory comparison on ARM64 with Node.js 22.23.4 measured scalar
 calls on the guard's admitted inputs. The medians were 1.16 µs through native
@@ -721,6 +715,14 @@ changes the canonical hash and requires fresh provider validation. Any later gua
 expansion must account for the full result bundle. For example, an expansion to NaNs
 must reproduce the K policy even on targets that permit multiple arithmetic NaN
 encodings. [WebAssembly numeric rules](https://webassembly.github.io/spec/core/exec/numerics.html#nan-propagation)
+
+For a chain of multiplications the current registry makes a separate
+decision at each call. Even if both calls in `(a × b) × c` are accepted,
+the intermediate value returns to the guest and is packed into the next
+argument frame. Section 7 of the paper proposes inlining a guarded operation
+on machine words at build time. Each operand pair would still have its
+own fallback. The compiler would have to preserve the order of rounding,
+observable flags and failure behavior.
 
 #### How the compiler preserves calls
 
