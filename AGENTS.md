@@ -22,10 +22,11 @@ Use Node.js 22+ for development and browser tests.
 
 - `npm install` installs dependencies and generates parsers.
 - `npm run prepare` regenerates `parser.mjs` and `valueParser.mjs`.
-- `npm test` runs the main registered suites, including shell and Web REPL checks.
+- `npm test` runs the quick checks used by `npm publish` with a 55-second limit.
+- `npm run test:full` runs all root suites, including shell and Web REPL checks.
 - `npm run test:backends` runs the separate LLVM and WebAssembly suites.
 - `npm --prefix k-vscode test` runs editor tests.
-- `node tests/test-paper-examples.mjs` checks the K language paper. `node tests/test-doc-examples.mjs` checks selected guide examples. Both run under `npm test`.
+- `node tests/test-paper-examples.mjs` checks the K language paper. `node tests/test-doc-examples.mjs` checks selected guide examples. Both run under `npm run test:full`.
 - `make -C paper pdf` builds the papers. See the [test guide](tests/README.md) for uVM reproduction and proof checks.
 - `node repl.mjs` starts the REPL.
 - `node k.mjs <file-or-expression>` transforms a binary schema+payload input.

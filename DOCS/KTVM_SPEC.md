@@ -840,7 +840,7 @@ proc @lsb_mul_karatsuba(%x: $bits, %y: $bits) -> (%out: $bits) branching total {
    - Tested by `ktvm/test-ktvm.mjs`.
 2. **KIR-P lowering and standard-library checks (`ktvm/lower-kir.mjs`)**
    - Lowers all `KIR-P` opcodes (`usedPaths`, deterministic `switch` vs. `spec`, `isBranchingRecursive` `after %tok`, optional `retypeObjectRelationForBackend` fallback).
-   - Exposed via `backend-api.mjs`, `harness/cli.mjs`, and `npm test` while keeping `lib/*.k` untouched.
+   - Exposed via `backend-api.mjs` and `harness/cli.mjs`. Run `npm run test:full` to include kTVM conformance checks.
    - Tested by `ktvm/test-conformance.mjs` against `conformance/`, `lib/generic.k`, `lib/integer.k`, `lib/ieee.k`, `lib/djson.k`, `ktvm/fixtures/integer-streaming.k`, and differential fuzzing.
 3. **`kTVM → kTVM` Optimization Passes (`ktvm/optimize/`):**
    - CPS symbolic `kernel` fusion, bounded short-bit unfolding, entry-guard `spec → switch` compilation, and TMC forward streaming (register & local LIFO `stack` promotion).

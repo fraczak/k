@@ -97,7 +97,8 @@ Native builds use Clang. uVM Wasm uses the bundled compiler.
 ## Development
 
 ```sh
-npm test
+npm test               # Quick checks, also run before npm publish
+npm run test:full      # All registered root suites, including the quick checks
 npm run test:backends
 npm --prefix k-vscode test
 ```

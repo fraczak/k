@@ -10,15 +10,17 @@ import { parseArgs } from "node:util";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const node = process.execPath;
 const defaultJobs = Math.min(4, availableParallelism());
+// Reserve five seconds of the minute for npm startup and cleanup.
+const quickLimitSeconds = 55;
 
 function printHelp() {
   console.log(`Usage: node scripts/run-tests.mjs [options]
 
-Runs the comprehensive K language test suite, including core unit tests,
-type derivation, codecs, object encoding, conformance, REPL, interpreter,
-and arithmetic suites.
+Runs the quick checks used by npm test and npm publish (${quickLimitSeconds}-second limit).
 
 Options:
+  --full
+      Run all registered suites without a time limit (npm run test:full).
   -j, --jobs <count>
       Set the number of concurrent suites (default: ${defaultJobs} on this machine).
       Set to 1 for a serial run.
@@ -27,6 +29,7 @@ Options:
 }
 
 const { values: options } = parseArgs({ options: {
+  full: { type: "boolean" },
   jobs: { type: "string", short: "j" },
   help: { type: "boolean", short: "h" }
 } });
@@ -43,71 +46,69 @@ if (!Number.isSafeInteger(jobs) || jobs < 1) {
 const derivationTests = fs.readdirSync(path.join(root, "tests/code-derivation"))
   .filter((name) => name.endsWith(".mjs"))
   .sort()
-  .map((name) => [`tests/code-derivation/${name}`, node, [`tests/code-derivation/${name}`]]);
+  .map((name) => `tests/code-derivation/${name}`);
 
-const tests = [
-  // Start long-running suites early so they can overlap the shorter suites.
-  ["tests/test-arithmetics.mjs", node, ["tests/test-arithmetics.mjs"]],
-  ["tests/test-djson.mjs", node, ["tests/test-djson.mjs"]],
-  ["tests/test-ieee-arithmetic.mjs", node, ["tests/test-ieee-arithmetic.mjs"]],
-  ["tests/test-uvm.mjs", node, ["tests/test-uvm.mjs"]],
-  ["tests/test-trusted-wire.mjs", node, ["tests/test-trusted-wire.mjs"]],
-  ["tests/test-uvm-wire-providers.mjs", node, ["tests/test-uvm-wire-providers.mjs"]],
-  ["tests/test-uvm-live-session.mjs", node, ["tests/test-uvm-live-session.mjs"]],
-  ["tests/test-uvm-live.mjs", node, ["tests/test-uvm-live.mjs"]],
-  ["tests/test-uvm-live-device.mjs", node, ["tests/test-uvm-live-device.mjs"]],
-  ["tests/test-uvm-live-polymorphic.mjs", node, ["tests/test-uvm-live-polymorphic.mjs"]],
-  ["tests/test-uvm-cpu-images.mjs", node, ["tests/test-uvm-cpu-images.mjs"]],
-  ["tests/test-polymorphic-boundary.mjs", node, ["tests/test-polymorphic-boundary.mjs"]],
-  ["tests/test-integer.mjs", node, ["tests/test-integer.mjs"]],
-  ["ktvm/llvm/test-llvm.mjs", node, ["ktvm/llvm/test-llvm.mjs"]],
-  ["tests/integration.sh", path.join(root, "tests/integration.sh"), []],
-  ["tests/test-doc-examples.mjs", node, ["tests/test-doc-examples.mjs"]],
-  ["tests/test-repl.mjs", node, ["tests/test-repl.mjs"]],
-  ["ktvm/test-conformance.mjs", node, ["ktvm/test-conformance.mjs"]],
-  ["ktvm/wasm/test-wasm.mjs", node, ["ktvm/wasm/test-wasm.mjs"]],
-  ["tests/test-repl-html.mjs", node, ["tests/test-repl-html.mjs"]],
-  ["tests/test-parse-json.mjs", node, ["tests/test-parse-json.mjs"]],
-  ["tests/test-poly.mjs", node, ["tests/test-poly.mjs"]],
-  ["ktvm/test-optimize.mjs", node, ["ktvm/test-optimize.mjs"]],
-  ["tests/test.mjs", node, ["tests/test.mjs"]],
-  [
-    "tests/test-named-patterns.mjs",
-    node,
-    ["tests/test-named-patterns.mjs"]
-  ],
+// Start the longest suites first in each group.
+const quickTests = [
+  "tests/test-uvm-wire-providers.mjs",
+  "tests/test-ieee.mjs",
+  "tests/test-djson-methods.mjs",
+  "tests/test-codecs.mjs",
+  "tests/test-generic.mjs",
+  "tests/test-kvm-polymorphic.mjs",
+  "tests/test-k-object.mjs",
+  "tests/test-uvm-live-session.mjs",
+  "tests/test.mjs",
+  "tests/test-named-patterns.mjs",
   ...derivationTests,
-  ["tests/test-paper-examples.mjs", node, ["tests/test-paper-examples.mjs"]],
-  ["tests/test-hash-fuzz.mjs", node, ["tests/test-hash-fuzz.mjs"]],
-  ["tests/test-hash-normalization.mjs", node, ["tests/test-hash-normalization.mjs"]],
-  ["tests/test-structural-values.mjs", node, ["tests/test-structural-values.mjs"]],
-  ["tests/test-codecs.mjs", node, ["tests/test-codecs.mjs"]],
-  ["tests/test-djson-methods.mjs",
-    node,
-    ["tests/test-djson-methods.mjs"]
-  ],
-  ["tests/test-lib.mjs", node, ["tests/test-lib.mjs"]],
-  ["tests/test-generic.mjs", node, ["tests/test-generic.mjs"]],
-  ["tests/test-ieee.mjs", node, ["tests/test-ieee.mjs"]],
-  ["tests/test-library-isolation.mjs", node, ["tests/test-library-isolation.mjs"]],
-  ["tests/test-deep-wire-value.mjs", node, ["tests/test-deep-wire-value.mjs"]],
-  ["tests/test-k-object.mjs", node, ["tests/test-k-object.mjs"]],
-  ["tests/test-kir.mjs", node, ["tests/test-kir.mjs"]],
-  ["tests/test-validate-object.mjs", node, ["tests/test-validate-object.mjs"]],
-  ["conformance/run.mjs", node, ["conformance/run.mjs"]],
-  ["tests/test-tree-view.mjs", node, ["tests/test-tree-view.mjs"]],
-  ["tests/test-kvm.mjs", node, ["tests/test-kvm.mjs"]],
-  ["tests/test-kvm-polymorphic.mjs", node, ["tests/test-kvm-polymorphic.mjs"]],
-  ["ktvm/test-ktvm.mjs", node, ["ktvm/test-ktvm.mjs"]],
-  ["tests/test-polymorphic-tdd.mjs", node, ["tests/test-polymorphic-tdd.mjs"]]
+  "tests/test-hash-fuzz.mjs",
+  "tests/test-hash-normalization.mjs",
+  "tests/test-structural-values.mjs",
+  "tests/test-deep-wire-value.mjs",
+  "tests/test-kir.mjs",
+  "tests/test-validate-object.mjs",
+  "conformance/run.mjs",
+  "tests/test-tree-view.mjs",
+  "tests/test-kvm.mjs",
+  "ktvm/test-ktvm.mjs"
 ];
+
+const tests = options.full ? [
+  "tests/test-arithmetics.mjs",
+  "tests/test-djson.mjs",
+  "tests/test-ieee-arithmetic.mjs",
+  "tests/test-uvm.mjs",
+  "tests/test-trusted-wire.mjs",
+  "tests/test-uvm-live.mjs",
+  "tests/test-uvm-live-device.mjs",
+  "tests/test-uvm-live-polymorphic.mjs",
+  "tests/test-uvm-cpu-images.mjs",
+  "tests/test-polymorphic-boundary.mjs",
+  "tests/test-integer.mjs",
+  "ktvm/llvm/test-llvm.mjs",
+  "tests/integration.sh",
+  "tests/test-doc-examples.mjs",
+  "tests/test-repl.mjs",
+  "ktvm/test-conformance.mjs",
+  "ktvm/wasm/test-wasm.mjs",
+  "tests/test-repl-html.mjs",
+  "tests/test-parse-json.mjs",
+  "tests/test-poly.mjs",
+  "ktvm/test-optimize.mjs",
+  "tests/test-paper-examples.mjs",
+  "tests/test-lib.mjs",
+  "tests/test-library-isolation.mjs",
+  "tests/test-polymorphic-tdd.mjs",
+  ...quickTests
+] : quickTests;
 
 function formatDuration(milliseconds) {
   if (milliseconds < 1000) return `${milliseconds.toFixed(0)} ms`;
   return `${(milliseconds / 1000).toFixed(2)} s`;
 }
 
-async function runSuite([name, command, args], logPath) {
+async function runSuite(name, logPath) {
+  const [command, args] = name.endsWith(".sh") ? [path.join(root, name), []] : [node, [name]];
   console.log(`==> ${name}`);
   const started = performance.now();
   const log = logPath === null ? null : fs.openSync(logPath, "w");
@@ -118,6 +119,8 @@ async function runSuite([name, command, args], logPath) {
     ({ status, signal } = await new Promise(resolve => {
       const child = spawn(command, args, {
         cwd: root,
+        signal: deadline?.signal,
+        killSignal: "SIGKILL",
         stdio: log === null ? "inherit" : ["ignore", log, log]
       });
       child.on("error", cause => { error = cause; });
@@ -147,6 +150,14 @@ const suiteStarted = performance.now();
 let next = 0;
 let passed = 0;
 let exitCode = 0;
+
+const deadline = options.full ? null : new AbortController();
+const timer = deadline && setTimeout(() => {
+  console.error(`Quick checks exceeded ${quickLimitSeconds} seconds. Use 'npm run test:full' for an untimed run.`);
+  exitCode = 1;
+  deadline.abort();
+}, quickLimitSeconds * 1000);
+
 async function worker() {
   while (next < tests.length && exitCode === 0) {
     const index = next++;
@@ -156,10 +167,12 @@ async function worker() {
   }
 }
 
+if (!options.full) console.log("Quick checks (use npm run test:full for all suites).");
 console.log(`Running ${tests.length} suites with ${workerCount} worker${workerCount === 1 ? "" : "s"}.`);
 try {
   await Promise.all(Array.from({ length: workerCount }, worker));
 } finally {
+  clearTimeout(timer);
   if (logs !== null) fs.rmSync(logs, { recursive: true, force: true });
 }
 const duration = formatDuration(performance.now() - suiteStarted);

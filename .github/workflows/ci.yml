@@ -18,8 +18,8 @@ jobs:
           node-version: 22
       - name: Install and generate parsers
         run: npm install
-      - name: Main suite and browser build
-        run: npm test
+      - name: Full suite and browser build
+        run: npm run test:full
       - name: Backend suites
         run: npm run test:backends
       - name: Editor tests

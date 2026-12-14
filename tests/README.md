@@ -8,7 +8,8 @@ client. The source parser and runtime can run without a browser.
 
 | Command | Coverage |
 | --- | --- |
-| `npm test` | Registered runtime, patterns, paper and documentation examples, codecs, hashes, objects, REPL, browser, kVM, kTVM, uVM, polymorphic boundary, library, and shell suites |
+| `npm test` | Quick checks for the runtime, patterns, derivation, hashes, objects, codecs, shared conformance fixtures, selected libraries, kVM, kTVM and uVM |
+| `npm run test:full` | All quick checks plus arithmetic, library, compiler, host integration, REPL, browser, shell, paper and documentation suites |
 | `npm run conformance` | Shared source/object/KIR-P fixtures |
 | `npm run test:wasm` | Wasm runtime/lowering and backend shell integration |
 | `npm run test:llvm` | LLVM runtime/lowering, field-layout regression, shell integration, and shared fixtures |
@@ -19,15 +20,19 @@ client. The source parser and runtime can run without a browser.
 | [Lean check](../DOCS/SEMANTICS.md#mechanically-checked-results) | Abstract control lowering and the fixed-width uVM value layout |
 | `npm run test:package -- /path/to/installed/@fraczak/k` | Packed installation, API, command help, codec pipeline, objects, and all six standalone engine and target combinations |
 
-Run the backend, editor, Lean and installed-package checks separately.
+`npm publish` runs `npm test` through `prepublishOnly`. The quick run fails
+after 55 seconds to leave time for npm startup and cleanup. The full run has
+no runner time limit. CI runs it on pushes and pull requests, followed by
+the separate backend, editor and installed-package checks. Run Lean separately.
 
 The main runner starts the longest suites early and runs up to four suites in
 separate processes, limited by available CPU parallelism. It reports each suite's
 output and duration together and stops starting new suites after a failure.
-Use `npm test -- --jobs 1` to run serially with live output, or pass a different
-job count to suit your machine. Browser tests build `repl.html` and perform headless
+Append `-- --jobs 1` to either command for serial execution with live output.
+The full suite's browser tests build `repl.html` and perform headless
 verification if Chromium is found. Without Chromium, that browser execution
-portion is skipped. LLVM execution checks require Clang; individual optional
+portion is skipped. The quick uVM provider checks use `CLANG`, `CC` or
+`clang` to compile C11. LLVM execution checks require Clang. Individual optional
 checks report skips when their toolchain is unavailable.
 The package smoke test requires Clang for the native standalone builds.
 
@@ -48,7 +53,8 @@ from `npm test`. Timings depend on the host.
 ## Registration and organization
 
 Root suites are explicitly registered in
-[scripts/run-tests.mjs](../scripts/run-tests.mjs).
+[scripts/run-tests.mjs](../scripts/run-tests.mjs). Register each suite once.
+Keep `quickTests` small enough to finish within a minute on a single worker.
 Files ending in `.mjs` under [code-derivation/](code-derivation/) are discovered
 automatically. The compact `core.mjs` table groups the elementary derivation
 cases; shared helpers live outside the discovered directory.

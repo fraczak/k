@@ -225,4 +225,4 @@ standalone browser REPL.
 
 Check valid and invalid input, round trips, shape rejection in `print`, CLI
 help, and REPL loading. Existing examples are in `tests/test-codecs.mjs` and
-`tests/test-repl.mjs`. Run `npm test` after changing codec behavior.
+`tests/test-repl.mjs`. Run `npm run test:full` to check both after changing codec behavior.
