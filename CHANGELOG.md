@@ -5,16 +5,19 @@ All notable changes to this project will be documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## [10.0.0] — 2026-12-14 — uVM embedding and binary64 wire layout
+
+- **Breaking change.** The `float64[]` fields `sign`, `exponent` and `fraction`
+  become `0_sign`, `1_exp11` and `2_fraction`. The exponent and fraction now
+  use two-digit labels in most-significant-bit order. This also changes the
+  numeric schemas in the JSON codecs. Rebuild dependent K artifacts and
+  re-encode stored frames that use the old schemas.
 
 - Add uVM embedding APIs for optional closed-wire providers and required
   live imports, with request-scoped resource ownership, suspension and
   cancellation. Support trusted wire ingress for hosted calls and direct
   Wasm polymorphic carriers.
 - Add CPU image transforms, PNG bindings and guarded binary64 multiplication.
-- Change the `float64[]` wire layout to `0_sign`, `1_exp11` and `2_fraction`
-  with most-significant bits first. Update the IEEE and JSON codecs and
-  the arithmetic examples to match. Rebuild artifacts that use the old schema.
 - Add the [uVM paper](paper/uvm.pdf) and document the proposed
   [foreign binding context and resource write contracts](DOCS/FOREIGN_RELATIONS_DESIGN.md).
 
