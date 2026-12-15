@@ -98,6 +98,11 @@ interpret a single child as a variant unless disambiguated. For example,
 ]
 ```
 
+A double-quoted [string literal](../DOCS/TEXTUAL_VALUES.md#strings-and-labels)
+supplies the existing recursive `string[]` pattern, including at nested
+positions. Its length and characters affect the payload only. The empty
+literal and the bare tag `nil` have different inferred envelopes.
+
 Finite closed subgraphs are collapsed from the leaves upward when their kinds,
 labels, and children agree. Open nodes retain distinct positions and their
 constraints. This is graph normalization of the pattern, not compression of

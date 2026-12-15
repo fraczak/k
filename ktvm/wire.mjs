@@ -224,7 +224,7 @@ export function splitEnvelopedWire(buffer, { quota = null, trusted = false } = {
   const patternValue = decodeDequeToValue(full, CORE_PATTERN_PROPERTY_LIST, 0, { exact: false });
   const rawPlist = patternValueToPropertyList(patternValue);
   // Concrete k-wire headers may tag value-derived variants/products as `open-union` /
-  // `open-product` (see prefix-codec.mjs `deriveClosedPatternFromValue`), whose wire
+  // `open-product`, whose wire
   // encoding is identical to `closed-union` / `closed-product` over their listed edges.
   const plist = rawPlist.map(([kind, edges]) => {
     if (kind === "open-union") return ["closed-union", edges];

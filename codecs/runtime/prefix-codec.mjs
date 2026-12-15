@@ -16,34 +16,7 @@ import {
   setLazyStringDecoder
 } from "./unicode-string.mjs";
 
-const CORE_PATTERN_PROPERTY_LIST = [
-  ["closed-union", [["cons", 1], ["nil", 3]]],
-  ["closed-product", [["car", 2], ["cdr", 0]]],
-  ["closed-union", [["any", 3], ["closed-product", 4], ["closed-union", 4], ["open-product", 4], ["open-union", 4]]],
-  ["closed-product", []],
-  ["closed-union", [["cons", 5], ["nil", 3]]],
-  ["closed-product", [["car", 6], ["cdr", 4]]],
-  ["closed-product", [["label", 7], ["target", 25]]],
-  ["closed-union", [["cons", 8], ["nil", 3]]],
-  ["closed-product", [["car", 9], ["cdr", 7]]],
-  ["closed-union", [["ascii", 10], ["bmp_common", 12], ["bmp_private_use", 17], ["plane0", 20], ["supplementary_plane1", 21], ["supplementary_planes2_16", 22]]],
-  ["closed-product", [["0", 11], ["1", 11], ["2", 11], ["3", 11], ["4", 11], ["5", 11], ["6", 11]]],
-  ["closed-union", [["0", 3], ["1", 3]]],
-  ["closed-product", [["hi", 13], ["lo", 16]]],
-  ["closed-union", [["h08_0F", 14], ["h10_7F", 10], ["h80_CF", 10], ["hD0_D7", 14], ["hF9", 3], ["hFA_FB", 15], ["hFC_FD", 15], ["hFE_FF", 15]]],
-  ["closed-product", [["0", 11], ["1", 11], ["2", 11]]],
-  ["closed-product", [["0", 11]]],
-  ["closed-product", [["0", 11], ["1", 11], ["2", 11], ["3", 11], ["4", 11], ["5", 11], ["6", 11], ["7", 11]]],
-  ["closed-product", [["hi", 18], ["lo", 16]]],
-  ["closed-union", [["hE0_EF", 19], ["hF0_F7", 14], ["hF8", 3]]],
-  ["closed-product", [["0", 11], ["1", 11], ["2", 11], ["3", 11]]],
-  ["closed-product", [["0", 11], ["1", 11], ["10", 11], ["2", 11], ["3", 11], ["4", 11], ["5", 11], ["6", 11], ["7", 11], ["8", 11], ["9", 11]]],
-  ["closed-product", [["lo", 16], ["mid", 16]]],
-  ["closed-product", [["lo", 16], ["mid", 16], ["plane", 23]]],
-  ["closed-union", [["p02_03", 15], ["p04_07", 24], ["p08_0F", 14], ["p10", 3]]],
-  ["closed-product", [["0", 11], ["1", 11]]],
-  ["closed-union", [["0", 25], ["1", 25], ["_", 3]]]
-];
+import { CORE_PATTERN_PROPERTY_LIST } from "./core-pattern.mjs";
 
 const CORE_PATTERN_PATTERN = propertyListToPattern(CORE_PATTERN_PROPERTY_LIST);
 const UNIT = Value.product({});
@@ -342,9 +315,9 @@ function preparePatternAndValue(value, propertyList, options) {
       propertyList: patternToPropertyList(canonical)
     };
   }
-  const basePattern = valuePattern
-    ? propertyListToPattern(valuePattern)
-    : deriveClosedPatternFromValue(value);
+  // With no declared envelope the entire value is a witness, just as
+  // for an unconstrained field in an explicit input pattern.
+  const basePattern = propertyListToPattern(valuePattern || [["any", []]]);
   const coercedValue = valuePattern
     ? coerceValueForPattern(basePattern, value)
     : value;
@@ -353,61 +326,6 @@ function preparePatternAndValue(value, propertyList, options) {
     coercedValue,
     refinedPattern,
     propertyList: patternToPropertyList(refinedPattern)
-  };
-}
-
-function deriveClosedPatternFromValue(value) {
-  const nodes = [];
-  const labelSet = new Set();
-
-  function visit(node) {
-    const nodeId = nodes.length;
-    if (isProduct(node)) {
-      const placeholder = { kind: NODE_KIND.CLOSED_PRODUCT, edges: [] };
-      nodes.push(placeholder);
-      const labels = Object.keys(node.product).sort((a, b) =>
-        Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"))
-      );
-      for (let i = 0; i < labels.length; i++) labelSet.add(labels[i]);
-      placeholder.edges = labels.map((label) => ({
-        label,
-        symbolId: 0,
-        target: visit(node.product[label])
-      }));
-      return nodeId;
-    }
-    if (isVariant(node)) {
-      const placeholder = { kind: NODE_KIND.OPEN_UNION, edges: [] };
-      nodes.push(placeholder);
-      labelSet.add(node.tag);
-      placeholder.edges = [{
-        label: node.tag,
-        symbolId: 0,
-        target: visit(node.value)
-      }];
-      return nodeId;
-    }
-    throw new Error(
-      `Unsupported runtime value node: ${
-        node?.constructor?.name || typeof node
-      }`
-    );
-  }
-
-  visit(value);
-  const dictionary = Array.from(labelSet).sort((a, b) =>
-    Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"))
-  );
-  const symbolIds = new Map(dictionary.map((label, index) => [label, index]));
-
-  return {
-    dictionary,
-    nodes: nodes.map((node) => ({
-      kind: node.kind,
-      edges: node.edges
-        .map((edge) => ({ ...edge, symbolId: symbolIds.get(edge.label) }))
-        .sort((a, b) => a.symbolId - b.symbolId)
-    }))
   };
 }
 

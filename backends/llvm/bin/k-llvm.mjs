@@ -55,7 +55,7 @@ function helpText() {
     "  K_TRACE, TRACE    When '1', output phase tracing to stderr.",
     "",
     "Examples:",
-    `  echo '"abc"' | k-parse | ${prog} '{.1 0}' | k-print`,
+    `  echo '[a,b,c]' | k-parse | ${prog} '.1' | k-print`,
     `  echo '{"x":1,"y":2}' | k-json --parse | \\`,
     `    ${prog} --lib Examples/poly.k --use concat \\`,
     `      's={()xs,()ys}concat; s' | k-json --print`

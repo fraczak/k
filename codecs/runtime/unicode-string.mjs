@@ -204,8 +204,8 @@ function textToStringValue(text) {
   return out;
 }
 
-function stringValueToText(value) {
-  if (lazyStringDecoder) {
+function stringValueToText(value, { canonical = false } = {}) {
+  if (lazyStringDecoder && !canonical) {
     const fast = lazyStringDecoder(value);
     if (fast !== null) return fast;
   }
@@ -225,7 +225,11 @@ function stringValueToText(value) {
       throw new Error(`Unsupported string list tag: ${list.tag}`);
     }
     const pair = requireProduct(list.value, "string.cons");
-    chunk += String.fromCodePoint(unicodeValueToCodePoint(pair.car));
+    const cp = unicodeValueToCodePoint(pair.car);
+    // plane0 has enough bits to spell ASCII a second way. A literal would
+    // reparse with the ascii tag, so preserve this value structurally.
+    if (canonical && pair.car.tag === "plane0" && cp <= 0x7f) return null;
+    chunk += String.fromCodePoint(cp);
     if (chunk.length >= 8192) {
       chunks.push(chunk);
       chunk = "";

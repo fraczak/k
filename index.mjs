@@ -1,6 +1,6 @@
 import { parse } from "./parser.mjs";
 import { fromObject, isValue } from "./Value.mjs";
-import { parseValue } from "./valueIO.mjs";
+import { parseValue, printValue } from "./valueIO.mjs";
 import { compileTypes } from "./compiler.mjs";
 import {
   expandPatternsInRels,
@@ -26,7 +26,7 @@ function runScriptOnData(script, data, options = {}) {
   if (isValue(data)) {
     parsedData = data;
   } else if (typeof data === "string") {
-    parsedData = parseValue(data, null, null);
+    parsedData = parseValue(data);
   } else  {
     parsedData = fromObject(data);
   }
@@ -196,5 +196,5 @@ function annotate(script, options = {}) {
 }
 annotate.doc = "Annotate all the script expressions with patterns";
 
-export default { compile, run: runScriptOnData, parse, annotate, parseValue, fromObject };
-export { compile, runScriptOnData as run, parse, annotate, parseValue, fromObject };
+export default { compile, run: runScriptOnData, parse, annotate, parseValue, printValue, fromObject };
+export { compile, runScriptOnData as run, parse, annotate, parseValue, printValue, fromObject };

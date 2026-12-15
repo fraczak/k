@@ -5,6 +5,13 @@ All notable changes to this project will be documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+- **Breaking change.** In [textual K values](DOCS/TEXTUAL_VALUES.md),
+  `"hello"` now constructs a Unicode `string[]`. Write `hello` or `'hello'`
+  for a unit variant. `k-print` and the JavaScript `printValue` API use
+  the same notation. K relation source and the binary format are unchanged.
+
 ## [10.0.0] — 2026-12-14 — uVM embedding and binary64 wire layout
 
 - **Breaking change.** The `float64[]` fields `sign`, `exponent` and `fraction`

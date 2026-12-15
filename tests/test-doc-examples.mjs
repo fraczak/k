@@ -51,8 +51,8 @@ try {
   await evaluateInput(swap, first);
   assert.equal(first.value.product.x.tag, "world");
   assert.equal(first.value.product.y.tag, "hello");
-  assert.equal(runShell(example("README.md", "sh", "node k.mjs")), '"ok"');
-  assert.equal(runShell(example("README.md", "sh", "uvm-compile.mjs")), '"ok"');
+  assert.equal(runShell(example("README.md", "sh", "node k.mjs")), "ok");
+  assert.equal(runShell(example("README.md", "sh", "uvm-compile.mjs")), "ok");
 
   const guide = "DOCS/GETTING_STARTED.md";
   const state = createState();
@@ -109,7 +109,7 @@ try {
 
   const standalone = blocks("DOCS/STANDALONE.md", "sh").join("\n");
   const output = runShell(standalone + '\nnode backends/wasm/bin/k-wasm-run.mjs "$out/uvm.wasm" "$out/unit.wire" | node codecs/k-print.mjs');
-  assert.deepEqual(output.split("\n"), Array(7).fill('"ok"'));
+  assert.deepEqual(output.split("\n"), Array(7).fill("ok"));
   assert.equal(runModule(example("DOCS/STANDALONE.md", "js", "compileUVMLiveWasm")), "8 4 Gray8");
 
   const reader = example("codecs/WIRE_FORMAT.md", "js", "function readFrame");

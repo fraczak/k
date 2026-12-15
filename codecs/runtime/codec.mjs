@@ -3,6 +3,7 @@
  */
 
 import { Value, isProduct, isVariant, setOwnField } from "../../Value.mjs";
+import { STRING_PATTERN_PROPERTY_LIST } from "./core-pattern.mjs";
 import { TypePatternGraph } from "../../TypePatternGraph.mjs";
 import { getCompressed } from "../../typing.mjs";
 import { finalize as finalizeCodes } from "../../codes.mjs";
@@ -470,6 +471,13 @@ function intersectPropertyListPatterns(left, right) {
   return patternToPropertyList(exportPatternGraph(compressed.typePatternGraph, compressed.remapping[root]));
 }
 
+// Keep the recursive string schema at literal positions, including empty
+// strings. The refinement graph uses node references instead of indices.
+const stringNodes = propertyListToPattern(STRING_PATTERN_PROPERTY_LIST).nodes;
+for (const node of stringNodes) {
+  for (const edge of node.edges) edge.target = stringNodes[edge.target];
+}
+
 function refinePatternForValue(pattern, value, { preserveOpenProducts = false } = {}) {
   const base = normalizePattern(pattern);
   const occurrences = new Map();
@@ -591,6 +599,10 @@ function refinePatternForValue(pattern, value, { preserveOpenProducts = false } 
       return { kind: NODE_KIND.ANY, edges: [] };
     }
 
+    if (values.every(value => value.pattern === STRING_PATTERN_PROPERTY_LIST)) {
+      return stringNodes[0];
+    }
+
     const allProducts = values.every(isProduct);
     const allVariants = values.every(isVariant);
     if (!allProducts && !allVariants) {
@@ -638,9 +650,8 @@ function refinePatternForValue(pattern, value, { preserveOpenProducts = false } 
         return result;
       }
       const synthesized = synthesizeClosed(values);
-      result.kind = synthesized.kind;
-      result.edges = synthesized.edges;
-      return result;
+      memo.set(patternNodeId, synthesized);
+      return synthesized;
     }
 
     if (baseNode.kind === NODE_KIND.CLOSED_PRODUCT || baseNode.kind === NODE_KIND.OPEN_PRODUCT) {

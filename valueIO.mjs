@@ -1,54 +1,74 @@
-/**
- * Value I/O with Type Information
- * 
- * This module wraps the valueParser to support explicit type information.
- * 
- * Migration strategy (2 steps):
- * - Step 1 (current): Add type parameter to all parseValue calls, but keep text parsing
- * - Step 2 (future): Replace implementation to use binary codec
- */
-
+// Textual K values. The parser and printer share the wire codecs' string[].
 import { parse as parseValueText } from "./valueParser.mjs";
-import { fromObject } from "./Value.mjs";
+import { fromObject, isProduct, isVariant } from "./Value.mjs";
+import { STRING_PATTERN_PROPERTY_LIST, stringValueToText } from "./codecs/string-codec.mjs";
+import { schemasEquivalent } from "./ktvm/schema.mjs";
 
-/**
- * Parse a value from text with optional type information
- * 
- * @param {string} text - JSON-like text representation
- * @param {string|null} typeName - Canonical type name (e.g., "@ABC123...")
- * @param {Object|null} typeInfo - Type definition (for validation/future use)
- * @returns {Value} - Product or Variant
- * 
- * Step 1: Type parameters are accepted but not yet used
- * Step 2: Will validate against type and eventually parse binary format
- */
-export function parseValue(text, typeName = null, typeInfo = null) {
-  // Step 1: Ignore type for now, just parse text as before
-  // TODO Step 2: Validate parsed value against typeInfo if provided
+export function parseValue(text) {
   return parseValueText(text);
 }
 
-/**
- * Serialize a value to text
- * 
- * @param {Value} value - Product or Variant
- * @param {string|null} typeName - Canonical type name (optional)
- * @param {Object|null} typeInfo - Type definition (optional)
- * @returns {string} - JSON representation
- * 
- * Step 1: Returns JSON, ignoring type
- * Step 2: Will encode to binary format
- */
-export function printValue(value, typeName = null, typeInfo = null) {
-  // Step 1: Just serialize to JSON as before
-  // TODO Step 2: Encode to binary format using codec
-  return JSON.stringify(value);
+function labelText(label) {
+  if (/^[a-zA-Z0-9_][a-zA-Z0-9_?!]*$/.test(label)) return label;
+  return "'" + JSON.stringify(label).slice(1, -1).replace(/\\"/g, '"').replace(/'/g, "\\'") + "'";
 }
 
-/**
- * Convert JavaScript object to k Value
- * (No change needed - this is type-agnostic)
- */
-export { fromObject } from "./Value.mjs";
+// A nil tag alone carries no evidence that it denotes text. Require the
+// string schema at this position, including when it comes from the parent.
+function isString(pattern, id) {
+  if (pattern === STRING_PATTERN_PROPERTY_LIST && id === 0) return true;
+  const node = pattern?.[id];
+  return node?.[0] === "closed-union" && node[1].length === 2 &&
+    node[1].some(([tag]) => tag === "cons") &&
+    schemasEquivalent(pattern, id, STRING_PATTERN_PROPERTY_LIST, 0);
+}
 
+export function printValue(value) {
+  const out = [];
+  const stack = [{ value }];
+  while (stack.length) {
+    const item = stack.pop();
+    if (typeof item === "string") {
+      out.push(item);
+      continue;
+    }
+    const v = item.value;
+    const pattern = item.id == null ? v.pattern : item.pattern;
+    const id = item.id ?? 0;
+    const edges = pattern?.[id]?.[1];
+    if (isVariant(v)) {
+      if (isString(pattern, id)) {
+        const text = stringValueToText(v, { canonical: true });
+        if (text !== null) {
+          out.push(JSON.stringify(text));
+          continue;
+        }
+      }
+      const label = labelText(v.tag);
+      if (isProduct(v.value) && Object.keys(v.value.product).length === 0) {
+        out.push(label);
+      } else {
+        out.push("{", label, ":");
+        stack.push("}", { value: v.value, pattern, id: edges?.find(([key]) => key === v.tag)?.[1] });
+      }
+    } else if (isProduct(v)) {
+      const keys = Object.keys(v.product);
+      const vector = keys.length > 0 && keys.every((key, i) => key === String(i));
+      const targets = new Map(edges);
+      out.push(vector ? "[" : "{");
+      stack.push(vector ? "]" : "}");
+      for (let i = keys.length - 1; i >= 0; i--) {
+        const key = keys[i];
+        stack.push({ value: v.product[key], pattern, id: targets.get(key) });
+        if (!vector) stack.push(labelText(key) + ":");
+        if (i > 0) stack.push(",");
+      }
+    } else {
+      throw new TypeError("Expected a K product or variant");
+    }
+  }
+  return out.join("");
+}
+
+export { fromObject };
 export default { parseValue, printValue, fromObject };

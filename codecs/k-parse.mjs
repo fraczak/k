@@ -11,8 +11,8 @@ function helpText() {
   const prog = argv[1] || "k-parse.mjs";
   return [
     "Parse a textual k value and emit a binary pattern+value stream.",
-    "If no pattern or type is provided, derives a closed pattern from",
-    "the value.",
+    "Use double quotes for Unicode strings and bare or single-quoted labels for tags.",
+    "Without an input pattern, derive one from the value.",
     "",
     `Usage: ${prog} [options] [value-file]`,
     "",
@@ -90,7 +90,7 @@ async function main() {
     ? fs.readFileSync(valueFile)
     : await readAll(stdin);
   const inputText = inputBuffer.toString("utf8");
-  const value = parseValue(inputText, null, null);
+  const value = parseValue(inputText);
 
   const propertyList = (() => {
     if (inputTypeArg != null) return patternFromFilter(maybeReadFile(inputTypeArg));

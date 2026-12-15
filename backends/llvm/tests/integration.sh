@@ -80,34 +80,34 @@ node ./bin/k-llvm.mjs --help | grep -q 'binary pattern+value wire stream'
 node ./tests/k-llvm-run.mjs --help | grep -q 'Compile and execute a k .ko/.klib object'
 
 node ../../objects/compile.mjs '.x' "$TMP_DIR/run.ko"
-printf '{"x":"left","y":"right"}' > "$TMP_DIR/run-input.kv"
-printf '"left"' > "$TMP_DIR/run-expected.kv"
+printf '{x:left,y:right}' > "$TMP_DIR/run-input.kv"
+printf 'left' > "$TMP_DIR/run-expected.kv"
 node ./tests/k-llvm-run.mjs --expect "$TMP_DIR/run-expected.kv" "$TMP_DIR/run.ko" "$TMP_DIR/run-input.kv" | grep -qx 'OK'
 node ./tests/k-llvm-run.mjs "$TMP_DIR/run.ko" "$TMP_DIR/run-input.kv" | grep -qx '"left"'
 
 node ../../objects/compile.mjs '{ .x fieldA, .y fieldB }' "$TMP_DIR/run-product.ko"
-printf '{"x":"left","y":"right"}' > "$TMP_DIR/run-product-input.kv"
+printf '{x:left,y:right}' > "$TMP_DIR/run-product-input.kv"
 node ./tests/k-llvm-run.mjs "$TMP_DIR/run-product.ko" "$TMP_DIR/run-product-input.kv" | grep -qx '{"fieldA":"left","fieldB":"right"}'
 
 node ./bin/k-llvm-build.mjs '?{<{}=X0 left, ...> x, <X0 right, ...> y} .x' -o "$TMP_DIR/run-exe"
-printf '{"x":"left","y":"right"}' \
+printf '{x:left,y:right}' \
   | node ../../codecs/k-parse.mjs \
   | "$TMP_DIR/run-exe" \
   | node ../../codecs/k-print.mjs \
-  | grep -qx '"left"'
+  | grep -qx 'left'
 
-printf '{"x":"left"}' | node ../../codecs/k-parse.mjs | "$TMP_DIR/run-exe" && exit 1 || test "$?" -eq 5
+printf '{x:left}' | node ../../codecs/k-parse.mjs | "$TMP_DIR/run-exe" && exit 1 || test "$?" -eq 5
 
 node ../../objects/compile.mjs '?{<{}=X0 left, ...> x, <X0 right, ...> y} .x' "$TMP_DIR/run-proj.kvm"
 node ./bin/k-llvm-compile.mjs "$TMP_DIR/run-proj.kvm" "$TMP_DIR/run-proj-kvm.ll"
 grep -q '@k_llvm_metadata' "$TMP_DIR/run-proj-kvm.ll"
 grep -q 'define %k_result @k_main' "$TMP_DIR/run-proj-kvm.ll"
 node ./bin/k-llvm-build.mjs "$TMP_DIR/run-proj.kvm" -o "$TMP_DIR/run-kvm-exe"
-printf '{"x":"left","y":"right"}' \
+printf '{x:left,y:right}' \
   | node ../../codecs/k-parse.mjs \
   | "$TMP_DIR/run-kvm-exe" \
   | node ../../codecs/k-print.mjs \
-  | grep -qx '"left"'
+  | grep -qx 'left'
 
 node ./bin/k-llvm-build.mjs '?<{} left, {} right, ...>' -o "$TMP_DIR/id-exe"
 node --input-type=module -e "import { stdout } from 'node:process'; import { encodeToWire } from '../../codecs/runtime/prefix-codec.mjs'; import { Value } from '../../Value.mjs'; const pattern = [[\"open-union\",[[\"left\",1],[\"right\",1]]],[\"closed-product\",[]]]; stdout.write(encodeToWire(Value.variant(\"left\", Value.product({}), pattern), pattern));" \
@@ -133,7 +133,7 @@ printf '987654321' \
   | grep -qx '975461057789971041'
 
 input_pattern='[["closed-union",[["a",1],["b",1]]],["closed-product",[]]]'
-printf '"b"\n' | node ../../codecs/k-parse.mjs --input-type '?<{} a, {} b>' > "$TMP_DIR/b.wire"
+printf 'b\n' | node ../../codecs/k-parse.mjs --input-type '?<{} a, {} b>' > "$TMP_DIR/b.wire"
 node ./bin/k-llvm-build.mjs --input-pattern "$input_pattern" -o "$TMP_DIR/require-a" '/a'
 if "$TMP_DIR/require-a" < "$TMP_DIR/b.wire" > "$TMP_DIR/failed.wire" 2> "$TMP_DIR/failed.err"; then
   exit 1
@@ -147,18 +147,18 @@ if node ../../codecs/int.mjs --print < "$TMP_DIR/failed.wire" 2> "$TMP_DIR/faile
 fi
 grep -Fq 'No k-wire input received on stdin' "$TMP_DIR/failed.err"
 
-printf '{"x":"left","y":"right"}' \
+printf '{x:left,y:right}' \
   | node ../../codecs/k-parse.mjs \
   | node ./bin/k-llvm.mjs --cache-dir "$TMP_DIR/jit-cache" "$TMP_DIR/run.ko" \
   | node ../../codecs/k-print.mjs \
-  | grep -qx '"left"'
+  | grep -qx 'left'
 
 node ../../objects/compile.mjs 't[] = < {} a, T b > = T; f = ?t[] < /b f, /b {} |a > ?t[]; /b f' "$TMP_DIR/nonfinal-tail.ko"
-printf '{"b":{"b":"a"}}\n' \
+printf '{b:{b:a}}\n' \
   | node ../../codecs/k-parse.mjs --input-type '?< {} a, T b > = T' \
   | node ./bin/k-llvm.mjs --cache-dir "$TMP_DIR/jit-cache" "$TMP_DIR/nonfinal-tail.ko" \
   | node ../../codecs/k-print.mjs \
-  | grep -qx '"a"'
+  | grep -qx 'a'
 
 node --input-type=module -e "import { stdout } from 'node:process'; import { encodeToWire } from '../../codecs/runtime/prefix-codec.mjs'; import { Value } from '../../Value.mjs'; const pattern = [[\"open-union\",[[\"left\",1],[\"right\",1]]],[\"closed-product\",[]]]; stdout.write(encodeToWire(Value.variant(\"left\", Value.product({}), pattern), pattern));" \
   | node ./bin/k-llvm.mjs --cache-dir "$TMP_DIR/jit-cache" "$TMP_DIR/id.ko" \
@@ -169,13 +169,13 @@ node ../../objects/compile.mjs '/"ह" |"😀"' "$TMP_DIR/unicode-variant.ko"
 node --input-type=module -e "import { stdout } from 'node:process'; import { encodeToWire } from '../../codecs/runtime/prefix-codec.mjs'; import { Value } from '../../Value.mjs'; const pattern = [[\"closed-union\", [[\"ह\", 1]]], [\"closed-product\", []]]; stdout.write(encodeToWire(Value.variant('ह', Value.product({}), pattern), pattern));" \
   | node ./bin/k-llvm.mjs --cache-dir "$TMP_DIR/jit-cache" "$TMP_DIR/unicode-variant.ko" \
   | node ../../codecs/k-print.mjs \
-  | grep -qx '"😀"'
+  | grep -qx "'😀'"
 
 node ../../objects/compile.mjs '/"a\u0000b" |"nul-ok"' "$TMP_DIR/nul-variant.ko"
 node --input-type=module -e "import { stdout } from 'node:process'; import { encodeToWire } from '../../codecs/runtime/prefix-codec.mjs'; import { Value } from '../../Value.mjs'; const tag = 'a\u0000b'; const pattern = [[\"closed-union\", [[tag, 1]]], [\"closed-product\", []]]; stdout.write(encodeToWire(Value.variant(tag, Value.product({}), pattern), pattern));" \
   | node ./bin/k-llvm.mjs --cache-dir "$TMP_DIR/jit-cache" "$TMP_DIR/nul-variant.ko" \
   | node ../../codecs/k-print.mjs \
-  | grep -qx '"nul-ok"'
+  | grep -qx "'nul-ok'"
 
 node --input-type=module -e "import { stdout } from 'node:process'; import { encodeToWire } from '../../codecs/runtime/prefix-codec.mjs'; import { Value } from '../../Value.mjs'; const labels = ['a', 'é', 'ह', '\uE000', '😀', '𠀀', 'a\u0000b']; const pattern = [[\"closed-product\", labels.map((label) => [label, 1])], [\"closed-product\", []]]; const value = Value.product(Object.fromEntries(labels.map((label) => [label, Value.product({})])), pattern); stdout.write(encodeToWire(value, pattern));" \
   | node ./bin/k-llvm.mjs --cache-dir "$TMP_DIR/jit-cache" "$TMP_DIR/id.ko" \

@@ -34,7 +34,7 @@ for engine in kvm ktvm uvm; do
 done
 ```
 
-Each invocation prints `"ok"`. The native executable exchanges binary
+Each invocation prints `ok`. The native executable exchanges binary
 `k-wire` on stdin and stdout. `k-wasm-run` automatically selects the
 host for the given WebAssembly module. It takes wire input from an
 optional filename or stdin and writes wire output to stdout.

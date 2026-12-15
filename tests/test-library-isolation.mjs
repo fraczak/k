@@ -349,7 +349,7 @@ console.log("--> Test 4: CLI enforcement of isolation and --use");
       input: passHashRun.stdout,
       encoding: "utf8"
     });
-    assert.equal(printHash.stdout.trim(), '"welcome"');
+    assert.equal(printHash.stdout.trim(), "welcome");
 
     // 4.7 CLI k.mjs with --use greeting succeeds
     const passUseRun = runCommand(node, [kMjs, "--lib", libPath, "--use", "greeting", "greeting"], {
@@ -361,7 +361,7 @@ console.log("--> Test 4: CLI enforcement of isolation and --use");
       input: passUseRun.stdout,
       encoding: "utf8"
     });
-    assert.equal(printUse.stdout.trim(), '"welcome"');
+    assert.equal(printUse.stdout.trim(), "welcome");
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -591,7 +591,7 @@ console.log("--> Test 7: --use redefinition warnings and later-definition-wins")
       `Expected CLI stderr warning, got: ${cliRun.stderr.toString("utf8")}`
     );
     const printed = runCommand(node, [kPrintMjs], { input: cliRun.stdout, encoding: "utf8" });
-    assert.equal(printed.stdout.trim(), '"cli_override"');
+    assert.equal(printed.stdout.trim(), "cli_override");
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

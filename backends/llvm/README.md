@@ -28,7 +28,7 @@ node backends/llvm/bin/k-llvm-build.mjs '?{} {} |ok' /tmp/k-ok.exe
 node codecs/unit.mjs --parse | /tmp/k-ok.exe | node codecs/k-print.mjs
 ```
 
-This prints `"ok"`. To compile and run directly over an input envelope:
+This prints `ok`. To compile and run directly over an input envelope:
 
 ```sh
 node codecs/unit.mjs --parse |

@@ -34,7 +34,7 @@ expression receives the same input. Ordered choice `<f, g>` tries
 `g` when `f` returns undefined.
 
 Use codecs to work with text at a shell boundary. This pipeline prints
-`"ok"`.
+`ok`.
 
 ```sh
 node codecs/unit.mjs --parse |
@@ -77,7 +77,7 @@ node codecs/unit.mjs --parse |
   node codecs/k-print.mjs
 ```
 
-It prints `"ok"`. This example fixes the input schema with `?{}`.
+It prints `ok`. This example fixes the input schema with `?{}`.
 The [standalone guide](DOCS/STANDALONE.md) covers all six engine and
 target combinations, polymorphic entries, and hosting a relation.
 Native builds use Clang. uVM Wasm uses the bundled compiler.

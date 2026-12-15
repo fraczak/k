@@ -22,7 +22,7 @@ node codecs/unit.mjs --parse |
   node codecs/k-print.mjs
 ```
 
-This prints `"ok"`. Compilation and execution in one step:
+This prints `ok`. Compilation and execution in one step:
 
 ```sh
 node codecs/unit.mjs --parse |
@@ -67,7 +67,7 @@ node codecs/unit.mjs --parse |
   node codecs/k-print.mjs
 ```
 
-The result is `"hello"`. The library is required at compilation time; the
+The result is `hello`. The library is required at compilation time; the
 module can subsequently run without the original source/library files.
 
 ## Artifact and execution contract

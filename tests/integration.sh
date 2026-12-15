@@ -46,7 +46,7 @@ for compiler in backends/bin/kvm-compile.mjs ktvm/bin/ktvm-compile.mjs uvm/bin/u
   "$TMP_DIR/program-native" < "$TMP_DIR/unit.wire" | cmp - "$TMP_DIR/unit.wire"
   "./$compiler" --target=wasm '?{} {} |ok' -o "$TMP_DIR/program.wasm"
   ./backends/wasm/bin/k-wasm-run.mjs "$TMP_DIR/program.wasm" "$TMP_DIR/unit.wire" |
-    ./codecs/k-print.mjs | grep -qx '"ok"'
+    ./codecs/k-print.mjs | grep -qx 'ok'
 done
 ./backends/bin/kvm-compile.mjs --target=wasm --input-pattern "$TMP_DIR/unit.pattern.json" \
   "$TMP_DIR/stdin.kvm" "$TMP_DIR/program.wasm"
@@ -55,7 +55,7 @@ done
 ./backends/bin/kvm-compile.mjs --relation inc "$TMP_DIR/integer.klib" "$TMP_DIR/program-native"
 printf '42' | ./codecs/int.mjs --parse | "$TMP_DIR/program-native" |
   ./codecs/int.mjs --print | grep -qx '43'
-printf '"a"' | node ./codecs/k-parse.mjs --input-type '?< {} a, {} b >' > "$TMP_DIR/a.wire"
+printf 'a' | node ./codecs/k-parse.mjs --input-type '?< {} a, {} b >' > "$TMP_DIR/a.wire"
 if ./k.mjs '/b' "$TMP_DIR/a.wire" > "$TMP_DIR/failed.wire" 2> "$TMP_DIR/failed.err"; then
   echo "expected failed UVM relation to exit nonzero" >&2
   exit 1
@@ -84,11 +84,11 @@ if ./objects/compile.mjs "$TMP_DIR/missing.k" > "$TMP_DIR/missing.out" 2> "$TMP_
 fi
 grep -q 'Input file not found:' "$TMP_DIR/missing.err"
 
-echo '["zebara", "ela", "kupa", ala, owca]' | node ./codecs/k-parse.mjs | ./k.mjs '{.1 0,.3 1}' | node ./codecs/k-print.mjs
+echo '["zebara", "ela", "kupa", ala, owca]' | node ./codecs/k-parse.mjs | ./k.mjs '{.1 0,.3 1}' | node ./codecs/k-print.mjs | grep -Fqx '["ela",ala]'
 echo 
 echo "a" | ./codecs/k-parse.mjs --input-type '?< {} a, X b, ...>' | ./k.mjs '{() i, /a o}' | ./codecs/show.mjs > "$TMP_DIR/polymorphic-relation.wire" 2> "$TMP_DIR/polymorphic-relation.show"
 grep -Fqx '{{}|a i, {} o} ?{<{}=X0 a, (...) b, ...> i, X0 o}' "$TMP_DIR/polymorphic-relation.show"
-./codecs/k-print.mjs "$TMP_DIR/polymorphic-relation.wire" | grep -qx '{"i":"a","o":{}}'
+./codecs/k-print.mjs "$TMP_DIR/polymorphic-relation.wire" | grep -qx '{i:a,o:{}}'
 echo
 echo '-21' | node ./codecs/int.mjs --parse | node ./codecs/int.mjs --print | grep -qx -- '-21'
 echo

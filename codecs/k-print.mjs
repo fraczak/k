@@ -3,13 +3,14 @@
 import fs from "node:fs";
 import { argv, stdin, stdout } from "node:process";
 import { isMainEntrypoint } from "./runtime/cli-entry.mjs";
+import { printValue } from "../valueIO.mjs";
 import { decodeWire } from "./runtime/prefix-codec.mjs";
 
 function helpText() {
   const prog = argv[1] || "k-print.mjs";
   return [
     "Read a binary pattern+value stream and print the decoded",
-    "textual value.",
+    "textual value. Strings use double quotes, tags use bare or single-quoted labels.",
     "",
     `Usage: ${prog} [options] [file]`,
     "",
@@ -77,7 +78,7 @@ async function main() {
     return;
   }
 
-  stdout.write(`${JSON.stringify(value)}\n`);
+  stdout.write(`${printValue(value)}\n`);
 }
 
 if (isMainEntrypoint(import.meta.url, argv[1])) {

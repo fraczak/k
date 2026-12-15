@@ -64,6 +64,7 @@ const quickTests = [
   "tests/test-hash-fuzz.mjs",
   "tests/test-hash-normalization.mjs",
   "tests/test-structural-values.mjs",
+  "tests/test-textual-values.mjs",
   "tests/test-deep-wire-value.mjs",
   "tests/test-kir.mjs",
   "tests/test-validate-object.mjs",

@@ -51,7 +51,11 @@ try {
 
   const unit = run("k-unit", ["--parse"]);
   const hello = run("k", ["{} |ok"], unit);
-  assert.equal(run("k-print", [], hello).toString().trim(), '"ok"');
+  assert.equal(run("k-print", [], hello).toString().trim(), "ok");
+
+  const mixed = '[hello,"hello","Łódź 🦉",nil,""]';
+  assert.equal(k.printValue(k.parseValue(mixed)), mixed);
+  assert.equal(run("k-print", [], run("k-parse", [], mixed)).toString().trim(), mixed);
 
   const integer = run("k-int", ["--parse"], "42\n");
   const integerKlib = path.join(scratch, "integer.klib");
@@ -66,32 +70,32 @@ try {
   const object = path.join(scratch, "ok.ko");
   run("k-compile", ["?{} {} |ok", object]);
   assert.match(run("k-validate-object", [object]).toString(), /OK object/);
-  assert.equal(run("k-print", [], run("k", [object], unit)).toString().trim(), '"ok"');
+  assert.equal(run("k-print", [], run("k", [object], unit)).toString().trim(), "ok");
   for (const engine of ["uvm-native", "uvm-wasm"]) {
     const output = run("k", [`--engine=${engine}`, object], unit);
-    assert.equal(run("k-print", [], output).toString().trim(), '"ok"', engine);
+    assert.equal(run("k-print", [], output).toString().trim(), "ok", engine);
   }
 
   const wasm = path.join(scratch, "ok.wasm");
   run("k-wasm-compile", ["?{} {} |ok", wasm]);
-  assert.equal(run("k-print", [], run("k-wasm-run", [wasm], unit)).toString().trim(), '"ok"');
+  assert.equal(run("k-print", [], run("k-wasm-run", [wasm], unit)).toString().trim(), "ok");
 
   for (const engine of ["kvm", "ktvm", "uvm"]) {
     const executable = path.join(scratch, `${engine}-native`);
     run(`${engine}-compile`, [object, "-o", executable]);
     const nativeOutput = runProgram(executable, [], unit);
-    assert.equal(run("k-print", [], nativeOutput).toString().trim(), '"ok"', `${engine} native`);
+    assert.equal(run("k-print", [], nativeOutput).toString().trim(), "ok", `${engine} native`);
 
     const module = path.join(scratch, `${engine}.wasm`);
     run(`${engine}-compile`, ["--target=wasm", object, "-o", module]);
     const wasmOutput = run("k-wasm-run", [module], unit);
-    assert.equal(run("k-print", [], wasmOutput).toString().trim(), '"ok"', `${engine} Wasm`);
+    assert.equal(run("k-print", [], wasmOutput).toString().trim(), "ok", `${engine} Wasm`);
   }
 
   const polymorphic = path.join(scratch, "poly-native");
   run("uvm-compile", ["--polymorphic", "{} |ok", "-o", polymorphic]);
   const adapted = run("k-native-run", [polymorphic], integer);
-  assert.equal(run("k-print", [], adapted).toString().trim(), '"ok"');
+  assert.equal(run("k-print", [], adapted).toString().trim(), "ok");
 
   const { decodeObject } = await import(pathToFileURL(path.join(packageDir, "object.mjs")));
   const { compileObjectToKTVMWasm, instantiateKTVMWasm } = await import(
@@ -124,7 +128,7 @@ try {
   try {
     const result = runner.execute(unit);
     assert.equal(result.stats.providerAccepted, 1);
-    assert.equal(run("k-print", [], result.wire).toString().trim(), '"ok"');
+    assert.equal(run("k-print", [], result.wire).toString().trim(), "ok");
   } finally {
     await runner.close();
   }

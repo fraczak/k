@@ -20,7 +20,7 @@ function helpText() {
     "Options:",
     "  --retype rel            Relation to specialize (default: main).",
     "  --input-pattern value   Input pattern property-list JSON or file.",
-    "  --expect value          Expected output value JSON/text or file.",
+    "  --expect value          Expected textual K value or file.",
     "  -h, --help              Show this help.",
     "",
     "Without --expect, the runner prints the result as compact JSON.",
@@ -28,7 +28,7 @@ function helpText() {
     "Examples:",
     `  ${prog} program.ko input.kv`,
     `  ${prog} --expect expected.kv program.ko input.kv`,
-    `  echo '{"x":"left"}' | ${prog} program.ko`
+    `  echo '{x:left,y:right}' | ${prog} program.ko`
   ].join("\n");
 }
 

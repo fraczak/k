@@ -31,13 +31,13 @@ compare_json_envelope() {
 node "$K_ROOT/codecs/unit.mjs" --parse |
   node ./bin/k-wasm.mjs '|ok' |
   node "$K_ROOT/codecs/k-print.mjs" |
-  grep -qx '"ok"'
+  grep -qx 'ok'
 
-printf '{"a": {}, "b": {}}\n' |
+printf '{a: {}, b: {}}\n' |
   node "$K_ROOT/codecs/k-parse.mjs" |
   node ./bin/k-wasm.mjs '|ok' |
   node "$K_ROOT/codecs/k-print.mjs" |
-  grep -qx '{"ok":{"a":{},"b":{}}}'
+  grep -qx '{ok:{a:{},b:{}}}'
 
 printf '{"a":123,"b":true,"c":[1,2,"alsk"]}\n' |
   node "$K_ROOT/codecs/json.mjs" --parse |
@@ -54,11 +54,11 @@ compare_json_envelope "projected JSON number" \
 compare_json_envelope "closed product filter" \
   '{"a":[1,2,"kupa"], "b": 123}' \
   '?{X a, Y b}'
-printf '{"b":{"b":"a"}}\n' |
+printf '{b:{b:a}}\n' |
   node "$K_ROOT/codecs/k-parse.mjs" --input-type '?< {} a, T b > = T' |
   node ./bin/k-wasm.mjs 't[] = < {} a, T b > = T; f = ?t[] < /b f, /b {} |a > ?t[]; /b f' |
   node "$K_ROOT/codecs/k-print.mjs" |
-  grep -qx '"a"'
+  grep -qx 'a'
 printf '{"a":[1,2,"kupa"], "b": 123}\n' |
   node "$K_ROOT/codecs/json.mjs" --parse |
   node ./bin/k-wasm.mjs '{ .a.2 word, .b number }' |
@@ -71,7 +71,7 @@ printf 'a\n' |
   node "$K_ROOT/codecs/show.mjs" > "$TMP_DIR/polymorphic-relation.wire" 2> "$TMP_DIR/polymorphic-relation.show"
 grep -Fqx '{{}|a i, {} o} ?{<{}=X0 a, (...) b, ...> i, X0 o}' "$TMP_DIR/polymorphic-relation.show"
 node "$K_ROOT/codecs/k-print.mjs" "$TMP_DIR/polymorphic-relation.wire" |
-  grep -qx '{"i":"a","o":{}}'
+  grep -qx '{i:a,o:{}}'
 
 node ./bin/k-wasm-compile.mjs '.c' "$TMP_DIR/dot-c.wasm"
 printf '{"a":123,"b":true,"c":[1,2,"alsk"]}\n' |
@@ -129,7 +129,7 @@ node "$K_ROOT/codecs/unit.mjs" --parse |
   node "$K_ROOT/k.mjs" '|cons' |
   node ./bin/k-wasm.mjs '?<{} cons>' |
   node "$K_ROOT/codecs/k-print.mjs" |
-  grep -qx '"cons"'
+  grep -qx 'cons'
 
 if node ./bin/k-wasm-compile.mjs 'f = .x f; f' "$TMP_DIR/non-converged.wasm" >/dev/null 2>&1; then
   echo "non-converged type derivation unexpectedly compiled" >&2
@@ -146,31 +146,31 @@ node ./bin/k-wasm-compile.mjs "$TMP_DIR/ok.k" "$TMP_DIR/ok.wasm"
 node "$K_ROOT/codecs/unit.mjs" --parse > "$TMP_DIR/unit.kv"
 node ./bin/k-wasm-run.mjs "$TMP_DIR/ok.wasm" "$TMP_DIR/unit.kv" |
   node "$K_ROOT/codecs/k-print.mjs" |
-  grep -qx '"ok"'
+  grep -qx 'ok'
 
 node ./bin/k-wasm.mjs "$TMP_DIR/ok.k" "$TMP_DIR/unit.kv" |
   node "$K_ROOT/codecs/k-print.mjs" |
-  grep -qx '"ok"'
+  grep -qx 'ok'
 
 node "$K_ROOT/objects/compile.mjs" "$TMP_DIR/ok.k" "$TMP_DIR/ok.ko"
 node ./bin/k-wasm-compile.mjs "$TMP_DIR/ok.ko" "$TMP_DIR/ok-ko.wasm"
 node ./bin/k-wasm-run.mjs "$TMP_DIR/ok-ko.wasm" "$TMP_DIR/unit.kv" |
   node "$K_ROOT/codecs/k-print.mjs" |
-  grep -qx '"ok"'
+  grep -qx 'ok'
 
 node "$K_ROOT/objects/compile.mjs" "$TMP_DIR/ok.k" "$TMP_DIR/ok.kvm"
 node ./bin/k-wasm-compile.mjs "$TMP_DIR/ok.kvm" "$TMP_DIR/ok-kvm.wasm"
 node ./bin/k-wasm-run.mjs "$TMP_DIR/ok-kvm.wasm" "$TMP_DIR/unit.kv" |
   node "$K_ROOT/codecs/k-print.mjs" |
-  grep -qx '"ok"'
+  grep -qx 'ok'
 
 node "$K_ROOT/objects/compile.mjs" --format kvm 'make_prod = { .x x, .y y }; proj_y = make_prod .y; proj_y' > "$TMP_DIR/project.kvm"
 node ./bin/k-wasm-compile.mjs "$TMP_DIR/project.kvm" "$TMP_DIR/project.wasm"
-printf '{"x":{"a":{}},"y":{"b":{}}}\n' |
+printf '{x:{a:{}},y:{b:{}}}\n' |
   node "$K_ROOT/codecs/k-parse.mjs" |
   node ./bin/k-wasm-run.mjs "$TMP_DIR/project.wasm" |
   node "$K_ROOT/codecs/k-print.mjs" |
-  grep -qx '"b"'
+  grep -qx 'b'
 
 compile_step() {
   local prev="$1"

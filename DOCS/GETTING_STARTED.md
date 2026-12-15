@@ -160,5 +160,5 @@ node codecs/unit.mjs --parse | node k.mjs /tmp/k-ok.ko |
   node codecs/k-print.mjs
 ```
 
-This prints `"ok"`. Continue with [file formats and tools](FILE_FORMATS.md)
+This prints `ok`. Continue with [file formats and tools](FILE_FORMATS.md)
 or return to the [documentation index](README.md).

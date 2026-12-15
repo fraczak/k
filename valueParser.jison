@@ -1,6 +1,7 @@
 %{
 
-import { Value, setOwnField } from "./Value.mjs";
+import { Value, setOwnField, withPattern } from "./Value.mjs";
+import { STRING_PATTERN_PROPERTY_LIST, textToStringValue } from "./codecs/string-codec.mjs";
 
 //--------------------------
 
@@ -18,26 +19,19 @@ function getToken(yytext,yy,lstack) {
     return result;
 }
 
-function fromEscString(escString) {
-  const isSingleQuoted = escString.startsWith("'");
-  let str = escString.substring(1, escString.length - 1);
-  if (isSingleQuoted) {
-    str = str.replace(/\\'/g, "'");
-  } else {
-    str = str.replace(/\\"/g, '"');
+function quotedToken(text, yy, stack) {
+  const token = getToken(text, yy, stack);
+  token.string = text.startsWith('"');
+  // Decode escapes once. Translate single-quoted labels to JSON quoting
+  // without touching escaped backslashes or interpreting their successors.
+  const quoted = token.string ? text : '"' + text.slice(1, -1).replace(/\\.|"/g,
+    part => part === "\\'" ? "'" : part === '"' ? '\\"' : part) + '"';
+  token.value = JSON.parse(quoted);
+  if (/[\uD800-\uDFFF]/u.test(token.value)) {
+    throw new Error("Expected a Unicode scalar value, received an unpaired surrogate");
   }
-  str = str.replace(/\\\\/g, '\\');
-  str = str.replace(/\\\//g, '/');
-  str = str.replace(/\\b/g, '\b');
-  str = str.replace(/\\f/g, '\f');
-  str = str.replace(/\\n/g, '\n');
-  str = str.replace(/\\r/g, '\r');
-  str = str.replace(/\\t/g, '\t');
-  str = str.replace(/\\u([\dA-F]{4})/gi, (match, p1) => String.fromCharCode(parseInt(p1, 16)));
-
-  return str;
+  return token;
 }
-
 
 %}
 
@@ -67,7 +61,7 @@ function fromEscString(escString) {
 
 %%
 
-str : STRING                            { $$ = getToken(yytext,yy,_$); $$.value = fromEscString($$.value);}
+str : STRING                            { $$ = quotedToken(yytext,yy,_$);}
     | NAME                              { $$ = getToken(yytext,yy,_$); }
     ;
 lc: LC                                  { $$ = getToken(yytext,yy,_$); };
@@ -87,8 +81,12 @@ input_with_eof
 exp
     : lc labelled rc                    { $$ = {value: $2.value, start: $1.start, end: $3.end}; }
     | lb exps rb                        { $$ = {value: $2.value, start: $1.start, end: $3.end}; }
-    | str            { $$ = {value: Value.variant($1.value, Value.product({})), start: $1.start, end: $1.end}; }
-    | name           { $$ = {value: Value.variant($1.value, Value.product({})), start: $1.start, end: $1.end}; }
+    | str {
+        const value = $1.string
+          ? withPattern(textToStringValue($1.value), STRING_PATTERN_PROPERTY_LIST)
+          : Value.variant($1.value, Value.product({}));
+        $$ = {value, start: $1.start, end: $1.end};
+      }
     ;
 
 exps
@@ -137,7 +135,6 @@ non_empty_labelled
 exp_label
     : exp str   { $$ = {label: $2.value, value: $1.value}; }
     | str col exp { $$ = {label: $1.value, value: $3.value}; }
-    | bits col exp { $$ = {label: $1.value, value: $3.value}; }
     ;
 
 %%

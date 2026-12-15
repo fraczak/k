@@ -44,7 +44,7 @@ The examples show how to [compile an executable](#compile-an-executable),
 node codecs/unit.mjs --parse | node k.mjs '{} |ok' | node codecs/k-print.mjs
 ```
 
-This prints `"ok"`. Existing paths are read as files; `k` otherwise treats its
+This prints `ok`. Existing paths are read as files; `k` otherwise treats its
 program argument as inline source. Other compiler tools reject recognized
 missing input filenames; consult their help for accepted extensions.
 
@@ -102,7 +102,7 @@ node codecs/unit.mjs --parse | node k.mjs /tmp/k-greet.ko |
   node codecs/k-print.mjs
 ```
 
-This prints `"hello"`. `--lib` loads a dependency; it does not select library
+This prints `hello`. `--lib` loads a dependency; it does not select library
 output. These are equivalent ways to generate a library from source:
 
 ```sh

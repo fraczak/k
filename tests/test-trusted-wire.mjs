@@ -404,7 +404,7 @@ async function main() {
       assert.notEqual(runCli(node, ["codecs/k-print.mjs"], badPadBit1Wire).status, 0);
       const kpOk = runCli(node, ["codecs/k-print.mjs", "--trusted"], badPadBit1Wire);
       assert.equal(kpOk.status, 0, kpOk.stderr?.toString("utf8"));
-      assert.equal(kpOk.stdout.toString("utf8").trim(), '"1"');
+      assert.equal(kpOk.stdout.toString("utf8").trim(), "1");
 
       assert.notEqual(runCli(node, ["codecs/show.mjs"], badPadBit1Wire).status, 0);
       const ksOk = runCli(node, ["codecs/show.mjs", "--trusted"], badPadBit1Wire);
