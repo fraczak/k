@@ -29,6 +29,10 @@ data and `--print` to decode it. This round trip prints `42`.
 printf '42\n' | node codecs/int.mjs --parse | node codecs/int.mjs --print
 ```
 
+For Unicode text, `k-parse` reads the literal `"Łódź"` and `k-utf8 --parse`
+reads the raw text `Łódź`. Both produce the same `string[]` frame.
+`k-print` includes the quotes on output. `k-utf8 --print` emits the text itself.
+
 Choose `k-json` when a program can use the fields of a particular document
 directly. Choose `k-djson` when it needs one schema across documents, as
 in the [JSON library example](#ieee-and-json-libraries).

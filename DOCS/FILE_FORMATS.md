@@ -9,6 +9,7 @@ Run the examples below from the repository root after `npm install`.
 | Format | Contents | Producer / consumer |
 | --- | --- | --- |
 | `.k` | Source definitions and an optional terminal expression | Editor, REPL, compiler |
+| `.kv` | One [textual K value](TEXTUAL_VALUES.md) | `k-parse` reads it, `k-print` writes it to stdout |
 | `.ko` | Compiled executable object with a main relation | `k-compile`, `k`, backend tools |
 | `.klib` | Compiled definitions with no main relation | `k-compile`, `:klib`, `--lib`, `:load` |
 | `.kvm` | JSON kVM artifact: polymorphic `KVM-P` template or specialized `KVM` program | `k-compile`, specialization API, backends |

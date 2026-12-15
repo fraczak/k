@@ -26,6 +26,10 @@ the label. The postfix form `{"Łódź" 'full name', static mode}` describes
 the same product. Bare labels start with an ASCII letter, digit or
 underscore. Subsequent characters may also include `?` and `!`.
 
+When updating older `.kv` files, replace double-quoted **tags** with bare
+or single-quoted labels. For example, if `static` is a tag, change
+`{"mode":"static"}` to `{"mode":static}`. The key can keep its quotes.
+
 Double-quoted literals accept JSON escapes, including surrogate pairs.
 Single-quoted labels also accept `\'` for an apostrophe. Unpaired
 surrogates are invalid. The parser preserves the scalar sequence exactly.
@@ -38,14 +42,28 @@ printf '%s\n' '[hello,"hello","Łódź 🦉",nil,""]' |
 This prints `[hello,"hello","Łódź 🦉",nil,""]`. The printer follows the
 carried pattern at each position. An empty string and the tag `nil` share
 the same value tree. Under `string[]` it prints `""`. Under an ordinary
-list or a bare tag pattern it prints `nil`. The same distinction keeps
-other lists in structural notation. Use `k-print --debug` for a JSON
-dump of the pattern and tree.
+list or a bare tag pattern it prints `nil`. The printer keeps structural
+notation for other lists and for characters whose encoding would change
+if written as a literal. Use `k-print --debug` for a JSON dump of the
+pattern and tree.
 
-The JavaScript package exports `parseValue(text)` and `printValue(value)`
-for this notation. `JSON.stringify(value)` is still a structural JSON
-representation and does not preserve the distinction between labels
-and string literals.
+## JavaScript
+
+```js
+import { parseValue, printValue } from "@fraczak/k";
+
+const value = parseValue('{mode:static,title:"Łódź"}');
+console.log(printValue(value));
+```
+
+This prints `{mode:static,title:"Łódź"}`. The printer uses the pattern to
+choose the notation. `JSON.stringify(value)` serializes only the tree,
+so it gives the same result for `parseValue('""')` and `parseValue('nil')`.
+
+The package's `run(script, data)` also calls `parseValue` when `data` is a
+JavaScript string. To pass arbitrary text as a K string, use
+`run(script, JSON.stringify(text))`. Passing `'hello'` directly supplies the
+tag `hello`.
 
 ## Trees and shorthand
 
@@ -111,8 +129,8 @@ inspect the envelope on stderr while passing the frame to `k-print`.
 
 `--input-type` accepts a filter script or file.
 `--input-pattern` accepts a property-list pattern as JSON or a file.
-Supply at most one of these options. `k-parse` also accepts an input value filename;
-otherwise it reads stdin.
+Supply at most one of these options. `k-parse` reads a value from a file
+if given a filename, or from stdin otherwise.
 
 `k-print` decodes the carried pattern and payload before rendering.
 The text by itself may not retain all envelope distinctions, so compare

@@ -89,7 +89,10 @@ See the [KIR-P](KIR_V1.md), [kVM](KVM_EXECUTION_MODEL.md), and
 
 ## Codecs and user interfaces
 
-- `valueParser.jison` / `valueIO.mjs` parse textual boundary values.
+- `valueParser.jison` and `valueIO.mjs` implement `parseValue` and `printValue`
+  for [textual K values](TEXTUAL_VALUES.md).
+- `codecs/runtime/core-pattern.mjs` supplies the wire header's `pattern[]`
+  and the `string[]` schema shared by labels, literals, and text codecs.
 - `codecs/runtime/codec.mjs` implements pattern operations.
 - `codecs/runtime/prefix-codec.mjs` encodes and decodes the wire format,
   including lazy decoding.

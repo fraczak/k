@@ -26,8 +26,8 @@ function helpText() {
     "  -h, --help             Show this help.",
     "",
     "Examples:",
-    `  echo '{"x": 1}' | ${prog} | k-print`,
-    `  ${prog} --input-type '<{} a, {} b>' value.kv`
+    `  echo '[hello,"hello"]' | ${prog} | k-print`,
+    `  ${prog} --input-type '?<{} a, {} b>' value.kv`
   ].join("\n");
 }
 

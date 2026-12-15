@@ -27,10 +27,12 @@ Composition can omit parentheses when grouping is unambiguous.
 A product is undefined if a field computation is undefined. Choice preserves
 source priority; an earlier nonterminating branch does not fall through.
 
-Definitions use `name = expression;`. There are no builtin numeric or string
-values in relation syntax: a numeric identifier such as `5` is a relation
-name, and quoted strings in label positions are labels. Use
-[codecs](CODECS.md#codec-commands) for external numbers, text, or JSON.
+Definitions use `name = expression;`. Relation syntax has no built-in
+numeric or string literals. In K source, `5` names a relation and
+`{} |"hello"` constructs a unit variant tagged `hello`. In a
+[textual value file](TEXTUAL_VALUES.md) (`.kv`), the value `"hello"`
+is a Unicode string. Use [codecs](CODECS.md#codec-commands) for external
+numbers, text, or JSON.
 
 Relations can refer to other definitions in the same source, including recursive
 references. Labels can be identifiers or quoted strings with escapes. Line

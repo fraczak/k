@@ -13,7 +13,7 @@ or [try the browser REPL](https://fraczak.github.io/k/).
 | [Standalone binaries](STANDALONE.md) | Native and Wasm compilers, polymorphic entry points and runners |
 | [Embedding uVM](STANDALONE.md#embedding-interfaces) | Implemented wire providers, live imports, suspension and CPU images |
 | [Foreign binding context and resource write contracts](FOREIGN_RELATIONS_DESIGN.md) | Proposed K data format, canonical names, failure policies, ownership and acceptance cases |
-| [Textual values](TEXTUAL_VALUES.md) | Boundary notation and singleton product/variant ambiguity |
+| [Textual values](TEXTUAL_VALUES.md) | Unicode strings, tags, singleton ambiguity, and the JavaScript parser and printer |
 | [Using and writing codecs](CODECS.md) | [Codec commands](CODECS.md#codec-commands), module contract and a complete example |
 | [Wire format](../codecs/WIRE_FORMAT.md) | Pattern framing, binary payload encoding, and safe vs. trusted ingress |
 | [Glossary](DICTIONARY.md) | The vocabulary used in these guides |

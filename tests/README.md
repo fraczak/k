@@ -16,7 +16,7 @@ client. The source parser and runtime can run without a browser.
 | `npm run test:backends` | Both backend suites |
 | `npm --prefix k-vscode test` | Editor grammar, expression backgrounds, and symbol navigation |
 | `node tests/test-paper-examples.mjs` | Publication examples, including canonical hashes and the half adder |
-| `node tests/test-doc-examples.mjs` | Selected README, REPL, compiler, live uVM, kTVM, wire and codec examples |
+| `node tests/test-doc-examples.mjs` | Textual value pipelines and JavaScript example, selected README, REPL, compiler, live uVM, kTVM, wire and codec examples |
 | [Lean check](../DOCS/SEMANTICS.md#mechanically-checked-results) | Abstract control lowering and the fixed-width uVM value layout |
 | `npm run test:package -- /path/to/installed/@fraczak/k` | Packed installation, API, command help, codec pipeline, objects, and all six standalone engine and target combinations |
 

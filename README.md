@@ -43,6 +43,9 @@ node codecs/unit.mjs --parse |
 ```
 
 The processes exchange `k-wire`, a binary schema and payload.
+In [textual K values](DOCS/TEXTUAL_VALUES.md), `ok` denotes a tag
+and `"ok"` denotes a Unicode string.
+
 [Getting started](DOCS/GETTING_STARTED.md) covers recursive relations,
 libraries, and codecs.
 

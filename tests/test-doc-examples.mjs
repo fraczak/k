@@ -54,6 +54,14 @@ try {
   assert.equal(runShell(example("README.md", "sh", "node k.mjs")), "ok");
   assert.equal(runShell(example("README.md", "sh", "uvm-compile.mjs")), "ok");
 
+  const textual = "DOCS/TEXTUAL_VALUES.md";
+  assert.deepEqual(blocks(textual, "sh").map(runShell), [
+    '[hello,"hello","Łódź 🦉",nil,""]',
+    "{x:{},y:{}}",
+    "{item:{}}"
+  ]);
+  assert.equal(runModule(example(textual, "js", "parseValue")), '{mode:static,title:"Łódź"}');
+
   const guide = "DOCS/GETTING_STARTED.md";
   const state = createState();
   for (const [phrase, expected] of [
