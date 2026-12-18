@@ -1,0 +1,5 @@
+example.org/add@1
+example.org/Vector@1 denotes a finite vector of signed 32-bit integers.
+For equally long dst and src return their entry values added pointwise
+with signed 32-bit wraparound. Detect unequal lengths before invocation
+as the only domain failure. Preserve all observable input versions.

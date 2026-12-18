@@ -1,0 +1,86 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern,amsmath,amssymb,booktabs,tabularx,xcolor,microtype}
+\usepackage[margin=19mm,top=17mm,bottom=17mm]{geometry}
+\usepackage[pdftitle={Governing foreign calls in K}]{hyperref}
+\pagestyle{empty}
+\definecolor{ink}{HTML}{142B42}
+\definecolor{accent}{HTML}{00675F}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{4pt}
+\newcommand{\parthead}[2]{\par\vspace{4pt}{\sffamily\bfseries\large\color{accent}#1\quad #2}\par\nobreak}
+\newcommand{\bag}[1]{\{#1\}}
+\newcommand{\nil}{\varnothing}
+\begin{document}
+\color{ink}
+{\sffamily\small\bfseries\color{accent} K \quad / \quad FOREIGN BINDINGS \hfill PROPOSAL \quad 16 DEC 2026}\par
+{\sffamily\bfseries\LARGE Governing foreign calls in K}\par
+\textbf{Proposal.} Keep K syntax and data flow unchanged. A provider declares the access
+it needs. An external execution context governs when each call may start.
+K may duplicate a handle. Only the context can grant access.
+
+\parthead{1}{Contract}
+The binding and execution context are external K values. References to K relations
+and patterns use full canonical names. For each call occurrence $i$, the context
+combines provider requirements with local ordering constraints in three finite bags.
+\[
+ B_i\ \text{borrowed} \qquad C_i\ \text{consumed} \qquad P_i(o)\ \text{produced on outcome }o .
+\]
+A token has a name and a scope. Resource permissions use the underlying resource
+identity, shared across aliases. Local signals use the enclosing product invocation,
+so one invocation cannot enable another. The context supplies the initial bag $M_0$.
+Repeated demands count separately. An exclusive permit $r$ obeys
+$M(r)+\sum_{i\,\mathrm{running}}B_i(r)=1$. Only borrowing is allowed for $r$.
+
+\parthead{2}{Execution}
+Let $M$ be the available bag. All comparisons and operations count multiplicities.
+Each atomic transition advances one call from pending to running or from running to finished.
+\[
+\begin{array}{lll}
+\textsf{Start }i & i\text{ pending, inputs ready},\quad B_i+C_i\subseteq M
+ & M\gets M-(B_i+C_i)\\[3pt]
+\textsf{Finish }i & i\text{ running, settled safely with outcome }o
+ & M\gets M+B_i+P_i(o)
+\end{array}
+\]
+The host selects an enabled call. A pending call reserves nothing. A suspended call
+keeps its grants until completion or
+confirmed safe cancellation. Outcomes distinguish success, undefinedness, error
+and cancellation. Unspecified production is empty. Ordered choice does not undo
+completed external actions.
+
+This adapts MAPA synchronization by buffering produced tokens. A producer may
+finish before a consumer is ready.
+
+\parthead{3}{One product, two policies}
+Consider \texttt{\{ f1 left, f2 right \}}. Both branches receive the same input.
+Let $r$ denote one exclusive permit and $n$ a local completion signal.
+Omitted bags are empty.
+\begin{center}
+\renewcommand{\arraystretch}{1.18}
+\begin{tabularx}{\linewidth}{@{}lcccX@{}}
+\toprule
+\textbf{Policy} & $M_0$ & \texttt{left} & \texttt{right} & \textbf{Consequence}\\
+\midrule
+Exclusion & $\bag{r}$ & $B=\bag{r}$ & $B=\bag{r}$ & Either order, no overlap.\\
+Precedence & $\nil$ & $P(\mathrm{ok})=\bag{n}$ & $C=\bag{n}$ & Right requires left's success.\\
+\bottomrule
+\end{tabularx}
+\end{center}
+Combine the rows to require both constraints. To wait for termination regardless of outcome,
+produce $n$ on every outcome for which the continuation remains live.
+
+\parthead{4}{Obligations and limits}
+Grant before dispatch. Preserve these constraints through optimization. Reject a
+provider binding if the host cannot enforce them. Every schedule for a substitute must
+preserve the K result, failure and termination behavior. Exclusive access alone
+cannot preserve an old value. A destructive provider may still require a private copy.
+
+Static analysis should warn about potential deadlock, competing consumers and effects surviving failure.
+For example, a borrower and a consumer may both request the only token of a given color. If the
+consumer takes it first, the borrower may wait forever.
+
+\textbf{Prototype.} Tests used kTVM unit tapes, an arbiter written in K and separate suspending
+Wasm instances. A single suspended uVM request cannot advance a waiting sibling.
+Automatic dispatch of product branches remains open.
+\end{document}

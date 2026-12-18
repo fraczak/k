@@ -5,6 +5,17 @@ Node.js 22+, project dependencies and Clang. The npm package excludes
 this directory. See the [profiling guide](../../DOCS/PROFILING_AND_TRACING.md)
 for other benchmarks.
 
+## Ordering foreign calls
+
+`node harness/experiments/synchronization/run.mjs` checks unit tapes,
+token arbitration in K, and dispatch to suspending uVM Wasm imports.
+The [experiment report](synchronization/README.md) includes the schedules,
+failure cases and limits of the current host interface.
+
+`node harness/experiments/synchronization/protocols.mjs` checks the
+[provider protocol model](synchronization/README.md#provider-protocols)
+on two independently routed semaphores.
+
 ## Reproducing the uVM paper
 
 ```sh

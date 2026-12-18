@@ -15,9 +15,11 @@ client. The source parser and runtime can run without a browser.
 | `npm run test:llvm` | LLVM runtime/lowering, field-layout regression, shell integration, and shared fixtures |
 | `npm run test:backends` | Both backend suites |
 | `npm --prefix k-vscode test` | Editor grammar, expression backgrounds, and symbol navigation |
+| `node tests/test-foreign-context.mjs` | [Foreign binding context](../foreign/README.md) fixtures and semantic model, included in the quick checks |
 | `node tests/test-paper-examples.mjs` | Publication examples, including canonical hashes and the half adder |
 | `node tests/test-doc-examples.mjs` | Textual value pipelines and JavaScript example, selected README, REPL, compiler, live uVM, kTVM, wire and codec examples |
 | [Lean check](../DOCS/SEMANTICS.md#mechanically-checked-results) | Abstract control lowering and the fixed-width uVM value layout |
+| [Protocol checks](../harness/experiments/synchronization/README.md#provider-protocols) | Standalone Lean model, K and kTVM transition table, and finite scheduling examples |
 | `npm run test:package -- /path/to/installed/@fraczak/k` | Packed installation, API, command help, codec pipeline, objects, and all six standalone engine and target combinations |
 
 `npm publish` runs `npm test` through `prepublishOnly`. The quick run fails

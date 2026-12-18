@@ -1,0 +1,23 @@
+{cons: {car: {
+  relation: {define: {
+    operation: "example.org/add@1",
+    spec: "d67a5af5299d0084f1b0e1519945a8828d216cf85e4740c2977215264b166d22",
+    failure: type_error,
+    signature: {
+      input: {pattern: {
+        name: "@wsVax4wc3GE8J3TKcnZ5V6W7JQwWAQVCnPQsN5K9fhMw",
+        args: {cons: {car: {resource: "example.org/Vector@1"}, cdr:
+              {cons: {car: {resource: "example.org/Vector@1"}, cdr: nil}}}}
+      }},
+      output: {resource: "example.org/Vector@1"}
+    }
+  }},
+  when: runtime,
+  provider: {
+    artifact: {sha256: "2f22f52cb00322d4ce9899b6c2d689354de9b2acb08d6786f3ce0c1ab744d99b"},
+    entry: "addInPlace", target: "ecmascript@2022", abi: "example.org/functions@1",
+    carrier: live, writes: {only: {cons: {
+      car: {cons: {car: {field: "other"}, cdr: nil}}, cdr: nil
+    }}}
+  }
+}, cdr: nil}}

@@ -60,6 +60,31 @@ PATH="$(lean --print-prefix)/bin:$PATH" lean formal/UVM.lean
 The file prints the axioms used by each final theorem. The bit-vector
 checks use Lean's native reduction to verify the solver certificates.
 
+### Provider protocols
+
+The separate [protocol development](../formal/Protocol.lean) checks the
+composition rule in [Provider protocols for K](../foreign/protocols.pdf)
+for events with resolved participants.
+Run it with `lean formal/Protocol.lean` using the same Lean toolchain.
+
+- `projection` characterizes finite executions by one common K event sequence
+  and its projection onto each protocol. `pure_lift`, `exchange` and
+  `invariance` cover silent protocols, exchanging independent events when
+  K permits the swap, and inductive local invariants.
+- `ready` lifts local readiness to a joint step. `terminal` assumes relative
+  progress and `bound` assumes a decreasing rank on K. They transfer
+  terminal properties and path length bounds to the composition.
+- `replacement` lifts local bisimulations to the composition with fixed routing.
+  `scheduler` characterizes bounded winning states by a single policy that
+  chooses commands against all possible responses.
+
+The base transition system, routing, legal replies and scheduler commands
+are parameters. Freshness, scope, invariance under renaming and the
+connection to compiled K and the host remain proof obligations.
+The [semaphore experiment](../harness/experiments/synchronization/README.md#provider-protocols)
+simulates creation under two choices of names and checks the gate's local
+transitions with the K evaluator and kTVM.
+
 ## Checks on generated programs
 
 | Check | Coverage |

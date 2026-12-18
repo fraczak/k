@@ -1,0 +1,698 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern,amsmath,amssymb,booktabs,microtype}
+\usepackage[inner=22mm,outer=22mm,top=24mm,bottom=24mm,
+  headheight=15pt,headsep=8mm,footskip=12mm]{geometry}
+\usepackage{xcolor,fancyhdr,tikz}
+\usetikzlibrary{arrows.meta}
+\definecolor{ink}{HTML}{162E42}
+\definecolor{teal}{HTML}{006459}
+\definecolor{copper}{HTML}{944116}
+\definecolor{muted}{HTML}{456073}
+\definecolor{wash}{HTML}{EBF5F3}
+\definecolor{rulegray}{HTML}{C8D7DC}
+\usepackage[unicode,colorlinks,linkcolor=teal,urlcolor=teal,
+  pdftitle={Provider protocols for K},
+  pdfsubject={Fresh names and the topology of execution}]{hyperref}
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\sffamily\bfseries\color{teal}K\enspace/\enspace FOREIGN INTERACTION}
+\fancyhead[R]{\small\sffamily\color{muted}DESIGN NOTE\quad 18 DEC 2026}
+\fancyfoot[L]{\small\sffamily\color{muted}Provider protocols for K}
+\fancyfoot[R]{\small\sffamily\bfseries\color{teal}\thepage}
+\renewcommand{\headrulewidth}{0pt}
+\linespread{1.055}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+\setlength{\abovedisplayskip}{6pt}
+\setlength{\belowdisplayskip}{6pt}
+\setlength{\tabcolsep}{5pt}
+\renewcommand{\arraystretch}{1.18}
+\newcommand{\parttitle}[2]{\clearpage\phantomsection\pdfbookmark[1]{#2}{part#1}%
+  {\sffamily\LARGE\bfseries\textcolor{teal}{#1}\quad #2}\par}
+\newcommand{\sub}[1]{\par\vspace{3pt}{\large\sffamily\bfseries\color{teal}#1}\par\nobreak}
+\newcommand{\insight}[1]{\par\smallskip\begingroup\setlength{\fboxsep}{9pt}%
+  \noindent\colorbox{wash}{\parbox{\dimexpr\linewidth-2\fboxsep\relax}{#1}}\endgroup\par}
+\newcommand{\note}[1]{\par{\small\color{muted}#1\par}}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\kfail}{\code{<>}}
+\newcommand{\gate}{\mathsf{Gate}}
+\newcommand{\fresh}{\mathsf{newGate}}
+\newcommand{\signal}{\mathsf{signal}}
+\newcommand{\wait}{\mathsf{wait}}
+\newcommand{\emptyg}{\mathsf{empty}}
+\newcommand{\fullg}{\mathsf{full}}
+\newcommand{\admit}{\mathsf{admit}}
+\newcommand{\settle}{\mathsf{settle}}
+\newcommand{\ok}{\mathsf{ok}}
+\newcommand{\names}{\mathcal{N}}
+\newcommand{\bag}[1]{\{\!\{#1\}\!\}}
+\newcommand{\step}[1]{\xrightarrow{\,#1\,}}
+\newcommand{\view}{\mathsf{view}}
+\newcommand{\base}{\mathcal{K}}
+\newcommand{\joint}{\mathcal{G}}
+\tikzset{loc/.style={circle,fill=teal,text=white,font=\large,
+    minimum size=7.6mm,inner sep=1pt},
+  operation/.style={rectangle,rounded corners=2pt,draw=rulegray,
+    fill=white,font=\ttfamily\small,minimum width=18mm,minimum height=7mm},
+  linkline/.style={line width=.9pt,draw=teal},
+  flow/.style={linkline,-{Stealth[length=2mm]}},
+  paneltitle/.style={font=\sffamily\small\bfseries,text=teal}}
+\begin{document}
+\color{ink}
+\pdfbookmark[1]{Provider protocols for K}{intro}
+{\sffamily\bfseries\huge\textcolor{teal}{1}\quad Provider protocols for K}\par
+{\sffamily\Large\color{teal}How values determine the topology of execution}\par
+\medskip
+
+This note proposes a way to coordinate calls to foreign code in K, a
+programming language under development. A \emph{provider} supplies
+foreign operations and a \emph{protocol}, the rules governing when
+those operations can run. A call may return a reference to a shared
+object. We call the point at which calls synchronize through that
+reference a \emph{location}.
+
+\sub{One creation or two?}
+A K relation takes one input and may return a value or report that
+it is undefined on that input (\emph{ordinary failure}).
+In \code{f g} the result of \code{f}
+becomes the input of \code{g}. A product \code{\{ f left, g right \}}
+passes the same input to both relations and names their results
+\code{left} and \code{right}. The empty product \code{\{\}} is the
+\emph{unit} value.
+
+Consider a gate with two states, empty and full. On unit input,
+\code{newGate} creates an empty gate and returns a reference to it.
+The operation \code{signal} fills an empty gate and \code{wait}
+empties a full one. Both return unit. Each operation reserves the
+gate until it finishes. A call whose precondition is unmet must wait.
+
+\begin{center}
+\begin{tikzpicture}[x=1cm,y=1cm]
+\node[paneltitle] at (0,1.08) {One shared gate};
+\node[paneltitle] at (8,1.08) {Two private gates};
+\node[font=\ttfamily\small] at (0,.54) {newGate \{ signal left, wait right \}};
+\node[font=\ttfamily\small] at (8,.54) {\{ newGate signal left, newGate wait right \}};
+\draw[rulegray] (3.8,1.27) -- (3.8,-2.2);
+\node[loc] (a) at (0,-.36) {$a$};
+\node[loc] (b) at (6.55,-.36) {$a$};
+\node[loc,fill=copper] (c) at (9.45,-.36) {$b$};
+\node[operation] (s1) at (-1.45,-1.79) {signal};
+\node[operation] (w1) at (1.45,-1.79) {wait};
+\node[operation] (s2) at (6.55,-1.79) {signal};
+\node[operation] (w2) at (9.45,-1.79) {wait};
+\draw[linkline] (s1)--(a)--(w1);
+\draw[linkline] (s2)--(b);
+\draw[linkline,draw=copper] (w2)--(c);
+\node[paneltitle] at (0,-2.61) {The signal enables the wait};
+\node[paneltitle,text=copper] at (8,-2.61) {The wait remains blocked};
+\end{tikzpicture}
+\end{center}
+
+On the left, $a$ names the one gate received by both fields. On the
+right, each field creates its own gate. Filling $a$ leaves $b$ empty.
+Assume both fields must run, every started call succeeds, and there
+are no outside calls.
+
+An execution is \emph{maximal} if it runs forever or no further step
+is possible. A finite execution that cannot advance while work remains
+is \emph{deadlocked}. The left product can finish. Every maximal
+execution of the right product deadlocks.
+
+\insight{\textbf{Copying a reference preserves a meeting point. Repeating
+the operation that produced it can create a different meeting point.}
+A compiler that distributes \code{newGate} over this product changes
+the behavior of the program. So does a compiler that merges the two
+calls on the right into a single shared computation.}
+
+\sub{One rule for many locations}
+The provider writes one protocol for gates. Each gate has its own
+\emph{instance} of that protocol, with its own state. All references
+to the same gate share that instance. The \emph{host}, which runs K
+and invokes the provider, uses an external \emph{execution context}
+to associate K calls with the appropriate instances. The examples
+use ordinary K syntax and illustrative names for foreign relations.
+
+\note{Pages 2--4 define the model. Pages 5--6 show how to describe and compose
+protocols. Pages 7--9 examine compiler transformations, scheduling and the
+limits of the current experiments.}
+
+\parttitle{2}{Names, scope and sharing}
+A location has a \emph{kind} $T$, such as \emph{Gate} or \emph{Mailbox},
+which determines its protocol. Each kind has a countably infinite set
+$\names_T$ of possible names. These sets are disjoint. A \emph{reference}
+is a value through which a caller can use a location. Two references to
+the same location are \emph{aliases}.
+
+\sub{Freshness and scope}
+Let $W$ contain every name introduced so far, starting with the names
+supplied by the environment. At every finite stage $W$ is finite.
+A name of kind $T$ is \emph{fresh} if it belongs to $\names_T\setminus W$.
+A successful \code{newGate} adds a fresh name $a$ to $W$, initializes
+the gate and returns its reference in one indivisible step. Retiring
+the gate never removes $a$ from $W$.
+
+A name is \emph{in scope} for a caller or provider when it holds a
+reference to that location or the context supplies one. Membership in $W$
+alone gives no access. Names support equality and classification by kind.
+Their numeric representation carries no meaning.
+
+A location is \emph{live} from its creation until the host retires it
+by removing its protocol instance. The host can represent a reference
+by an opaque \emph{handle}, a value it resolves to the location.
+After retirement the host may reuse storage only if old handles can
+never refer to the new occupant.
+
+\sub{Who can reach a location?}
+The \emph{topology} of an execution at a given step is an incidence
+graph. Its vertices are locations and individual occurrences of
+references held in K values, calls or provider state. Each occurrence
+$p$ has an edge to the location $\rho(p)$ it denotes. Sharing is the
+equivalence relation
+\[
+             p\sim q \quad\Longleftrightarrow\quad \rho(p)=\rho(q).
+\]
+The first reference to a new location starts a class. Copying a
+reference adds a member to its existing class.
+
+For example, let a mailbox $b$ accept a gate reference. A producer
+creates $a$, posts it to $b$, and keeps a copy. A consumer retrieves the
+reference and uses it. The following snapshots show who can reach $a$.
+
+\begin{center}
+\begin{tikzpicture}[x=1cm,y=1cm]
+\foreach \i/\labeltext in {0/Creation,1/After posting,2/After retrieval}{
+  \begin{scope}[shift={(\i*5.2,0)}]
+  \node[paneltitle] at (0,.88) {\labeltext};
+  \node[loc] (g\i) at (0,.13) {$a$};
+  \foreach \k/\who in {-1/P,0/$b$,1/C}{
+    \node[draw=rulegray,rounded corners=2pt,minimum width=9mm,minimum height=6mm,
+      font=\small\sffamily] (n\i\k) at (\k*1.35,-1.03) {\who};
+  }
+  \draw[linkline] (g\i)--(n\i-1);
+  \end{scope}
+}
+\draw[linkline] (g1)--(n10);
+\draw[linkline] (g2)--(n21);
+\end{tikzpicture}
+
+{\small\color{muted}P is the producer, $b$ the mailbox and C the consumer.
+Each line denotes a reference to the same gate.}
+\end{center}
+
+A signal issued before the transfer can enable a wait after it.
+The consumer need never learn who created the gate. Retrieving an
+existing gate and creating a new one can have the same result type,
+yet they give different sharing relations.
+
+\insight{\textbf{Scope follows communication.} Passing a private name
+extends its scope to the receiver. The receiver may then use the name
+as the subject of a later interaction. This is the aspect of the
+$\pi$-calculus we use.}
+
+\note{See Milner, Parrow and Walker,
+\href{https://www.pure.ed.ac.uk/ws/files/16426053/A_Calculus_of_Mobile_Processes_I.pdf}{A Calculus of Mobile Processes, I},
+especially the discussion of passing a private link and extending its scope.}
+
+\parttitle{3}{What does a label mean?}
+A \emph{labelled transition system} consists of states, an initial
+state, a set of labels (the \emph{alphabet}) and a transition relation.
+Write $s\step{\ell}t$ when an event with label $\ell$ can take the system
+from $s$ to $t$. Such an event is \emph{enabled} at $s$ if at least one
+such $t$ exists.
+
+Each completed call has two events. \emph{Admission} grants access
+and starts the call. \emph{Settlement} records its outcome and discharges
+its reservations. A suspended invocation is still outstanding.
+
+\sub{The local view of a call}
+A \emph{role} describes what one location is asked to do. Write $a{:}r$
+for an action requesting role $r$ at $a$. A \emph{multi-action} is a
+finite bag (multiset) of actions that must occur together. For example,
+copying from buffer $a$ to buffer $b$ on device $d$ requests
+\[
+  m=\bag{a{:}\mathsf{read},\ b{:}\mathsf{write},\ d{:}\mathsf{execute}} .
+\]
+Each addressed location is a \emph{participant}. Its protocol sees
+all its roles together. If $a=b$, one buffer must admit the combined
+read and write. Even identical actions count separately.
+
+A role may carry data. In $b{:}\mathsf{post}(a)$ the mailbox $b$
+participates and the gate name $a$ travels as data. The later action
+$a{:}\signal$ addresses the gate itself.
+
+\sub{An alphabet with binding}
+For each kind $T$ let $R_T$ contain its roles, including their allowed
+arguments. Let $\mathcal B(X)$ denote the finite bags of elements of $X$.
+The set of actions $U$ and the form of a call label $\ell$ are
+\[
+\begin{aligned}
+   U &= \bigcup_T \{\,a{:}r\mid a\in\names_T,\ r\in R_T\,\},\\
+   \ell &= (\nu B)\,\langle c,f,\phi,v,m\rangle,
+   \qquad m\in\mathcal B(U),\quad \phi\in\{\admit,\settle\}.
+\end{aligned}
+\]
+The host assigns each invocation of relation $f$ a unique identifier
+$c$, shared by its two phases $\phi$. The value $v$ is the argument
+at admission and the outcome at settlement. The bag $m$ lists the
+actions for this phase. An internal K step has its own label $\tau$
+and addresses no protocol.
+
+The binder $\nu B$ introduces the finite set $B$ of fresh location names
+in this event and the computation that follows. At admission $B$ is
+empty. Every name in $B$ must be absent from $W$ and must receive an
+initial state. Other names must be in scope for their users.
+For a successful creation, $\ok(a)$ denotes the returned reference
+and $\mathsf{init}$ installs the initial state at the new location.
+\[
+  (\nu a)\,\langle c,\fresh,\settle,\ok(a),\bag{a{:}\mathsf{init}}\rangle .
+\]
+Here $\nu a$ abbreviates $\nu\{a\}$. Consistent replacement of a bound
+name by another fresh name is called \emph{$\alpha$-conversion}. It
+preserves sharing. Writing $\parallel$ for the two product branches,
+we can display the scopes in the opening examples.
+\[
+(\nu a)\bigl(\signal(a)\parallel\wait(a)\bigr)
+\qquad\qquad
+\bigl((\nu a)\signal(a)\bigr)\parallel\bigl((\nu b)\wait(b)\bigr).
+\]
+\insight{\textbf{A finite description can generate an infinite alphabet.}
+The provider writes $\signal(x)$ once. Each call supplies a name for
+$x$. Only the left expression puts both arguments under one binder.}
+
+\note{For actions that can bind names see Parrow et al.,
+\href{https://arxiv.org/abs/1904.02564}{Modal Logics for Nominal Transition Systems}.}
+
+\parttitle{4}{What persists between events?}
+A \emph{token} records one fact or permission in a protocol instance.
+For example, $\emptyg(a)$ and $\fullg(a)$ represent alternative states
+of the gate named $a$. Copying a reference to $a$ leaves its tokens
+unchanged.
+
+\sub{Simultaneity and persistence}
+Let $m_a$ be the part of $m$ addressed to $a$. Write $\overline{m_a}$
+for the protocol's matching offer to perform those actions with the
+same multiplicities. A joint step requires all such offers at once.
+This specializes the synchronization rule of
+\href{https://link.springer.com/chapter/10.1007/3-540-60688-2_40}{Frączak's Multi-Action Process Algebra}.
+A pending call, one awaiting admission, holds no reservation.
+
+A \emph{marking} $M$ is a finite bag of tokens. For any token $t$,
+$M(t)$ is its count. Compare, add and subtract bags component by
+component. Thus $I\le M$ means that every token required by $I$ is
+available in sufficient quantity.
+
+Consider a rule at one participating location. It requires the bag
+$I_c$ for invocation $c$ and returns the bag $V_c(o)$ on outcome $o$.
+A \emph{reservation} $h_c$ is a token recording the selected rule and
+its arguments until the matching settlement.
+\[
+\begin{array}{r@{\qquad}l}
+\admit(c) &
+  I_c\leq M\quad\Longrightarrow\quad
+  M\ \longmapsto\ M-I_c+\bag{h_c}\\[3pt]
+\settle(c,o) &
+  h_c\in M\quad\Longrightarrow\quad
+  M\ \longmapsto\ M-\bag{h_c}+V_c(o).
+\end{array}
+\]
+Only the matching settlement can consume $h_c$. Each existing
+participant applies its own rule. A fresh location receives its initial
+marking directly at settlement. This use of named tokens draws on
+\href{https://arxiv.org/abs/1011.3964}{Rosa-Velardo and de Frutos-Escrig's Petri nets with names}.
+
+\sub{Three rules describe arbitrarily many gates}
+The table summarizes the successful cases. In the first row
+$\varnothing$ denotes the empty bag. No gate exists yet at admission.
+The host records the admitted call and introduces $a$ at settlement.
+The other rows act at the input gate $x$.
+\begin{center}
+\begin{tabular*}{.95\linewidth}{@{\extracolsep{\fill}}llll@{}}
+\toprule
+\textbf{Call} & \textbf{Take at admission} & \textbf{Give on success} & \textbf{Return}\\
+\midrule
+$\fresh()$ & $\varnothing$ & $\emptyg(a)$, fresh $a$ & $a$\\
+$\signal(x)$ & $\emptyg(x)$ & $\fullg(x)$ & \code{\{\}}\\
+$\wait(x)$ & $\fullg(x)$ & $\emptyg(x)$ & \code{\{\}}\\
+\bottomrule
+\end{tabular*}
+\end{center}
+In the shared example let $i$ identify the signal and $j$ the wait.
+Writing a single token for its singleton bag, we obtain
+\[
+ \emptyg(a)\step{\admit(i)} h_i
+ \step{\settle(i,\ok)}\fullg(a)
+ \step{\admit(j)} h_j
+ \step{\settle(j,\ok)}\emptyg(a).
+\]
+In the private example the wait needs $\fullg(b)$. Filling $a$ can
+never supply that token.
+
+A \emph{permit} is a token granting access. The shorthand
+$(\nu b)\bag{a^+,b^-}$ summarizes two distinct events. Admission consumes
+a permit at $a$ ($+$) and settlement issues one at a fresh $b$ ($-$).
+
+\insight{\textbf{Conservation.} Each live gate has exactly one token.
+It is empty, full, reserved by one call, or quarantined (closed to
+further calls after an uncertain outcome). Creation establishes the
+invariant. Each subsequent rule replaces one token by one at the same
+location, so two calls can never hold the same gate at once.}
+
+\parttitle{5}{What a provider would write}
+A \emph{binding} associates a K relation with one provider entry point.
+Its \emph{signature} gives the input and output patterns, which describe
+the permitted values. For a reference result the provider must also say
+where the location comes from. All three examples below return a gate.
+\[
+\begin{array}{rcl@{\qquad}l}
+ \fresh() &\mapsto& (\nu x)\,x & \text{initialize a new gate}\\
+ \mathsf{alias}(x) &\mapsto& x & \text{preserve the input location}\\
+ \mathsf{fetch}(b) &\mapsto& x & \text{take the stored reference }x\text{ from mailbox }b
+\end{array}
+\]
+Only the first allocates. In the last, the mailbox supplies $x$ at admission.
+
+\sub{A small declarative language}
+The following K value describes one gate. The brackets enclose an
+indexed product of two rules. The field \code{initial} names the state
+installed on creation.
+\begin{verbatim}
+{
+  initial: empty,
+  rules: [
+    {from: empty, on: signal,
+     after: {applied: full, unchanged: empty, unknown: poisoned}},
+    {from: full, on: wait,
+     after: {applied: empty, unchanged: full, unknown: poisoned}}
+  ]
+}
+\end{verbatim}
+The host's \emph{dispatcher} grants requests and records replies.
+It looks up the current state (\code{from}) and requested action (\code{on}).
+Duplicate pairs are invalid. A missing pair disables the request.
+Admission reserves the gate and retains the selected row.
+
+At settlement the dispatcher uses \code{after} to select the next state.
+In this example success means \code{applied}. Ordinary failure or a
+cancellation confirmed to have had no effect means \code{unchanged}.
+A fault with an uncertain effect means \code{unknown}, leaving the gate
+\code{poisoned}, with no enabled actions. Each provider must specify its
+own mapping. An error can occur after an effect has taken place.
+
+\sub{Generalizing the table}
+For a location with states $S$, requests $A$, reservations $H$ and
+local outcomes $O$, two pure K relations can describe the protocol.
+They run without external effects or further foreign calls.
+\[
+\admit:S\times A\rightharpoonup S\times H,\qquad
+\settle:D\longrightarrow S,\quad D\subseteq S\times H\times O .
+\]
+Both checks must terminate. The partial arrow permits admission to
+return no result. The request then waits. A successful admission returns
+the updated state and a record retained for this call. Settlement takes
+the \emph{current} state, that record and the outcome. Its domain $D$
+must cover every such reachable triple, even after other calls intervene.
+
+\insight{\textbf{Concurrent access.} In a pool of $d>0$ permits a reader
+can borrow one and a writer all $d$. Borrowing means taking the permits
+on admission and returning them on settlement. This enforces exclusion
+for writers while allowing readers to overlap.}
+
+\parttitle{6}{Composition with K}
+A call is \emph{demanded} when K needs its result. It can request
+admission once its argument is ready. At a foreign boundary this
+proposal requires a complete argument.
+\begin{center}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lp{.74\linewidth}@{}}
+\toprule
+\textbf{Expression} & \textbf{Demand at a foreign boundary}\\
+\midrule
+\code{f g} & A successful whole result of \code{f} supplies the input
+to \code{g}, including the locations it carries.\\
+\code{< f, g >} & Ordered choice tries \code{f} first. Only ordinary
+failure of \code{f} causes it to try \code{g} on the original input.\\
+\code{\{ f a, g b \}} & The same input reaches both fields. Allow either
+field to advance when both are unconditionally demanded. Construct the
+product after both succeed.\\
+\bottomrule
+\end{tabular*}
+\end{center}
+The reference evaluator visits fields in source order and can stop
+at the first failure. Preserve that order whenever a field that fails
+or runs forever could suppress an effect or change the result.
+
+The empty choice \kfail{} always fails. On an empty gate,
+\mbox{\code{< wait, signal >}} blocks at the first alternative. Waiting
+cannot trigger the second. In \mbox{\code{< signal <>, wait >}} the
+first alternative signals and then fails. The second receives the
+original reference and can consume the signal.
+
+If a provider reports an argument outside its declared domain, the
+binding chooses ordinary failure or a type error. A type error or a
+provider fault stops evaluation. The host separately determines the
+effect on each location.
+
+\sub{The joint step}
+The \emph{base system} $\base$ describes K execution before protocol
+checks. Its state $q$ contains control, values, $W$, references in scope
+and a ledger of admitted calls. A base step $q\step{\ell}_{\base}q'$
+routes each call event to participants using the binding and actual references.
+Admission records their names under $c$. Settlement must match this
+entry exactly once. It may also initialize fresh names in $B$.
+
+Let $s=(s_a)_a$ collect the protocol states, including reservations.
+Environment locations start in their supplied states. Other names start
+at $\bot$ (uncreated), which only initialization can change.
+The local \emph{view} $\view_a(\ell)$ gives $a$ its part of the event, including
+the phase, call identifier, local roles and any local outcome. For a
+nonparticipant, and for every location on $\tau$, the view is $\epsilon$,
+which leaves the local state unchanged.
+
+A configuration of the \emph{joint system} $\joint$ is a pair $C=(q,s)$.
+Write $s_a\step{u}_a s'_a$ for a local step with label $u$. A joint
+step is possible exactly when the conditions above the line hold.
+\[
+ \frac{q\step{\ell}_{\base}q'\qquad
+       \forall a\quad s_a\step{\view_a(\ell)}_a s'_a}
+      {(q,s)\step{\ell}_{\joint}(q',s')}.
+\]
+All changes take effect together. If one check refuses admission,
+nothing changes. After admission every permitted reply must remain
+acceptable. Whether a reply eventually arrives is a separate assumption.
+
+\insight{\textbf{Orthogonality.} Each protocol instance uses only its
+current state and its view of the K event. Passing a reference can
+change the participants in later events. It gives no instance direct
+access to the private state of another.}
+
+\parttitle{7}{Reasoning about a changing topology}
+For reasoning we index the state by every possible name. An uncreated
+location stays at $\bot$ until initialization. The host can omit these
+entries and store only the states of locations actually encountered.
+
+\sub{One history, several views}
+A \emph{history} is a sequence of event labels. For a finite history
+$w$, write $x\step{w}y$ for a path from $x$ to $y$ with exactly those
+labels, in order. The empty path leaves its starting state unchanged.
+Fix one consistent choice of fresh names throughout $w$. Its
+\emph{projection} $\pi_a(w)$ replaces each label $\ell$ by $\view_a(\ell)$
+and deletes every $\epsilon$. The following equivalence is the
+\emph{projection theorem}.
+\[
+ (q,s)\step{w}_{\joint}(r,t)
+ \quad\Longleftrightarrow\quad
+ q\step{w}_{\base}r\ \land\
+ \forall a\quad s_a\step{\pi_a(w)}_a t_a .
+\]
+The same $w$ must witness all paths. For example, a gate sees its
+initialization and the calls that use it. It skips a mailbox event
+that merely carries its name. The base path checks scope, freshness,
+routing and matching of admissions to settlements.
+
+\textit{Proof.} Projecting each joint step gives the base path and
+all local paths. Conversely, the empty history leaves every component
+unchanged. For a first event $\ell$, take the first step of each
+participating local path, labelled $\view_a(\ell)$, and an identity
+step elsewhere. The joint rule combines these with the base step
+labelled $\ell$. Apply induction to the remaining history. \hfill$\square$
+
+\sub{Why the choice of fresh names is immaterial}
+A renaming $\sigma$ is a bijection on names preserving their kinds
+and fixing the names supplied initially. It acts everywhere, including
+on references, state indices and labels. Require each base and local
+rule to respect renaming. The joint rule then gives
+\[
+ C\step{\ell}_{\joint} C'\quad\Longrightarrow\quad
+ \sigma C\step{\sigma\ell}_{\joint}\sigma C'.
+\]
+Indeed, $\sigma$ preserves freshness, equality and token multiplicities.
+Applying its inverse gives the converse. For finite histories the
+correspondence can be extended at each creation. Choosing between
+pending calls by the numeric order of private handles could violate
+this requirement.
+
+\sub{What may be changed}
+\textbf{Exchange.} Two adjacent events with disjoint participants
+have the same local projections in either order. If the base system
+allows the swap with the same endpoint, the joint system allows it too.
+Scope prevents moving a use of $a$ before its creation. A compiler
+must also preserve any observable ordering of effects.
+
+\textbf{Replacement.} A \emph{bisimulation} relates two machines'
+states so that, from any related pair, each move on either side has
+a match with the same label and related successors. With fixed routing,
+a local bisimulation relating the initial states extends to the joint
+systems by keeping all other components equal.
+
+\textbf{Observation.} A substitute for an existing K definition is
+\emph{transparent} if every caller sees the same set of outcomes and
+visible effects up to renaming. Compare maximal runs under identical
+assumptions about replies and scheduling. Distinguish success, ordinary
+failure, error, cancellation, an infinite run and deadlock. A log can
+be invisible to a K caller if it changes neither results nor progress.
+
+\insight{\textbf{Limit of the argument.} Renaming is bijective.
+Turning two fresh gates into one shared gate identifies two names.
+It changes the incidence graph and cannot be justified by renaming.}
+
+\parttitle{8}{Which executions can finish?}
+With no possible producer a wait on an empty gate must block. When
+two consumers compete for one signal the order can decide the outcome.
+
+\sub{A choice that matters}
+Start with two empty gates $a$ and $b$. The suffix \code{A} or \code{B}
+selects the gate. Each row gives two product fields, both required.
+Each call eventually succeeds once admitted. Count maximal histories
+by field and phase, ignoring internal K steps and renaming. A history
+is complete when both fields finish. Each field needs four events,
+an admission and a settlement for each of its two calls.
+\begin{center}
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}llrr@{}}
+\toprule
+\textbf{Left} & \textbf{Right} & \textbf{Complete} & \textbf{Deadlocked}\\
+\midrule
+\code{signalA waitB} & \code{signalB waitA} & 36 & 0\\
+\code{signalA waitB} & \code{waitA signalB} & 1 & 0\\
+\code{waitB signalA} & \code{waitA signalB} & 0 & 1\\
+\code{signalA waitA} & \code{waitA signalA} & 1 & 1\\
+\bottomrule
+\end{tabular*}
+\end{center}
+In the first row both signals must settle before either wait starts.
+The signals can interleave in six ways and so can the waits, giving
+$6\times6=36$ histories. The second row forces one order. In the
+third, neither field can start.
+
+In the last row the first signal enables two waits. If the left wait
+wins, the right field cannot reach the second signal. Each box in the
+diagram represents one call from admission through settlement.
+\begin{center}
+\begin{tikzpicture}[x=1cm,y=1cm,font=\small]
+\node[operation] (s) at (0,0) {left signal};
+\node[operation] (l) at (3.65,.58) {left wait};
+\node[operation] (r) at (3.65,-.58) {right wait};
+\node[operation] (u) at (7,-.58) {right signal};
+\node[operation] (v) at (10.3,-.58) {left wait};
+\node[anchor=west,text=copper,font=\sffamily\small\bfseries] (stop) at (5.8,.58) {Deadlock};
+\node[anchor=west,text=teal,font=\sffamily\small\bfseries] (done) at (12.1,-.58) {Done};
+\draw[flow,draw=copper] (s.east)--(l.west);
+\draw[flow,draw=copper] (l)--(stop);
+\draw[flow] (s.east)--(r.west);
+\draw[flow] (r)--(u);
+\draw[flow] (u)--(v);
+\draw[flow] (v)--(done);
+\end{tikzpicture}
+\end{center}
+
+Counting creation too, the shared example on page 1 has one complete
+history. In the private example the left field takes four steps and
+the right takes two before blocking. Choosing the two right steps
+among six gives $6\cdot5/2=15$ deadlocked histories.
+
+\sub{A bounded scheduling test}
+Let $F$ be the set of desired final configurations. In configuration
+$z$ the dispatcher issues a command $u$ to admit a call or await a
+reply. Let $N(z,u)$ be the set of possible next configurations,
+including replies that can arrive before a requested start. The
+dispatcher chooses the command and the environment chooses its outcome.
+Assume eventual replies or include permanent stalling as a losing outcome.
+\[
+ \mathcal W_0=F,\qquad
+ \mathcal W_{n+1}=F\cup\{z\mid\exists u\quad\varnothing\ne N(z,u)\subseteq\mathcal W_n\}.
+\]
+Thus $\mathcal W_n$ contains exactly the states from which the dispatcher
+can force the goal within $n$ events. Each step needs a command with
+at least one successor and all successors winning in the remaining
+budget. For the goal of finishing both fields, only the third row
+starts outside $\mathcal W_8$.
+
+\insight{\textbf{What a finite search establishes.} On a finite graph the
+increasing sequence stabilizes. Renaming removes irrelevant distinctions
+between fresh identities. It still distinguishes one gate from two, two
+from three, and so on. Unbounded creation can leave infinitely many
+configurations even after renaming.}
+
+\parttitle{9}{From a binding to an execution}
+An external binding selects one provider for a K relation. A provider
+may \emph{define} a foreign operation or \emph{substitute} for an
+existing K body. In either case the proposed protocol declarations
+specify how the call uses existing locations and introduces fresh ones.
+
+\sub{Obligations of the compiler and host}
+\textbf{Resolve.} Refer to K patterns and relations by their full
+canonical names, the identifiers derived from their definitions.
+The specification of a foreign definition must include observable
+creation, sharing and effect rules. Check static bindings when building
+the program. Check runtime bindings and the assumptions used to compile
+their callers when loading the program.
+
+\textbf{Select.} A substitute can decline on a pure eligibility test
+before admission. Then run the original K body once on the original
+input. After admission a retry could duplicate an effect or a creation.
+
+\textbf{Schedule.} Warn about missing producers or competing consumers.
+In the K Transducer Virtual Machine (kTVM), a tape is a stream between
+operations. A consumer can wait for a unit tape to finish.
+In the Unified Virtual Machine (uVM) host experiment the
+\code{WAIT} reply suspends an entire request. A sibling in the same
+request cannot then supply the required signal. Arrange the order
+before suspension or give the branches independent execution states.
+
+\textbf{Protect.} The \code{writes} declaration bounds which inputs the
+provider may modify. The host must preserve versions still needed by
+other callers, even for distinct handles to overlapping storage.
+Retain reservations until completion or confirmed safe cancellation,
+even if the ticket used to resume a request expires. Retire a location
+only after all references and outstanding obligations disappear.
+
+\sub{Reproducing the evidence}
+Run from the repository root with Lean 4.19, Node.js 22 and the project
+dependencies installed. The last command also needs the uVM WebAssembly
+toolchain.
+\begin{verbatim}
+lean formal/Protocol.lean
+node harness/experiments/synchronization/protocols.mjs
+node harness/experiments/synchronization/run.mjs
+\end{verbatim}
+The first experiment simulates allocation and dispatch for pages 1 and 8.
+It compares the table on page 5 with \code{semaphore.k} in K and kTVM.
+The five states (empty, full, signaling, waiting and poisoned) and six
+events (two requests and four replies) give 30 pairs. The input pattern,
+state pattern and step relation have the following canonical names.
+\begin{center}
+\small\ttfamily
+\begin{tabular}{@{}ll@{}}
+request[] & @AJ5FqHUJS8BgERHjeCWydrcUQzy6ArjmkhyjgFfNAFup\\
+state[]   & @j7hSAGx4PZXuH9hxsmexpWC7DsZLzaM3dJzgeS8fmvTV\\
+step      & @xWaEgwm7udSPrP76TtV9FTLAgSTmpfVSmt2dcjS24ydN\\
+\end{tabular}
+\end{center}
+The second experiment exercises tapes and suspension separately.
+
+\insight{\textbf{Scope of verification.} Lean checks the joint step model
+with supplied views, including projection, exchange, local replacement
+and the bounded scheduling criterion. The experiment simulates allocation
+and routing. Freshness, scope, and their preservation by a compiler remain
+proof obligations. The proposed protocol loader and automatic scheduler
+are outside today's implementation.}
+\end{document}

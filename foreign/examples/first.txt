@@ -1,0 +1,4 @@
+example.org/first@1
+On a nonempty finite K list return the first element unchanged, preserving
+its type. The adapter detects the empty list before calling the function.
+This is the only domain failure. No effects or additional conversions.
