@@ -12,13 +12,27 @@ or [try the browser REPL](https://fraczak.github.io/k/).
 | [File formats and tools](FILE_FORMATS.md) | [Object commands](FILE_FORMATS.md#object-commands), source, libraries and kVM artifacts |
 | [Standalone binaries](STANDALONE.md) | Native and Wasm compilers, polymorphic entry points and runners |
 | [Embedding uVM](STANDALONE.md#embedding-interfaces) | Implemented wire providers, live imports, suspension and CPU images |
-| [Foreign binding context](../foreign/README.md) | K pattern, examples, canonical name vectors and expected diagnostics |
-| [Foreign binding context and resource write contracts](FOREIGN_RELATIONS_DESIGN.md) | Design rationale, prototype status, ownership and acceptance cases |
-| [Provider protocols for K](../foreign/protocols.pdf) · [Source](../foreign/protocols.tex) | Proposed execution constraints, [proofs](SEMANTICS.md#provider-protocols) and [scheduling experiment](../harness/experiments/synchronization/README.md#provider-protocols) |
 | [Textual values](TEXTUAL_VALUES.md) | Unicode strings, tags, singleton ambiguity, and the JavaScript parser and printer |
 | [Using and writing codecs](CODECS.md) | [Codec commands](CODECS.md#codec-commands), module contract and a complete example |
 | [Wire format](../codecs/WIRE_FORMAT.md) | Pattern framing, binary payload encoding, and safe vs. trusted ingress |
 | [Glossary](DICTIONARY.md) | The vocabulary used in these guides |
+
+## Foreign relations
+
+The current [uVM embedding interfaces](STANDALONE.md#embedding-interfaces)
+take bindings directly from the host. The following documents describe
+the proposed external context and scheduling rules.
+
+1. [Foreign binding context](../foreign/README.md) defines the file format,
+   canonical names and resource write contracts. Start with the
+   [list example](../foreign/README.md#a-first-example) and [K pattern](../foreign/context.k).
+2. [Provider protocols for K](../foreign/protocols.pdf) ([source](../foreign/protocols.tex))
+   explains how calls coordinate through shared and newly created locations.
+   See the [proofs](SEMANTICS.md#provider-protocols) and
+   [scheduling experiments](../harness/experiments/synchronization/README.md#provider-protocols).
+3. [Implementation notes](FOREIGN_RELATIONS_DESIGN.md) cover compiler and host
+   responsibilities, ownership, acceptance cases and
+   [remaining work](FOREIGN_RELATIONS_DESIGN.md#evidence-and-remaining-work).
 
 ## Papers
 

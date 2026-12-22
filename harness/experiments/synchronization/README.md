@@ -43,15 +43,17 @@ a single transferable permission.
 
 ## 2. Competition for tokens
 
-[environment.k](environment.k) describes the product
-`{ f1 first, f2 second, f3 third }`. Each field names one occurrence.
+[environment.k](environment.k) constructs the token requirements and
+production rules for `{ f1 first, f2 second, f3 third }`. Each field
+identifies one call in this example.
 The pool starts empty for each invocation. Completing `first` successfully
 adds one `a` token. Starting `second` consumes it. The independent `third`
 requires and produces nothing. The runner offers `second` first in both
 live trials and varies the priority of the other two jobs.
 
-[arbiter.k](arbiter.k) defines a pure relation `choose`. Its inputs are a
-bag of available tokens and an ordered list of requested bags. Each
+[arbiter.k](arbiter.k) defines a pure relation `choose`. It relates a
+product of the available `pool` and the `waiting` list of requests to a
+decision that identifies the first satisfiable request. Each
 `skip` passes over an unsatisfied request. A `grant` carries the pool left
 after removing every required occurrence. If no request can run, the
 relation is undefined. The host interprets this as waiting.
@@ -68,8 +70,9 @@ commits just the successful grant. Claims `ab` and `ba` therefore never
 hold partial reservations while waiting for each other.
 
 The runner compares the K interpreter, the compiled kTVM relation and an
-independent subtraction algorithm for all 343 combinations of a pool and
-two requests of length zero through two.
+independent subtraction algorithm. A pool or request has seven list
+representations of length at most two. The lists `ab` and `ba` represent
+the same bag. One pool and two requests give 7³ = 343 ordered test cases.
 
 ## 3. Suspended foreign calls
 
@@ -148,6 +151,9 @@ The [finite experiment](protocols.mjs) extracts the gate rules from the
 K pattern. The driver interprets the rows and compares all 30 state/event
 pairs with a separate table and with [semaphore.k](semaphore.k) in the
 interpreter and kTVM. It checks the printed canonical names as well.
+The local event `unsuccessful` records a reply confirming no effect.
+The gate returns to its earlier state. An ordinary K failure can occur
+later, for example when a caller matches the returned tag with `/ok`.
 
 For the opening example, the driver parses both K expressions and
 simulates allocation at successful settlement. It explores all starts
@@ -159,8 +165,10 @@ the product fork. It also checks that reusing a live name is rejected.
 | `newGate { signal left, wait right }` | 1 | 0 |
 | `{ newGate signal left, newGate wait right }` | 0 | 15 |
 
-For the scheduling examples the driver starts with two existing gates
-and models unit-valued calls. It uses the K relation to explore
+For the scheduling examples the driver starts with two existing gates.
+Each call has unit input and output. The driver supplies a reference to
+gate A or B according to the suffix, so the second call can use a
+different gate even though the first returns unit. It uses `step` to explore
 enabled prefixes of a product. Independently, it enumerates all 70
 interleavings of two four-event branches, projects each onto the two
 semaphores and checks that both methods accept exactly the same words.

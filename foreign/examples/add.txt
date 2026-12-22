@@ -1,5 +1,6 @@
 example.org/add@1
 example.org/Vector@1 denotes a finite vector of signed 32-bit integers.
-For equally long dst and src return their entry values added pointwise
-with signed 32-bit wraparound. Detect unequal lengths before invocation
-as the only domain failure. Preserve all observable input versions.
+Accept any pair of vectors dst and src. For equal lengths return their
+pointwise sum at entry with signed 32-bit wraparound under the tag ok.
+For unequal lengths return unit under the tag unsuccessful without
+writing either vector. Preserve all observable input versions.

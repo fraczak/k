@@ -73,19 +73,19 @@ object. We call the point at which calls synchronize through that
 reference a \emph{location}.
 
 \sub{One creation or two?}
-A K relation takes one input and may return a value or report that
-it is undefined on that input (\emph{ordinary failure}).
-In \code{f g} the result of \code{f}
-becomes the input of \code{g}. A product \code{\{ f left, g right \}}
-passes the same input to both relations and names their results
-\code{left} and \code{right}. The empty product \code{\{\}} is the
-\emph{unit} value.
+A K relation is binary. A pair $(x,y)$ belongs to it when input $x$
+yields output $y$. In pure K each input has at most one output.
+In \code{f g} the output of \code{f} becomes the input of \code{g}.
+The product \code{\{ f left, g right \}} relates $x$ to a product whose
+fields \code{left} and \code{right} are the respective results on $x$.
 
-Consider a gate with two states, empty and full. On unit input,
-\code{newGate} creates an empty gate and returns a reference to it.
-The operation \code{signal} fills an empty gate and \code{wait}
-empties a full one. Both return unit. Each operation reserves the
-gate until it finishes. A call whose precondition is unmet must wait.
+Now consider three foreign operations. Given the empty product
+\code{\{\}} (unit), \code{newGate} creates an empty gate and returns
+a reference to it. Given a gate reference, \code{signal} fills an empty
+gate and \code{wait} empties a full one. Both return unit. Each reserves
+the gate until it finishes. A call must wait until the gate is ready.
+The unit input alone cannot determine a fresh reference. The execution
+context keeps track of which names have already been used.
 
 \begin{center}
 \begin{tikzpicture}[x=1cm,y=1cm]
@@ -119,11 +119,10 @@ is possible. A finite execution that cannot advance while work remains
 is \emph{deadlocked}. The left product can finish. Every maximal
 execution of the right product deadlocks.
 
-\insight{\textbf{Copying a reference preserves a meeting point. Repeating
-the operation that produced it can create a different meeting point.}
-A compiler that distributes \code{newGate} over this product changes
-the behavior of the program. So does a compiler that merges the two
-calls on the right into a single shared computation.}
+\insight{\textbf{Copying a reference preserves sharing. Repeating creation
+changes it.} The input and output patterns alone cannot express this
+difference. Distributing \code{newGate} over the product introduces a
+deadlock. Merging the two calls on the right removes one.}
 
 \sub{One rule for many locations}
 The provider writes one protocol for gates. Each gate has its own
@@ -157,8 +156,9 @@ reference to that location or the context supplies one. Membership in $W$
 alone gives no access. Names support equality and classification by kind.
 Their numeric representation carries no meaning.
 
-A location is \emph{live} from its creation until the host retires it
-by removing its protocol instance. The host can represent a reference
+A location is \emph{live} from creation until retirement. Retirement
+requires that no references or outstanding obligations remain.
+The host can represent a reference
 by an opaque \emph{handle}, a value it resolves to the location.
 After retirement the host may reuse storage only if old handles can
 never refer to the new occupant.
@@ -222,7 +222,7 @@ from $s$ to $t$. Such an event is \emph{enabled} at $s$ if at least one
 such $t$ exists.
 
 Each completed call has two events. \emph{Admission} grants access
-and starts the call. \emph{Settlement} records its outcome and discharges
+and starts the call. \emph{Settlement} records its outcome and ends
 its reservations. A suspended invocation is still outstanding.
 
 \sub{The local view of a call}
@@ -322,16 +322,16 @@ marking directly at settlement. This use of named tokens draws on
 \href{https://arxiv.org/abs/1011.3964}{Rosa-Velardo and de Frutos-Escrig's Petri nets with names}.
 
 \sub{Three rules describe arbitrarily many gates}
-The table summarizes the successful cases. In the first row
-$\varnothing$ denotes the empty bag. No gate exists yet at admission.
-The host records the admitted call and introduces $a$ at settlement.
+The table summarizes successful calls. Creating a gate requires no
+existing gate, so the admission bag is empty ($\varnothing$).
+The host records the call and introduces $a$ at settlement.
 The other rows act at the input gate $x$.
 \begin{center}
 \begin{tabular*}{.95\linewidth}{@{\extracolsep{\fill}}llll@{}}
 \toprule
 \textbf{Call} & \textbf{Take at admission} & \textbf{Give on success} & \textbf{Return}\\
 \midrule
-$\fresh()$ & $\varnothing$ & $\emptyg(a)$, fresh $a$ & $a$\\
+$\fresh(\code{\{\}})$ & $\varnothing$ & $\emptyg(a)$, fresh $a$ & $a$\\
 $\signal(x)$ & $\emptyg(x)$ & $\fullg(x)$ & \code{\{\}}\\
 $\wait(x)$ & $\fullg(x)$ & $\emptyg(x)$ & \code{\{\}}\\
 \bottomrule
@@ -348,9 +348,9 @@ Writing a single token for its singleton bag, we obtain
 In the private example the wait needs $\fullg(b)$. Filling $a$ can
 never supply that token.
 
-A \emph{permit} is a token granting access. The shorthand
-$(\nu b)\bag{a^+,b^-}$ summarizes two distinct events. Admission consumes
-a permit at $a$ ($+$) and settlement issues one at a fresh $b$ ($-$).
+A \emph{permit} is a token granting access. Here $\fullg(a)$ permits
+one wait. The signal produces it at settlement and the wait consumes it
+at admission. The two events can occur at different times.
 
 \insight{\textbf{Conservation.} Each live gate has exactly one token.
 It is empty, full, reserved by one call, or quarantined (closed to
@@ -365,12 +365,13 @@ the permitted values. For a reference result the provider must also say
 where the location comes from. All three examples below return a gate.
 \[
 \begin{array}{rcl@{\qquad}l}
- \fresh() &\mapsto& (\nu x)\,x & \text{initialize a new gate}\\
+ \fresh(\code{\{\}}) &\mapsto& (\nu x)\,x & \text{initialize a new gate}\\
  \mathsf{alias}(x) &\mapsto& x & \text{preserve the input location}\\
  \mathsf{fetch}(b) &\mapsto& x & \text{take the stored reference }x\text{ from mailbox }b
 \end{array}
 \]
-Only the first allocates. In the last, the mailbox supplies $x$ at admission.
+Only the first creates a location. The last reserves the stored reference
+at admission and returns it on success.
 
 \sub{A small declarative language}
 The following K value describes one gate. The brackets enclose an
@@ -393,8 +394,8 @@ Duplicate pairs are invalid. A missing pair disables the request.
 Admission reserves the gate and retains the selected row.
 
 At settlement the dispatcher uses \code{after} to select the next state.
-In this example success means \code{applied}. Ordinary failure or a
-cancellation confirmed to have had no effect means \code{unchanged}.
+An effective signal or wait means \code{applied}. A reply reporting
+no effect or a confirmed cancellation leaves the gate \code{unchanged}.
 A fault with an uncertain effect means \code{unknown}, leaving the gate
 \code{poisoned}, with no enabled actions. Each provider must specify its
 own mapping. An error can occur after an effect has taken place.
@@ -419,9 +420,8 @@ on admission and returning them on settlement. This enforces exclusion
 for writers while allowing readers to overlap.}
 
 \parttitle{6}{Composition with K}
-A call is \emph{demanded} when K needs its result. It can request
-admission once its argument is ready. At a foreign boundary this
-proposal requires a complete argument.
+A call is \emph{demanded} when K needs its outcome. A demanded foreign
+call can request admission once its whole argument is ready.
 \begin{center}
 \begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lp{.74\linewidth}@{}}
 \toprule
@@ -437,25 +437,24 @@ product after both succeed.\\
 \bottomrule
 \end{tabular*}
 \end{center}
-The reference evaluator visits fields in source order and can stop
-at the first failure. Preserve that order whenever a field that fails
-or runs forever could suppress an effect or change the result.
+The reference evaluator visits fields in source order and stops at
+the first failure. Reordering must preserve observable effects, results,
+failure and divergence.
 
-The empty choice \kfail{} always fails. On an empty gate,
-\mbox{\code{< wait, signal >}} blocks at the first alternative. Waiting
-cannot trigger the second. In \mbox{\code{< signal <>, wait >}} the
-first alternative signals and then fails. The second receives the
-original reference and can consume the signal.
+The empty choice \kfail{} always fails. A blocked call has yet to settle.
+For example, \mbox{\code{< wait, signal >}} blocks on an empty gate.
+In \mbox{\code{< signal <>, wait >}}, the signal succeeds before the first
+arm fails. Choice restores the original reference. The gate stays full,
+so the wait can proceed.
 
-If a provider reports an argument outside its declared domain, the
-binding chooses ordinary failure or a type error. A type error or a
-provider fault stops evaluation. The host separately determines the
-effect on each location.
+A foreign definition is total on its domain. An expected alternative
+such as \code{unsuccessful} is a result. A subsequent K match such as
+\code{/ok} can fail. A type error or provider fault stops evaluation.
 
 \sub{The joint step}
-The \emph{base system} $\base$ describes K execution before protocol
-checks. Its state $q$ contains control, values, $W$, references in scope
-and a ledger of admitted calls. A base step $q\step{\ell}_{\base}q'$
+The \emph{base system} $\base$ models execution of K with foreign calls
+before protocol checks. Its state $q$ contains control, values, $W$,
+references in scope and a ledger of admitted calls. A base step $q\step{\ell}_{\base}q'$
 routes each call event to participants using the binding and actual references.
 Admission records their names under $c$. Settlement must match this
 entry exactly once. It may also initialize fresh names in $B$.
@@ -486,9 +485,9 @@ change the participants in later events. It gives no instance direct
 access to the private state of another.}
 
 \parttitle{7}{Reasoning about a changing topology}
-For reasoning we index the state by every possible name. An uncreated
-location stays at $\bot$ until initialization. The host can omit these
-entries and store only the states of locations actually encountered.
+We index the state by every possible name. An uncreated location stays
+at $\bot$. We keep the last state of a retired location and forbid
+further events there. The host need store only live instances.
 
 \sub{One history, several views}
 A \emph{history} is a sequence of event labels. For a finite history
@@ -560,12 +559,12 @@ With no possible producer a wait on an empty gate must block. When
 two consumers compete for one signal the order can decide the outcome.
 
 \sub{A choice that matters}
-Start with two empty gates $a$ and $b$. The suffix \code{A} or \code{B}
-selects the gate. Each row gives two product fields, both required.
-Each call eventually succeeds once admitted. Count maximal histories
-by field and phase, ignoring internal K steps and renaming. A history
-is complete when both fields finish. Each field needs four events,
-an admission and a settlement for each of its two calls.
+Start with two empty gates $a$ and $b$. Here every call relates unit
+to unit. The context supplies the gate reference, $a$ for suffix
+\code{A} and $b$ for \code{B}. Both fields must finish. Every admitted
+call eventually succeeds. Each field needs four events, admission and
+settlement for each call. Count maximal histories by field and phase,
+ignoring internal K steps and renaming.
 \begin{center}
 \begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}llrr@{}}
 \toprule
@@ -633,10 +632,10 @@ from three, and so on. Unbounded creation can leave infinitely many
 configurations even after renaming.}
 
 \parttitle{9}{From a binding to an execution}
-An external binding selects one provider for a K relation. A provider
-may \emph{define} a foreign operation or \emph{substitute} for an
-existing K body. In either case the proposed protocol declarations
-specify how the call uses existing locations and introduces fresh ones.
+An external binding names one provider. A \emph{definition} gives a
+K relation its meaning through a foreign specification. A
+\emph{substitute} implements an existing K body. The proposed protocol
+declarations specify how calls use locations and introduce fresh ones.
 
 \sub{Obligations of the compiler and host}
 \textbf{Resolve.} Refer to K patterns and relations by their full
@@ -682,9 +681,9 @@ state pattern and step relation have the following canonical names.
 \begin{center}
 \small\ttfamily
 \begin{tabular}{@{}ll@{}}
-request[] & @AJ5FqHUJS8BgERHjeCWydrcUQzy6ArjmkhyjgFfNAFup\\
+request[] & @y3bzGCTQxTLY5qgsyqA4MsSxyfx8GrgvgLc3h9uiQGbF\\
 state[]   & @j7hSAGx4PZXuH9hxsmexpWC7DsZLzaM3dJzgeS8fmvTV\\
-step      & @xWaEgwm7udSPrP76TtV9FTLAgSTmpfVSmt2dcjS24ydN\\
+step      & @5u6h3L86h2TFFdi9B2rj7vjDQ5vY8BZzRhf4LXcCRt8q\\
 \end{tabular}
 \end{center}
 The second experiment exercises tapes and suspension separately.

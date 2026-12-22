@@ -6,7 +6,6 @@ import { createUVMLiveSession } from "../../uvm/live-session.mjs";
 
 export const failed = Symbol("ordinary K failure");
 export const declined = Symbol("provider declined before accepting");
-export const domain = Symbol("recognized domain failure");
 
 function model(binding, available, body) {
   const definition = binding.relation.define;
@@ -19,11 +18,7 @@ function model(binding, available, body) {
   return input => {
     const result = invoke(input, provider);
     if (result === declined && !definition) return body(input);
-    if (result === domain && definition) {
-      if (definition.failure === "undefined") return failed;
-      throw new Error("TYPE");
-    }
-    if (result === declined || result === domain || (definition && result === failed)) {
+    if (result === declined || result === undefined || (definition && result === failed)) {
       throw new Error("PROVIDER");
     }
     return result;
@@ -36,33 +31,23 @@ const never = () => assert.fail("Unexpected K fallback or choice arm");
 export function checkSemantics(bindings, bind = model) {
   for (const when of ["static", "runtime"]) {
     for (const carrier of ["wire", "live"]) {
-      for (const failure of ["undefined", "type_error"]) {
-        const first = structuredClone(bindings["first-static"]);
-        first.when = when;
-        first.provider.carrier = carrier;
-        first.relation.define.failure = failure;
-        const available = new Map();
-        assert.throws(() => bind(first, available, never), { message: when === "static" ? "LINK" : "LOAD" });
-        let calls = 0;
-        available.set("first", items => {
-          if (!items.length) return domain;
-          calls++;
-          return functions.first(items);
-        });
-        const head = bind(first, available, never);
-        available.clear(); // Replacing the inventory must not change this instance.
-        assert.equal(head([7, 2]), 7);
-        const empty = [];
-        const run = () => choice(head(empty), () => empty);
-        if (failure === "undefined") assert.equal(run(), empty);
-        else assert.throws(run, { message: "TYPE" });
-        assert.equal(calls, 1);
-        for (const fault of ["MALFORMED", "DEVICE", "INVALID_HANDLE"]) {
-          const bad = bind(first, new Map([["first", () => { throw new Error(fault); }]]), never);
-          assert.throws(() => choice(bad([7]), never), { message: fault });
-        }
-        const bad = bind(first, new Map([["first", () => declined]]), never);
-        assert.throws(() => bad([7]), { message: "PROVIDER" });
+      const first = structuredClone(bindings["first-" + when]);
+      first.provider.carrier = carrier;
+      const available = new Map();
+      assert.throws(() => bind(first, available, never), { message: when === "static" ? "LINK" : "LOAD" });
+      available.set("first", functions.first);
+      const lookup = bind(first, available, never);
+      available.clear(); // Replacing the inventory must not change this instance.
+      assert.deepEqual(lookup([7, 2]), { ok: 7 });
+      // Both tags are ordinary values. Only a subsequent K match can fail.
+      assert.deepEqual(choice(lookup([]), never), { unsuccessful: {} });
+      for (const fault of ["MALFORMED", "DEVICE", "INVALID_HANDLE"]) {
+        const bad = bind(first, new Map([["first", () => { throw new Error(fault); }]]), never);
+        assert.throws(() => choice(bad([7]), never), { message: fault });
+      }
+      for (const signal of [declined, failed, undefined]) {
+        const bad = bind(first, new Map([["first", () => signal]]), never);
+        assert.throws(() => choice(bad([]), never), { message: "PROVIDER" });
       }
     }
 
@@ -128,13 +113,19 @@ export function checkSemantics(bindings, bind = model) {
     return functions.addInPlace({ ...args, dst: args.dst.slice() });
   }], ["add", never]]), never);
   for (const run of [destructive, allocating]) {
+    const unequal = { ...views, src: original.subarray(0, 1) };
+    assert.deepEqual(choice(run(unequal), never), { unsuccessful: {} });
+    assert.deepEqual([...original], [1, 2, 3]);
     for (const order of [["sum", "sibling"], ["sibling", "sum"]]) {
       const product = {};
-      for (const arm of order) product[arm] = arm === "sum" ? [...run(views)] : [...views.dst];
+      for (const arm of order) product[arm] = arm === "sum" ? [...run(views).ok] : [...views.dst];
       assert.deepEqual(product, { sum: [3, 5], sibling: [2, 3] });
     }
     const laterFailure = () => { run(views); return failed; };
     assert.deepEqual(choice(laterFailure(), () => [...views.dst]), [2, 3]);
     assert.deepEqual([...original], [1, 2, 3]);
   }
+  // Check the routine's no-write promise even without the isolating adapter.
+  assert.deepEqual(functions.addInPlace({ dst: original, src: views.src }), { unsuccessful: {} });
+  assert.deepEqual([...original], [1, 2, 3]);
 }

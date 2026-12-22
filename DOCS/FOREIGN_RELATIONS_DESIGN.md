@@ -1,23 +1,22 @@
 # K foreign binding context and resource write contracts
 
-This document specifies the proposed contract, its acceptance cases,
-and the evidence from the uVM prototype. For runnable host APIs, start
-with [embedding interfaces](STANDALONE.md#embedding-interfaces).
-The [uVM paper](../paper/uvm.pdf) explains why the same sharing rules
-apply to structural, packed, and foreign operations.
+These notes cover implementation choices, acceptance cases and evidence
+from the uVM prototype. The [binding specification](../foreign/README.md)
+defines the context format. [Provider protocols for K](../foreign/protocols.pdf)
+defines the proposed scheduling model. For runnable host APIs, start with
+[embedding interfaces](STANDALONE.md#embedding-interfaces).
 
-| Available in this branch | Proposed extensions |
+| Implemented | Proposed extensions |
 | --- | --- |
-| Required live imports identified by qualified operation IDs | External K context, derived names for foreign-defined relations, and selectable domain-failure policies |
+| Required live imports identified by qualified operation IDs | External K context and derived names for total foreign definitions |
 | Optional closed-wire providers keyed by existing K names and layouts | Optional live providers and compiler-selected direct calls |
 | Host-managed lifetimes, suspension, and queued work in the device tests | Write declarations checked by the compiler and loader, including isolation of overlapping inputs |
 | CPU image and PNG operations, guarded binary64 multiplication | Measurement of a resident pipeline on a physical GPU |
 
 ## External binding context
 
-A K program calls a relation by ordinary K
-composition. An external **binding context** describes how foreign code supplies that
-relation. The context file is a [textual K value](TEXTUAL_VALUES.md) checked
+An external **binding context** associates each listed K relation with
+one provider. The context file is a [textual K value](TEXTUAL_VALUES.md) checked
 against the [context pattern](../foreign/context.k). Full canonical names
 are `string[]` values. Fixed choices such as `static` and `runtime` are tags. The
 [format specification](../foreign/README.md) defines the fields, canonical
@@ -29,7 +28,7 @@ The design requires no changes to K source syntax.
 
 | What gives the relation its meaning? | Bound when building the executable | Bound when instantiating the executable |
 | --- | --- | --- |
-| **A foreign operation.** Its declaration defines a K relation with an input/output contract and a failure policy. | Resolve and statically link a conforming implementation. An unresolved required call is a build error. | Emit a required typed slot. The host must supply one selected, conforming implementation before evaluation. |
+| **A foreign operation.** Its specification and joint signature define a total operation on its declared domain. | Resolve and statically link a conforming implementation. An unresolved required call is a build error. | Emit a required typed slot. The host must supply one selected, conforming implementation before evaluation. |
 | **An existing K body.** A provider may accelerate the identified relation on a stated domain. | Link the provider or emit a direct instruction. Keep the K body available wherever the guard can decline. | Emit an optional typed slot. Run the K body if the provider is absent, incompatible or declines. |
 
 A build can combine these choices per relation. The **host context** is the set of
@@ -43,13 +42,17 @@ Choose the argument representation after resolving the joint K signature. A requ
 foreign function on portable K data can use a byte-frame adapter. An optional
 substitute for a K body that routes an image needs an adapter that can borrow a live
 image. In both cases the kind of binding determines whether a K fallback exists.
-The representation belongs to the provider ABI and leaves the canonical K name and
-declared failure policy intact. If a provider accepts only wire bytes, it is
+The representation belongs to the provider ABI and preserves the canonical
+K name and signature. If a provider accepts only wire bytes, it is
 ineligible at a call that must preserve a live resource. An ineligible provider follows
 the required or optional rule in the table above. Readback is an explicit operation.
 
-Use a unary K relation as the public call shape. Several arguments or results form an
-ordinary K product. Start with portable values and a whole operation, such as decoding
+Every K relation is binary. It relates an input value to an output value.
+For example, multiplication relates a product containing both operands to
+a product containing the result and flags. The adapter can pass the operands
+as separate arguments to a foreign function.
+
+Start with portable values and a whole operation, such as decoding
 and transforming an image in one host call. Introduce a typed live handle when K needs
 to pass that same resource between calls, retain it, or choose what happens to it next.
 The compiler can specialize a numeric call while preserving the same public convention.
@@ -76,25 +79,24 @@ routing](PATTERNS.md)
 
 | Identity | How to establish it | What it identifies |
 | --- | --- | --- |
-| Foreign operation | Give it a qualified, versioned name, for example `image.example/dimensions@1`, and pin its immutable specification. | The operation a provider promises to perform, including its domain, result meaning, observable behavior, and recognizable domain failure. |
+| Foreign operation | Give it a qualified, versioned name, for example `image.example/dimensions@1`, and pin its immutable specification. | The domain, the meaning of every possible result and any observable effects. |
 | K relation | An accelerated relation already has its canonical name. For a foreign-defined relation, derive a canonical K name from its semantic declaration as described below. | The K contract referenced by programs and by other context entries. |
 | Provider implementation | For a Git source provider, record the repository, object-hash algorithm, full commit ID, path, and entry point. For a prebuilt binary record its content digest, target, and ABI. | The code selected for a particular build or instance. A linker symbol, library path, or process command locates that code. |
 
-For a foreign-defined relation, we propose hashing a versioned, unambiguously encoded
-tuple with a tag reserved for foreign relation definitions. The tuple contains the
-foreign operation's immutable identity, the canonical joint K signature, any conversions
-or domain rules that affect observable results, and the K failure policy. Apply K's
-full canonical name encoding to that definition. Compute the name from that declaration
-alone. Moving the entry or editing an unrelated binding preserves it. Consumers use
-the resulting name. The context pins the domain and conversion rules in the semantic document.
+For a foreign definition, hash the qualified operation ID, the digest of
+its specification and the joint input and output terms.
+The specification fixes the domain and any conversions affecting a K
+observation. The encoding has a reserved prefix and version. Apply K's
+full name encoding to this declaration alone. Moving the entry or editing
+an unrelated binding preserves its name.
 See the [encoding and name vectors](../foreign/README.md#canonical-identity).
 
 If a particular source function *is* the specification, pin its repository, full Git
-object ID, and entry in the semantic declaration. Pin any dependencies or numeric rules
+object ID, path and entry in the semantic document. Pin any dependencies or numeric rules
 on which its meaning depends. If several implementations implement a separately pinned
 specification, their commits belong in their respective provider records. A rebuild, a
 new library location, or a switch between static and runtime binding then preserves the
-K name. Changing the specified operation, joint contract, or observable failure policy
+K name. Changing the specified operation or joint contract
 changes the name. A source pin identifies the revision examined. A binary digest identifies
 the artifact actually loaded. Conformance to the operation requires separate evidence.
 
@@ -113,38 +115,36 @@ including on inputs where that definition differs from a machine multiply.
 [K arithmetic definitions](../Examples/ieee-arithmetics.k) ·
 [Guard and equivalence argument](#equivalence-on-the-exact-normal-domain)
 
-### Who interprets failure?
+### Results, undefinedness and type errors
 
-A foreign function is total on its declared domain. It takes its own arguments and
-returns its own result. The **adapter** converts a successful result to K and
-recognizes the specified domain failure, either by checking a precondition before
-calling or by observing a declared failure signal. The **K binding** assigns the
-meaning of that failure. Each foreign-defined relation chooses one of two policies
-explicitly.
+A foreign definition must supply a value for every input in its declared
+domain. Establish the preconditions of the underlying routine before calling
+it. If the signature admits an expected case the routine cannot process,
+the adapter must implement that case as specified or the provider is ineligible.
 
-| Observation | Undefined policy | Type-error policy |
-| --- | --- | --- |
-| The adapter receives a valid result. | Return the result. | Return the result. |
-| The adapter establishes the declared domain failure. | Produce ordinary K failure (`<>`). In ordered choice, try the next arm on the original input. | Stop evaluation with a type error at the call. The enclosing choice cannot recover from it. |
-| The input frame is malformed, a live handle is invalid, the provider violates the output contract, or an unrelated device fault occurs. | Report the boundary or execution error. | Report the boundary or execution error. |
+For example, [`first`](../foreign/README.md#a-first-example) accepts every
+`list[X]`. Its result pattern is `result[X] = < X ok, {} unsuccessful >`.
+On the empty list it returns `unsuccessful`. A caller can inspect that
+value or compose the operation with `/ok`. The match fails on
+`unsuccessful`, so an enclosing choice can try another arm. The tags
+are local to this example. They have no special meaning to the binder.
 
-Consider a foreign operation that returns the first element of a nonempty list.
-Expose it through two K relations, both admitting lists including the empty list and
-both using the same provider entry. The adapter can recognize empty input before
-calling. On a nonempty list both relations return the first element. On the empty
-list the undefined-policy relation lets a surrounding choice supply a default. The
-type-error relation stops at the call. The two declarations therefore receive distinct
-canonical K names. Declaring the K input itself to be a nonempty list would instead
-reject the example at the input boundary.
+Patterns also determine the wire encoding. With element pattern
+`< {} blue, {} red >`, the one-element list containing `red` has payload
+`011` under the usual list pattern. A pattern permitting only `cons` at
+the root omits the first choice bit and encodes the same value as `11`.
+The sender and receiver must agree on the encoding before sharing payload
+bits. Check the [envelope](../codecs/WIRE_FORMAT.md) and perform any
+needed conversion explicitly.
 
-For a function that can crash outside its domain, the binding must specify an
-observable way to recognize the failure it promises to interpret. A checked
-precondition, a documented status, or a specific exit observed by an isolated process
-adapter can establish it. A native crash that terminates the evaluator leaves no
-continuation to resume. A binding that needs to translate such a crash must provide
-containment or establish the precondition before entry. An optional accelerator's
-decision to decline is separate from both failure policies. Once it accepts an input
-it owes the same success or ordinary failure as the K body.
+A mismatch can cause a crash or a plausible but wrong answer. Reject
+incompatible patterns as early as possible. Neither a type error nor
+a provider fault authorizes trying another choice arm. An envelope
+cannot establish that a provider obeyed its own declared encoding.
+
+A substitute has a separate obligation. It can decline before accepting
+a call. On acceptance it must reproduce the behavior of the original K
+body, including ordinary failure wherever that body fails.
 
 ### Resource access in a foreign binding
 
@@ -158,21 +158,24 @@ use paths of field and tag steps.
 
 The set is an upper bound the adapter can rely on. A marked argument may be both read
 and written. Unlisted input positions are read-only. An explicitly empty set promises
-read-only access to every input resource. Use `writes: unknown` to make no such promise.
+read-only access to every input resource. The field is mandatory. Use
+`writes: unknown` to make no such promise.
 In that case use an adapter that already preserves input versions, or isolate every
 potentially writable input. A required binding must be rejected if the host cannot
 provide the promised K behavior. A provider that writes beyond its declared set
 violates its binding contract.
 
-For example, consider vector addition with two input fields, `dst` and `src`.
-The K operation returns their elementwise sum using both inputs' values at entry.
+For example, consider [vector addition](../foreign/examples/add.txt) with two
+input fields, `dst` and `src`. For equal lengths it returns the elementwise
+sum of the entry values under `ok`. Otherwise it returns `unsuccessful`
+without writing either vector.
 A foreign implementation that adds into `dst` declares that position writable and
 borrows `src` for reading. The adapter can copy `dst`, run the destructive routine
 on the copy, and publish it on success. An implementation that allocates its own
 result can declare an empty write set for the same K relation.
 
 Aliasing matters even within a single call. In backing storage `[1, 2, 3]`, let
-`dst` cover the last two elements and `src` the first two. The specified result is
+`dst` cover the last two elements and `src` the first two. The expected sum is
 `[3, 5]`. A forward loop writing directly to the shared storage reads its first
 write back through `src` and produces `[3, 6]`. Distinct handles can cover
 overlapping storage. Reuse therefore needs evidence about the underlying regions,
@@ -183,7 +186,7 @@ and writes protected until the device completes or confirms safe cancellation.
 The compiler can use the declaration to share reads, prepare private write arguments,
 or reuse dead storage when the host can guarantee exclusive access. An optimization
 is optional. Preserving the declared K behavior is mandatory, including when the
-foreign call or a later product field fails. The same rule applies to static and
+caller rejects the result or a later product field fails. The same rule applies to static and
 runtime binding. A late-bound provider must fit the access assumptions compiled into
 its slot, or an adapter must isolate its extra writes. Record assumptions used by
 generated code in the artifact's build identity.
@@ -202,9 +205,16 @@ operations. The execution context maps calls to protocol instances, sharing
 one instance across aliases. A start requires a joint grant. Every admitted
 call must be able to settle even after other calls intervene.
 
-For example, one permit can serialize two accesses to an image. A rule that
-requires one particular access to finish first also needs a dependency.
-Either policy still requires the entry values promised by the write contract.
+Consider `{ f1 left, f2 right }`. For exclusion, let both calls borrow
+the same permit for the underlying resource. Either can start first.
+For precedence, let `f1` produce a signal on successful completion and
+require `f2` to consume it before starting. Scope the signal to this
+product invocation so another invocation cannot release the waiting call.
+Both rules preserve the obligation to protect the input versions.
+
+Protocol state has its own lifetime. Once a signal has settled, a later
+failure of the choice arm restores the caller's input but leaves the signal
+in place. This behavior must be specified for the foreign operation.
 The [finite experiment](../harness/experiments/synchronization/README.md#provider-protocols)
 checks this scheduling model independently of the binding format and loader.
 
@@ -244,11 +254,11 @@ The following cases apply to the proposed compiler and host integration.
 | Test for the proposed interface | Acceptance criterion |
 | --- | --- |
 | Read a valid context, then try an alias, a shortened name, a wrong-kind reference, and a signature that loses a shared variable. | The valid binding resolves. Each invalid reference or incompatible binding is diagnosed before evaluation. |
-| Reorder unrelated entries, change the provider build, and switch binding time. Then change the failure policy or the pinned semantic specification. | The first three changes preserve the K relation name. Each semantic change produces a distinct name. |
-| Run the list example through static and runtime bindings, inside ordered choice. Inject a malformed provider result separately. | Both bindings return the same element on success, agree on the two empty-list outcomes, and report the malformed result as a provider error. |
+| Reorder unrelated entries, change the provider build, and switch binding time. Then change the output pattern or the pinned specification. | The first three changes preserve the K relation name. Each semantic change produces a distinct name. |
+| Run `first` through static and runtime bindings. Compare the raw result with the result after `/ok`. Inject a malformed reply separately. | Both bindings return `ok` with the head or `unsuccessful` for the empty list. Only the K match can select the next arm. The malformed reply causes an error. |
 | Instantiate two contexts with different conforming providers. Remove a required provider and then, separately, remove an optional one. | Each instance uses its chosen provider. The missing required binding fails to load. The missing optional binding executes K. |
-| Bind the same foreign-defined relation on portable data through byte-frame and live adapters. Exercise success and the declared domain failure under each policy. | For each declaration the adapters agree on the canonical K name, returned value or failure, and behavior inside ordered choice. |
-| Bind allocating and destructive implementations of vector addition. Give them overlapping views in two distinct handles. Repeat with the input retained by a sibling and with an ordinary failure after addition. | Both bindings return `[3, 5]` on success. The caller still sees `[1, 2, 3]`. A sibling or fallback returning the destination view sees `[2, 3]`. An incompatible write set requires isolation or an ineligible provider. |
+| Bind `first` through wire and live adapters. Try both output variants and an incompatible input envelope. | The adapters agree on the canonical name, result and behavior inside choice. Reject the incompatible envelope before invocation. |
+| Give both vector addition implementations overlapping views in two handles. Retain a sibling view, fail a later step, then try unequal lengths. | Both return `[3, 5]` under `ok` for the overlapping example. The caller still sees `[1, 2, 3]`. A sibling or fallback sees `[2, 3]` in the destination. Unequal lengths yield `unsuccessful` with no writes. |
 
 Run `node tests/test-foreign-context.mjs` to check the [fixtures](../foreign/README.md#conformance-fixtures)
 and their expected outcomes against a reference model. The tests exercise K data
@@ -335,7 +345,7 @@ block stays red. The 2-by-1 `Gray8` result is `[0x40, 0x36]`.
 | Test | Exercise | Expected result |
 | --- | --- | --- |
 | I1 | Run the golden fixture through a CPU provider. Repeat with length 39, stride 15, zero width, and dimensions whose computed bounds overflow the importer's integer range. | The valid result has the exact two bytes and preserves the input including padding. Every invalid descriptor is rejected before any pixel read or device submission. |
-| I2 | Encode the golden input as an opaque RGBA PNG fixture. Bind the decoder with the undefined policy for invalid PNG data. Decode, transform, and encode it again. Corrupt the PNG's image data or supply a descriptor with the wrong color or alpha convention. | Decoding the resulting PNG yields the golden grayscale pixels and dimensions. The invalid file gives ordinary K failure. A mismatched handle descriptor fails the operation's applicability check before it enters the device path. |
+| I2 | Encode the golden input as an opaque RGBA PNG fixture. Have the decoder return an image under `ok` or unit under `invalid`. Match `/ok`, transform and encode again. Corrupt the PNG or supply a descriptor with the wrong color or alpha convention. | Decoding the resulting PNG yields the golden grayscale pixels and dimensions. The corrupt file yields `invalid`, so `/ok` fails. Reject an incompatible handle descriptor before entering the device path. |
 | I3 | On a mock device, upload the golden fixture, enqueue the half and gray operations, then explicitly read back. Repeat with a pending producer completion and a second consumer of the input. | At the logical transfer boundary the trace shows one 32-byte upload and one two-byte readback with no intervening materialization. Each consumer waits on its producer. Both consumers read the same original samples. The intermediate is an ordinary managed device resource. |
 | I4 | Submit the half operation, then fail the first K arm and drop its pending result. In a separate trial retain a pending result, lose the device, and request readback. | In the first trial the second arm sees the original input. Unwind releases the wrapper while an in-flight lease holds the device resource. In the second trial readback reports a host error. In both cases the backend recycles storage only after completion or safe cancellation. |
 | I5 | Evaluate a device-backed partial predicate `isBright` which suspends in the first choice arm. Resume with the original image, `FAILED`, and an execution error in separate trials. In a fourth trial cancel the request and deliver the completion late. Also try re-entry, a ticket from another instance, and replay of a consumed ticket. | The instance retains its continuation and live inputs until resume or cancellation. Success commits the first arm, `FAILED` selects the next arm, and an execution error propagates. Cancellation abandons the continuation and drops request leases once. Late completion can drain only its own remaining device lease. Re-entry and invalid tickets leave the active request unchanged. |
@@ -516,7 +526,7 @@ handles, external owners, and queued device work. A single guest reference prove
 little about these other owners. A provider can enforce physical exclusion with locks
 or fences and reuse storage after readers finish. If it cannot establish exclusive
 reuse, it must preserve the old version, for example by copying. Lock contention
-alone never produces a type error or `<>`.
+alone never causes a type error or ordinary K failure.
 
 This rule needs no linear types in K. An operation whose purpose is to change shared
 state, such as advancing a device's only read cursor, belongs at the host commit
@@ -552,15 +562,16 @@ kind before traversing algebraic children. Constructing, unwinding, serializing,
 tearing down a live result follow the same ownership contract.
 
 These are outcomes of the **K-facing adapter**. Foreign functions keep their own return
-convention. The wire and live ABIs can represent the outcomes their operations require.
+convention. The current live API also exposes `FAILED` directly to hosts, as in I5.
+Under the proposed context a definition must return every expected alternative as
+an `OK(value)`. A tag such as `unsuccessful` travels inside that value.
 
 | Outcome | Meaning | Evaluator action |
 | --- | --- | --- |
 | `OK(value)` | An owned, contract-checked result, possibly a live image with a readiness token | Continue evaluation. A consumer observes readiness before reading pixels. |
-| `FAILED` | The adapter applied the undefined policy, or an optional substitute reproduced ordinary failure of its K body | Run the K failure continuation. In a choice this exposes the original input to the next arm. |
-| Type error (proposed) | The adapter established a domain failure and applied the type-error policy | Stop the evaluation at the call and report the type error. |
+| `FAILED` | An accepted substitute reproduces ordinary failure of its K body | Run the K failure continuation. In a choice this exposes the original input to the next arm. |
 | `DECLINED` | An optional provider declines before submitting work or producing visible effects | Enter the corresponding compiled K body on the original argument. |
-| `WAIT(ticket)` | The evaluator needs a K result or a failure decision from work already submitted | Suspend the activation. Apply the same result validation and failure policy when the operation completes. |
+| `WAIT(ticket)` | The evaluator needs a reply from work already submitted | Suspend the activation. Validate the eventual reply as for a synchronous call. |
 | `HOST_ERROR` | A classified boundary or execution error, such as an invalid handle, bad provider result, or device loss | Report the error category to the embedding and unwind. |
 
 An enqueue-only image transform whose ordinary success is decided before submission can
@@ -619,8 +630,9 @@ binary64 multiplication and applies the exact-normal guard. A loader can report 
 aliases in diagnostics. Binding uses the canonical references recorded in the context.
 
 The experimental wire registry can try several providers in sequence.
-Each binding in the proposed context names exactly one provider. Its decline
-goes directly to the compiled K body. A required foreign call must resolve
+Each binding in the proposed context names exactly one provider. If an
+optional provider declines, the compiled K body runs on the original input.
+A required provider cannot decline. A required foreign call must resolve
 to its implementation at the declared binding time. Bind an immutable registry snapshot to each artifact instance, so an
 update goes through a new instantiation or build and cannot change a running activation.
 Returning an incompatible owned result is a host contract error and the rejected value
@@ -816,8 +828,10 @@ The case identifiers above describe the target contract. The checks
 below exercise specific parts of it. Passing a suite does not imply
 that every proposed case in its group is implemented.
 
-| Area | Evidence in this branch | Remaining work |
+| Area | Evidence | Remaining work |
 | --- | --- | --- |
+| Binding context | [K pattern and fixtures](../foreign/README.md#conformance-fixtures), [reference tests](../tests/test-foreign-context.mjs) | Resolve context files in the compiler and loader. |
+| Provider protocols | [Lean model](SEMANTICS.md#provider-protocols) and [finite scheduling checks](../harness/experiments/synchronization/README.md#provider-protocols) | Connect protocol declarations to bindings and enforce admission and settlement during execution. |
 | Wire dispatch (P1–P6) | [Registry and generated calls](../tests/test-uvm-wire-providers.mjs), [guarded multiply](../harness/experiments/uvm-guarded-ieee.mjs) | Compile direct substitutions with build identity checks, including P5. |
 | Live values (H1–H8) | [Session ownership](../tests/test-uvm-live-session.mjs), [live imports](../tests/test-uvm-live.mjs), [direct Wasm adapter](../tests/test-uvm-live-polymorphic.mjs) | Direct native span adaptation and optional nominal live dispatch (P7). |
 | CPU reference (I1–I2) | [Image transforms and PNG round trip](../tests/test-uvm-cpu-images.mjs) | Exercise the same operations through the proposed context. |

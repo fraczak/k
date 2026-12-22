@@ -1,9 +1,11 @@
 # Foreign binding context
 
-A K caller composes a unary relation as usual. The context tells the compiler
-and host how to supply it. A declaration fixes meaning. Each provider describes
-one way to implement that meaning. Either kind of relation can be bound at
-either time.
+A **binding context** associates a K relation with a foreign implementation.
+Every K relation is binary. Its pairs have the form `(input, output)`.
+The patterns on both sides determine how to interpret those values,
+including how to read and write their bits.
+
+The source of a relation's meaning and the time of binding are independent.
 
 | Source of meaning | `static` at build time | `runtime` at instantiation |
 | --- | --- | --- |
@@ -14,18 +16,32 @@ This is a specification with executable fixtures. The current compiler and
 host do not consume context files. The [design notes](../DOCS/FOREIGN_RELATIONS_DESIGN.md)
 describe today's embedding APIs and the reasons for the contracts below.
 
-For example, a caller of the [first declaration](examples/first-static.kv)
-can use ordinary ordered choice.
+## A first example
+
+The foreign operation [`first`](examples/first.txt) looks up the first
+element of a list. It accepts every `list[X]`, including the empty list.
+Its output follows this ordinary [K pattern](examples/contracts.k).
 
 ```k
-< @JAKX6qhcntu3KGhuAJKc2HJZ5ZtTNQSD9fSbr4dbxP6x |found, {} |empty >
+result[X] = < X ok, {} unsuccessful >;
 ```
 
-A nonempty list gives its first element under `found`. An empty list gives
-`empty`. Changing only `when` to `runtime` preserves that behavior and name.
-Choosing `type_error` instead introduces a different relation. Under that
-policy the error escapes the choice. The current parser accepts the
-expression. Resolving its foreign reference requires the future binder.
+For a list beginning with `red` the operation returns `{ok: red}`.
+For the empty list it returns `unsuccessful` (unit under that tag).
+Both are values. A K caller can keep either value or match `/ok`.
+
+```k
+< @4ZNE64ckQucPTiHByW2VwZ542LbqyZfGxHN4ZZPincmi /ok |found, {} |empty >
+```
+
+On the nonempty list, `/ok` extracts `red` and the first arm produces
+`{found: red}`. On the empty list, **the match `/ok` fails**. Ordered
+choice then runs the second arm on the original list and produces `empty`.
+The [static](examples/first-static.kv) and [runtime](examples/first-runtime.kv)
+bindings have the same canonical name. The [test](../tests/test-foreign-context.mjs)
+passes the provider's result through k-wire and runs the rest of the
+expression in K. It supplies the result explicitly because the compiler
+cannot yet resolve a context.
 
 ## Reading the file
 
@@ -41,14 +57,16 @@ type is variable `"0"`.
 }}
 ```
 
-The `name` field holds the full canonical name of `list[]` as a string.
-The output term `{variable: "0"}` refers to the same element type.
+The `name` field holds the full canonical name of the `list[X]` skeleton as a string.
+The output uses the `result[X]` skeleton
+`@2RCRjPgApMC4kqSy2D9NgnEtWNYKjpvzjJCNXNgvj5BG` with the same argument
+`{variable: "0"}`.
 The tags `pattern`, `cons`, `variable` and `nil` describe the structure.
 
 [context.k](context.k) imports `list[]` and `string[]` from [core.k](../core.k).
 It defines a closed pattern followed by the filter `?context[]`. The reader
 selects the pattern by its full canonical name
-`@KM8sLwaVuhk6drvxpcQU8RHhnMJbPrr5rFaNeMawJZJg`. Local template names
+`@Ky8C924PT4qWbkVY5CDQBhmzJNfNKhJBzX5L49X4Pwdu`. Local template names
 belong to the pattern source. A context contains no aliases or executable code.
 
 From the repository root, check the K structure and then the conformance examples.
@@ -70,33 +88,34 @@ node tests/test-foreign-context.mjs
   as in `entry: "first"` and `{field: "dst"}`. Reject empty strings and
   noncanonical character encodings (`TEXT`). Compare UTF-8 bytes exactly,
   preserving case and the original sequence of Unicode scalars.
-- Fixed alternatives use tags, as in `when: static`, `carrier: wire` and
-  `failure: undefined`. The K filter rejects `when: "static"` and
+- Fixed alternatives use tags, as in `when: static` and `carrier: wire`.
+  The K filter rejects `when: "static"` and
   `entry: first` (`SHAPE`).
 - A `binding` has three fields. `relation` identifies the operation and
   contains its signature, `when` chooses the binding time, and `provider`
-  identifies exactly one implementation. Both forms of relation contain
-  a `signature` with one input and one output. Several arguments or results
-  use a K product.
+  identifies exactly one implementation.
 
 ## Relation and joint signature
 
 `relation` has exactly one of two forms.
 
-- `define` supplies `operation`, `spec`, `signature` and `failure`. The operation is a
+- `define` supplies `operation`, `spec` and `signature`. The operation is a
   qualified, versioned external ID such as `example.org/first@1`.
   The spec is the SHA-256 digest of the exact bytes of an immutable
-  semantic document supplied by digest. It must specify the domain,
-  recognizable domain failure, result, effects, and every conversion or
+  semantic document. It specifies the domain, result, effects and every conversion or
   numeric assumption that changes a K observation. If source defines the
   operation, that document pins its repository, full revision, path, entry
-  point and semantic dependencies. The policy is `undefined` or `type_error`.
+  point and semantic dependencies. The provider must be total on the
+  declared domain. Expected alternatives belong in the output pattern.
 - `substitute` supplies `name` (the full canonical name of an existing K body)
   and `signature` (the contract to accelerate). Keep
   this name through specialization. The body defines the behavior, including
-  ordinary failure and divergence. There is no independent failure policy.
+  ordinary failure and divergence.
 
-`signature.input` and `signature.output` are terms in one scope.
+`signature.input` and `signature.output` describe the two sides of the
+relation. Either side can be a product. Variables share one scope.
+In `first`, the input pattern `list[X]` and output pattern `result[X]`
+share the pattern of the element carried under `ok`.
 
 | Term | Interpretation |
 | --- | --- |
@@ -113,11 +132,10 @@ Resolve K names by kind against the supplied definitions. Use the full
 `@` and 44 base-56 digits accepted by [hash.mjs](../hash.mjs) everywhere,
 including K references in any guard or conversion. Expand alias routing
 before writing the context. Resolve nested arguments recursively and check
-arity. For example, the first operation consumes the list skeleton applied
-to variable 0 and returns variable 0. A fresh output variable loses that
-constraint. Compare the *joint* contract to the pinned specification or
-check that it is a valid specialization of the K body. At the call,
-specialize once for both ports and preserve the caller's envelope.
+the number of arguments to each skeleton. Compare the *joint* contract
+to the pinned specification or check that it is a valid specialization
+of the K body. At each call, specialize input and output together
+and preserve the caller's schema.
 See [canonical routing](../DOCS/PATTERNS.md#canonical-identity-and-routing).
 
 ## Canonical identity
@@ -129,7 +147,7 @@ other than the indicated bytes. For text s, T(s) is the decimal length of
 its UTF-8 encoding without leading zeroes, followed by `#` and those bytes.
 
 ```text
-"K.foreign.v1;" T(operation) T(spec) E(input) E(output) T(failure)
+"K.foreign.v1;" T(operation) T(spec) E(input) E(output)
 
 E(pattern)  = "P" T(name) T(decimal argument count) E(arg0) … E(argN-1)
 E(variable) = "V" T(decimal index)
@@ -147,15 +165,13 @@ These are the expected names.
 
 | Example | Canonical K relation |
 | --- | --- |
-| First, undefined on empty input | `@JAKX6qhcntu3KGhuAJKc2HJZ5ZtTNQSD9fSbr4dbxP6x` |
-| First, type error on empty input | `@WEPmwT2dZe3CTLMmHYtLXNzvQnwweHsfku9kjkMbQKcC` |
-| Vector addition, [in place](examples/add-runtime.kv) or [allocating](examples/add-allocating.kv) | `@ZKMdMrygCm2JZA8MHQ9tEcXR4BB9bYe7KbtfERfdNyww` |
+| First element, [static](examples/first-static.kv) or [runtime](examples/first-runtime.kv) | `@4ZNE64ckQucPTiHByW2VwZ542LbqyZfGxHN4ZZPincmi` |
+| Vector addition, [in place](examples/add-runtime.kv) or [allocating](examples/add-allocating.kv) | `@NK7nEbJzdTzP3wGDD8tzYBzDjEQAGSXUrGb6MJUuAFnS` |
 | Left projection | `@kh7q36XiEnFTSG33fy7WRXdWhcjHA8VcXF2QLZqZZqDi` |
 | Multiplication with flags | `@BMicaFUgqZLmiuc655ANQXqQpQ9zdHV9ZEcCuEqZmb2Y` |
 
 Changing only the binding time, provider, ABI, carrier or write set leaves
-the relation name unchanged. The two first examples differ semantically
-because of their failure policy. Reordering entries cannot change a name.
+the relation name unchanged. Reordering entries also preserves each name.
 
 ## Providers
 
@@ -164,7 +180,7 @@ because of their failure policy. Reordering entries cannot change a name.
 | `artifact` | Either `sha256` of exact artifact bytes, or `git` with repository URI, `commit` (`sha1:` plus 40 or `sha256:` plus 64 lowercase hexadecimal digits) and repository-relative `path`. Use slash-separated nonempty path components excluding `.` and `..`. |
 | `entry` | Exact provider entry point within the artifact, such as a function export or process entry. |
 | `target` | Immutable target profile identifying execution environment and required features. |
-| `abi` | Versioned adapter contract specifying invocation, argument and result mapping, guard or unconditional coverage, domain signal, error reporting, ownership and completion. Changes to those rules require a new profile or artifact pin. |
+| `abi` | Versioned adapter contract specifying invocation, argument and result mapping, guard or unconditional coverage, error reporting, ownership and completion. Changes to those rules require a new profile or artifact pin. |
 | `carrier` | `wire` borrows a complete k-wire frame and yields an owned validated frame for the specialized port. `live` borrows typed structure, including session-owned handles, and yields one owned result with a fresh lease per returned resource occurrence. |
 | `writes` | An upper bound on input resource positions the routine may modify, interpreted below. |
 
@@ -210,14 +226,18 @@ A wire call cannot implicitly read back a live resource.
 | Observation | Effect on the caller |
 | --- | --- |
 | Valid result | Continue with the validated value under the required output pattern. |
-| Declared domain failure of a definition, `undefined` | Produce `<>`. Ordered choice tries its next arm on the original input. |
-| Same failure, `type_error` | Stop evaluation with a type error, even inside choice. |
-| Accepted substitute reproduces ordinary K failure | Propagate `<>` directly to the caller. |
-| Malformed result, invalid handle, unrecognized crash, device or transport fault | Report a provider, boundary or execution error. Neither choice nor fallback handles it. |
+| A K match on the result fails | Ordered choice tries its next arm on the original input. |
+| Accepted substitute reproduces ordinary K failure | Pass the failure to the caller without retrying the K body. |
+| Incompatible envelope, malformed result, invalid handle, crash or device fault | Stop and report the error if possible. Neither choice nor fallback handles it. |
 
-The operation is total on its domain. Only an agreed precondition or
-observable signal identifies domain failure. An in-process crash that kills
-the evaluator cannot be translated by the binding.
+In K source, `<>` is the empty choice. It denotes the empty relation
+and fails on every input. Failure supplies no output value.
+
+Writer and reader must agree on the encoding of each payload. For example,
+the single bit `1` means `red` under `< {} blue, {} red >` and `yellow`
+under `< {} red, {} yellow >`. Both readings succeed. Checking the
+[wire envelope](../codecs/WIRE_FORMAT.md) against the receiver's contract
+detects this mismatch. The provider must still encode its result honestly.
 
 ## Preserving resource versions
 
@@ -228,9 +248,9 @@ For `only`, each member is a path from the input root. A `field` step
 projects a product label and a `tag` step enters that union case when
 selected. An empty path designates the root. Resolve each path in the
 expanded signature to a nominal resource leaf. Reject duplicates, invalid
-steps and unresolved leaves. A selector covers the same position on every
-unfolding of a recursive knot traversed by the path. For example,
-`{tag: "cons"}` followed by `{field: "car"}` reaches every head of a list of resources.
+steps and unresolved leaves. In a recursive pattern the selected position
+applies at each unfolding. For example, in a list of resources the steps
+`{tag: "cons"}` and `{field: "car"}` together select every list element.
 All unlisted inputs are read-only. Listed positions may also be read.
 
 A write promise grants no exclusive ownership. Preserve the values seen
@@ -239,29 +259,40 @@ Check overlapping storage regions even across distinct handles. Retain
 resources through completion or confirmed cancellation of queued work.
 Serialize conflicting physical accesses and use private versions wherever
 serialization alone would change a result. Reuse requires proof that no
-observer needs the old version. Otherwise copy, run the optional binding’s K
-fallback, or reject an unsatisfied required binding. A late-bound implementation must
-fit the compiled access assumptions or isolate additional writes.
+observer needs the old version. Otherwise make a private copy. If isolation
+is impossible, use the K fallback for a substitute or reject a required
+binding. A runtime provider must meet the compiled access assumptions or
+isolate additional writes.
 External effects must be specified as operations and committed by the host
 after selection. A write declaration alone cannot authorize visible mutation.
 
 ## Execution order
 
-[Provider protocols for K](protocols.pdf) ([source](protocols.tex)) develops
-the [one-page token proposal](governance.pdf) into a model where a returned
-value can introduce a fresh location or carry an existing reference.
-Copying the reference preserves the location and its protocol state.
-A call involving several locations must obtain all their grants together.
-The `writes` contract below still governs resource versions. The
+[Provider protocols for K](protocols.pdf) ([source](protocols.tex)) describes
+how a provider can constrain when a call starts. A returned value can carry
+a reference to a new or existing location. Copies of the reference share
+one protocol instance. A call involving several locations must obtain all
+their grants together.
+
+For example, in `< signal <>, wait >`, a successful signal fills a gate.
+The empty choice then fails. The second arm receives the original reference
+to the now full gate, so the wait can proceed. The operation's specification
+must allow that protocol effect. The [write contract](#preserving-resource-versions)
+still protects the input versions of ordinary data.
+
+The current `context[]` pattern has no protocol field. The
 [proofs](../DOCS/SEMANTICS.md#provider-protocols) and
 [experiment](../harness/experiments/synchronization/README.md#provider-protocols)
-are separate from the current `context[]` pattern.
+examine the proposed rules independently of the binding format.
 
-To rebuild the proposal, run the following command twice from the repository
-root with pdfLaTeX and TikZ installed.
+To rebuild the paper from the repository root with pdfLaTeX and TikZ,
+run both passes in a temporary directory.
 
 ```sh
-pdflatex -halt-on-error -output-directory=foreign foreign/protocols.tex
+build=$(mktemp -d)
+pdflatex -halt-on-error -output-directory="$build" foreign/protocols.tex &&
+  pdflatex -halt-on-error -output-directory="$build" foreign/protocols.tex &&
+  cp "$build/protocols.pdf" foreign/protocols.pdf
 ```
 
 ## Conformance fixtures
@@ -273,12 +304,17 @@ the [first](examples/first.txt) and [addition](examples/add.txt) specifications,
 as distributed, including their final LF. Two profiles cover the examples.
 
 - `ecmascript@2022` and `example.org/functions@1` use synchronous module
-  exports. The adapter supplies a nonempty array for first, two opaque
-  images for left, or two equal-length Int32Array views for addition.
+  exports. The adapter passes one JavaScript argument to each function.
+  It passes an array to `first`, an object with opaque `left` and
+  `right` image references to `left`, or an object with `Int32Array`
+  views `dst` and `src` to either addition routine. Both addition routines
+  return the sum under `ok` for equal lengths and `unsuccessful` for
+  unequal lengths, without writing either input in the latter case.
   It checks the specified preconditions before calling, preserves the
   input versions, maps the return value to the output and reports exceptions
-  as faults. Left is unconditional on compatible inputs. The host may
-  withhold the provider or decline before invocation in the P7 probe.
+  as faults. The `left` function projects a field. The test driver also
+  simulates an absent provider and a guard that declines the call in the
+  [P7 probe](../DOCS/FOREIGN_RELATIONS_DESIGN.md#3-substitute-an-implementation-for-a-k-relation).
 - `c@11` and `example.org/exact-normal-powers-of-two@1` use the pinned
   [C entry](../uvm/runtime/ieee-mul.h). The adapter unpacks two binary64
   bit patterns in x, y order. Zero from the entry means decline. A nonzero
@@ -300,17 +336,18 @@ class is stable. A reader should include the offending binding and field.
 
 The [fixture reader](../tests/foreign/context.mjs) checks this small catalog.
 The [semantic cases](../tests/foreign/acceptance.mjs) exercise a reference
-decision model with simulated adapter outcomes. They cover both policies
-and binding times, decline versus accepted failure, fault propagation,
+decision model with simulated adapter outcomes. They cover tagged results,
+both binding times, decline versus accepted failure, fault propagation,
 resource leases and overlapping writes. They do not link code or test
 an actual host loader. A future driver can supply the same observations
 through `checkSemantics(bindings, bind)`. In this test interface,
-`bind(binding, available, body)` returns a unary function. The map
-`available` supplies preverified fixture adapters by unique entry name.
-An adapter receives the input and provider record. It returns a value or
-one of the exported signals `domain`, `declined`, `failed`. The first
-two are private to the adapter boundary. The caller sees only a value,
-`failed` for ordinary failure, or a thrown error. `body` is the K fallback.
+`bind(binding, available, body)` returns a JavaScript function that
+accepts the input value. The map `available` supplies preverified
+fixture adapters by unique entry name.
+An adapter receives the input and provider record. A definition must
+return a value. Only a substitute can signal `declined` to invoke the K
+fallback `body`, or `failed` to reproduce ordinary failure of that body.
+Errors propagate to the host.
 This interface injects observations for testing, including deliberately
 faulty outcomes. It prescribes no runtime representation.
 The [acceptance table](../DOCS/FOREIGN_RELATIONS_DESIGN.md#prototype-status-and-acceptance)

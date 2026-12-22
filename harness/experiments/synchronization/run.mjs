@@ -106,9 +106,11 @@ function choose(pool, waiting) {
   const result = executeKTVM(compiled.module, [input], {
     entry: compiled.entry, validate: false, quota: { maxSteps: 100000 }
   });
+  const expected = decision(reference(input));
+  assert.equal(result.status, expected ? "OK" : "FAILED");
   const grant = decision(result.value);
   for (const output of result.outputDeques || []) output.release();
-  assert.deepEqual(grant, decision(reference(input)), JSON.stringify({ pool, waiting }));
+  assert.deepEqual(grant, expected, JSON.stringify({ pool, waiting }));
   return grant;
 }
 

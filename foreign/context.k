@@ -9,10 +9,7 @@ term[] = <
 signature[] = { term[] input, term[] output };
 
 relation[] = <
-  {
-    string[] operation, string[] spec, signature[] signature,
-    < {} undefined, {} type_error > failure
-  } define,
+  { string[] operation, string[] spec, signature[] signature } define,
   { string[] name, signature[] signature } substitute
 >;
 

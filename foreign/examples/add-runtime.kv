@@ -1,20 +1,22 @@
 {cons: {car: {
   relation: {define: {
     operation: "example.org/add@1",
-    spec: "d67a5af5299d0084f1b0e1519945a8828d216cf85e4740c2977215264b166d22",
-    failure: type_error,
+    spec: "c1c03b6f07365970ba8fc71a095d3c1cb30a9b972cf34d6656f417f3e02f0592",
     signature: {
       input: {pattern: {
         name: "@wsVax4wc3GE8J3TKcnZ5V6W7JQwWAQVCnPQsN5K9fhMw",
         args: {cons: {car: {resource: "example.org/Vector@1"}, cdr:
               {cons: {car: {resource: "example.org/Vector@1"}, cdr: nil}}}}
       }},
-      output: {resource: "example.org/Vector@1"}
+      output: {pattern: {
+        name: "@2RCRjPgApMC4kqSy2D9NgnEtWNYKjpvzjJCNXNgvj5BG",
+        args: {cons: {car: {resource: "example.org/Vector@1"}, cdr: nil}}
+      }}
     }
   }},
   when: runtime,
   provider: {
-    artifact: {sha256: "2f22f52cb00322d4ce9899b6c2d689354de9b2acb08d6786f3ce0c1ab744d99b"},
+    artifact: {sha256: "db60292e9ae4bd82f7aa39c8320dbf9359bb0f24b2dad68a4f51845c7f6c3c8a"},
     entry: "addInPlace", target: "ecmascript@2022", abi: "example.org/functions@1",
     carrier: live, writes: {only: {cons: {
       car: {cons: {car: {field: "dst"}, cdr: nil}}, cdr: nil

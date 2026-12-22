@@ -23,7 +23,7 @@ const gate = k.run(`
 assert.equal(gate.initial.tag, "empty");
 const rules = Object.values(gate.rules.product).map(row => row.product);
 const busyState = { signal: "signaling", wait: "waiting" };
-const disposition = { ok: "applied", failed: "unchanged", cancel: "unchanged", fault: "unknown" };
+const disposition = { ok: "applied", unsuccessful: "unchanged", cancel: "unchanged", fault: "unknown" };
 function interpret(state, event) {
   const starts = rules.filter(r => r.from.tag === state && r.on.tag === event);
   assert.ok(starts.length <= 1, "ambiguous gate rule");
@@ -53,11 +53,11 @@ const input = (state, event) => Value.product({ state: tag(state), event: tag(ev
 const table = {
   empty: { signal: "signaling" },
   full: { wait: "waiting" },
-  signaling: { ok: "full", failed: "empty", cancel: "empty", fault: "poisoned" },
-  waiting: { ok: "empty", failed: "full", cancel: "full", fault: "poisoned" },
+  signaling: { ok: "full", unsuccessful: "empty", cancel: "empty", fault: "poisoned" },
+  waiting: { ok: "empty", unsuccessful: "full", cancel: "full", fault: "poisoned" },
   poisoned: {}
 };
-const outcomes = ["ok", "failed", "cancel", "fault"];
+const outcomes = ["ok", "unsuccessful", "cancel", "fault"];
 for (const [state, row] of Object.entries(table)) {
   for (const event of ["signal", "wait", ...outcomes]) {
     const arg = input(state, event);
@@ -286,7 +286,8 @@ function evaluate(text, outcomesByName) {
 }
 assert.deepEqual(evaluate("< waitA, signalA >", {}), ["blocked", [], "empty"]);
 assert.deepEqual(evaluate("< signalA <>, waitA >", {}), ["ok", ["signalA", "waitA"], "empty"]);
-assert.deepEqual(evaluate("< signalA, () >", { signalA: "failed" }), ["ok", ["signalA"], "empty"]);
+// Failure in K before a call leaves the gate available to the next arm.
+assert.deepEqual(evaluate("< <>, signalA >", {}), ["ok", ["signalA"], "full"]);
 assert.deepEqual(evaluate("< signalA, () >", { signalA: "fault" }), ["fault", ["signalA"], "poisoned"]);
 
 // A joint start cannot reserve A while waiting for B. Aliases share the
@@ -294,6 +295,9 @@ assert.deepEqual(evaluate("< signalA, () >", { signalA: "fault" }), ["fault", ["
 assert.equal(transition(initial, start(0, "twice")), undefined);
 assert.equal(transition(initial, start(0, "both")), undefined);
 const busy = transition(initial, start(1, "signalA"));
+const unchanged = transition(busy, settle(1, "unsuccessful"));
+assert.deepEqual(unchanged.states, initial.states);
+assert.equal(unchanged.live.size, 0);
 assert.equal(transition(busy, start(2, "aliasA")), undefined);
 assert.throws(() => transition(busy, settle(2)), /unmatched/);
 const released = transition(busy, settle(1, "cancel"));

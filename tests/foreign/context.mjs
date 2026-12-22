@@ -6,7 +6,8 @@ import { compileLibrary, loadLibrary } from "../../object.mjs";
 import { hash, isFullHash } from "../../hash.mjs";
 import { parseValue } from "../../valueIO.mjs";
 import { patternFromFilter } from "../../codecs/runtime/pattern-k.mjs";
-import { encodeToWire } from "../../codecs/runtime/prefix-codec.mjs";
+import { refinePatternForValue } from "../../codecs/runtime/codec.mjs";
+import { propertyListToPattern } from "../../codecs/runtime/pattern-json.mjs";
 import { STRING_PATTERN_PROPERTY_LIST, stringValueToText } from "../../codecs/string-codec.mjs";
 import { schemasEquivalent } from "../../ktvm/schema.mjs";
 import { closedPatternToCodeHash } from "../../repl-codecs.mjs";
@@ -18,10 +19,11 @@ const source = read("context.k");
 const core = loadLibrary(compileLibrary(read("../core.k")));
 const imports = { libraries: [core], useSpecs: ["list[] string[]"] };
 export const shape = patternFromFilter(source, imports);
+const contextPattern = propertyListToPattern(shape);
 export const contextName = compileLibrary(source, imports).patternAlias.context;
 const catalog = compileLibrary(read("examples/contracts.k"));
 const { list } = core.patternAlias;
-const { vectors, images } = catalog.patternAlias;
+const { vectors, images, result } = catalog.patternAlias;
 const { left } = catalog.relAlias;
 const { input, output } = ieeeMulPatterns();
 const mul = [input, output].map(closedPatternToCodeHash);
@@ -98,7 +100,7 @@ function encodeTerm(t) {
 export function preimage({ relation: { define } }) {
   const { input, output } = define.signature;
   return "K.foreign.v1;" + token(define.operation) + token(define.spec) +
-    encodeTerm(input) + encodeTerm(output) + token(define.failure);
+    encodeTerm(input) + encodeTerm(output);
 }
 
 export function identity(binding) {
@@ -108,9 +110,12 @@ export function identity(binding) {
 const variable = { variable: "0" };
 const vector = { resource: "example.org/Vector@1" };
 const image = { resource: "example.org/Image@1" };
-const contracts = new Map([
-  ["example.org/first@1", [{ name: list, args: [variable] }, variable, "first.txt"]],
-  ["example.org/add@1", [{ name: vectors, args: [vector, vector] }, vector, "add.txt"]],
+const resultOf = type => ({ name: result, args: [type] });
+const operations = new Map([
+  ["example.org/first@1", [{ name: list, args: [variable] }, resultOf(variable), "first.txt"]],
+  ["example.org/add@1", [{ name: vectors, args: [vector, vector] }, resultOf(vector), "add.txt"]]
+]);
+const bodies = new Map([
   [left, [{ name: images, args: [image, image] }, image]],
   [IEEE_MUL_HASH, mul.map(name => ({ name, args: [] }))]
 ]);
@@ -146,7 +151,9 @@ export function readContext(text) {
   let value;
   try {
     value = parseValue(text);
-    encodeToWire(value, shape);
+    // The closed wire encoder emits only declared fields. Check the entire
+    // tree, including extra fields and the payloads of unit variants.
+    refinePatternForValue(contextPattern, value);
   } catch (cause) {
     throw new Error("SHAPE", { cause });
   }
@@ -159,7 +166,7 @@ export function readContext(text) {
     const input = term(signature.input, variables);
     const output = term(signature.output, variables);
     if (substitute) reference(substitute.name, relations, arities);
-    const contract = contracts.get(substitute?.name ?? define.operation);
+    const contract = define ? operations.get(define.operation) : bodies.get(substitute.name);
     requireCase(contract, "UNRESOLVED");
     if (define) requireCase(define.spec === digest(read("examples/" + contract[2])), "SPEC");
     requireCase(encodeTerm(input) === encodeTerm(contract[0]) &&
