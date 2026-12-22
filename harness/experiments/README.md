@@ -5,6 +5,14 @@ Node.js 22+, project dependencies and Clang. The npm package excludes
 this directory. See the [profiling guide](../../DOCS/PROFILING_AND_TRACING.md)
 for other benchmarks.
 
+## Polymorphic selection and foreign calls
+
+`node harness/experiments/handles/run.mjs` runs one compiled selector on
+wire spans and live resources, then composes selection with two foreign
+calls. It also checks the payload and projection of all 256 bytes under
+a one-field wrapper. The [experiment report](handles/README.md) explains
+where the provider's concrete representation becomes necessary.
+
 ## Ordering foreign calls
 
 `node harness/experiments/synchronization/run.mjs` checks unit tapes,

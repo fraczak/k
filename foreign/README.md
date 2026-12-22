@@ -2,8 +2,17 @@
 
 A **binding context** associates a K relation with a foreign implementation.
 Every K relation is binary. Its pairs have the form `(input, output)`.
-The patterns on both sides determine how to interpret those values,
-including how to read and write their bits.
+For portable values, the pattern on each side determines how to read
+and write the payload bits. A live binding can also use resources
+owned by the host.
+
+A polymorphic list selector illustrates the distinction. It can forward
+an element of `list[X]` without inspecting `X`. A wire adapter locates the
+element using the input pattern. A live adapter can retain a resource
+for the same selection. A foreign routine that reads the element needs
+a representation it knows how to interpret. The proposed
+[representation contract](../DOCS/FOREIGN_RELATIONS_DESIGN.md#representation-contracts)
+specifies how the adapter meets that requirement.
 
 The source of a relation's meaning and the time of binding are independent.
 
@@ -12,9 +21,11 @@ The source of a relation's meaning and the time of binding are independent.
 | `define` introduces a foreign-defined K relation | [Link first](examples/first-static.kv) | [Import first](examples/first-runtime.kv) |
 | `substitute` offers an implementation of a K definition | [Specialize multiplication](examples/mul-static.kv) | [Select the left image](examples/left-runtime.kv) |
 
-This is a specification with executable fixtures. The current compiler and
-host do not consume context files. The [design notes](../DOCS/FOREIGN_RELATIONS_DESIGN.md)
-describe today's embedding APIs and the reasons for the contracts below.
+This is a specification with executable fixtures. The
+[selection experiment](../harness/experiments/handles/README.md) reads a
+fixed example and supplies its import layout explicitly. The compiler
+and host APIs take bindings directly. General context loading and
+automatic representation selection remain proposals.
 
 ## A first example
 
@@ -126,7 +137,10 @@ share the pattern of the element carried under `ok`.
 Use IDs of the form `authority/path@version`, with one or more path segments.
 All components are nonempty and exclude whitespace, slash and at-sign.
 A version fixes the meaning of a resource family. It is distinct from the
-session-specific handle for an instance.
+session-specific handle for an instance. In particular, a `variable`
+such as the `X` in `list[X]` can be instantiated with a K pattern or,
+in a live contract, a resource type. Its presence alone gives no reason
+to treat an ordinary K value as a resource.
 
 Resolve K names by kind against the supplied definitions. Use the full
 `@` and 44 base-56 digits accepted by [hash.mjs](../hash.mjs) everywhere,
@@ -192,6 +206,31 @@ command or a separate process. Foreign functions only see their own ABI.
 The adapter checks the domain and validates output before exposing it to K.
 A wire call cannot implicitly read back a live resource.
 
+### Representation contracts
+
+In this proposal the ABI profile specifies the representations it can
+accept and produce, including any conversions. The `carrier` selects the
+call boundary. Neither field changes the meaning of the joint signature.
+There is no additional representation field in [`context.k`](context.k).
+
+- For a K pattern, identify the full canonical pattern and its arguments.
+  The implementation may use immediate bits, a span or a typed handle
+  wherever it can preserve all required K observations. A one-field product
+  such as `{ byte[] byte }` gives a distinct pattern for that choice.
+  The field remains accessible by `.byte`.
+- For a nominal `resource`, require the declared type and a valid reference
+  in the current session. Its operations come from the external contract.
+  Copying a reference grants no new write permission.
+- Crossing between the two requires an explicit mapping. For example,
+  [addition](examples/add.txt) takes two external resources. The experiment
+  uses a K integer-list codec and a range check to construct an `Int32Array`
+  for each imported list. The list pattern alone implies no such conversion.
+
+Changing storage while preserving all observations leaves the relation's
+name unchanged. Replacing a K pattern in its signature with a wrapper or
+a resource term changes the contract. For a `define` entry that also
+changes the derived name.
+
 ## Resolution and execution
 
 1. Check structure, text fields and pins. Derive all declaration names before
@@ -201,8 +240,10 @@ A wire call cannot implicitly read back a live resource.
    contexts to compare implementations. A substitute requires a K body.
 2. At each reachable specialization, resolve the named provider against
    the supplied target and inventory. Check the pin, entry, capabilities,
-   signature, ABI, carrier and access guarantees. Absence or incompatibility
-   makes the provider ineligible. A claimed match with wrong bytes, conflicting
+   signature, ABI, carrier and access guarantees. Check that the chosen
+   representations support all required observations and exports.
+   Absence or incompatibility makes the provider ineligible.
+   A claimed match with wrong bytes, conflicting
    registrations for one pin, or invalid metadata is an error. Never execute
    an unverified provider. A locator alone does not establish identity.
 3. For `static`, resolve and link at build time. For `runtime`, emit a typed
@@ -210,8 +251,9 @@ A wire call cannot implicitly read back a live resource.
    may use a different snapshot from another instance of the same artifact.
    Include the canonical context pattern name, specialized contract, binding
    time, provider pins, guard revisions, ABI, target, dependencies, build
-   options and any access assumptions used by generated code in the build
-   key. Runtime choices within a slot's promises belong to the instance.
+   options and all representation and access assumptions made by
+   generated code in the build key. Runtime choices within a slot's
+   promises belong to the instance.
 4. For `define`, the provider must cover the operation. An absent or
    incompatible provider fails the build (`LINK`) or instantiation (`LOAD`).
    A required implementation cannot decline after selection.

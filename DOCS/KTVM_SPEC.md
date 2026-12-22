@@ -24,7 +24,10 @@ object or KIR-P and a concrete input layout together. The template route
 first builds a `kTVM-P` module and then specializes its schema parameters.
 Both routes can feed the same optimizer. A third choice, the
 [polymorphic wire adapter](STANDALONE.md#reuse-a-compiled-relation-across-input-schemas),
-lets one closed kernel operate on handles across several input layouts.
+lets one closed kernel operate on private indices into a table of input
+spans across several input layouts. The adapter restores the selected
+payloads. [Live resource handles](STANDALONE.md#host-a-live-relation)
+belong to a separate host interface.
 
 ```mermaid
 flowchart LR

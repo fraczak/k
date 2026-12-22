@@ -67,7 +67,8 @@ at build time. Use `--input-pattern` for concrete specialization or
 the two options and rejects `--polymorphic` on `.kvm` input.
 
 The Wasm compilers for kVM, kTVM, and uVM can compile a closed kernel over
-handles and embed the original polymorphic contract in the module.
+private indices into a table of input spans and embed the original
+polymorphic contract in the module.
 `k-wasm-run` loads the contract and adapts each input frame. Compilation
 can select this path from an open entry contract. Pass `--polymorphic`
 to request it explicitly. For example, this relation ignores its input
@@ -119,11 +120,12 @@ for the exact boundary guarantees and per-engine behavior.
 
 ## Embedding interfaces
 
-The following APIs describe what the branch implements. The
-[external K binding context and resource write sets](FOREIGN_RELATIONS_DESIGN.md#external-binding-context)
-are proposed extensions. Today the embedding supplies the bindings
-directly. Providers must preserve input values for sibling fields and
-for alternatives resumed after a failure.
+Today the embedding supplies the bindings directly. The
+[external binding context](FOREIGN_RELATIONS_DESIGN.md#external-binding-context),
+automatic [representation selection](FOREIGN_RELATIONS_DESIGN.md#representation-contracts)
+and enforcement of resource write declarations are proposed extensions.
+Providers must preserve input values for sibling fields and for alternatives
+resumed after a failure.
 
 ## Host a closed relation with optional providers
 
@@ -169,6 +171,14 @@ k-wire frame. Describe an opaque leaf with `["opaque", "namespace/Type@1"]`
 inside a closed property list. Products and variants use the usual K field
 and tag layouts. A successful result owns its returned references, and the
 embedding releases each when it is finished with it.
+
+`opaque` belongs to the live layout API. In a k-wire envelope a closed
+one-field product such as `{ byte[] byte }` remains a product, and
+`.byte .7` can inspect it. The current [live transfer](../uvm/live-transfer.mjs)
+writes one word per variant ordinal, so the eight bit fields take eight
+words. A resource leaf transfers one lease word. See the proposed
+[representation contracts](FOREIGN_RELATIONS_DESIGN.md#representation-contracts)
+for how a binding could choose another layout.
 
 For example, the K product below keeps an 8-by-4 white image and
 builds a 4-by-2 grayscale thumbnail. The host supplies the operations.
@@ -261,6 +271,11 @@ The direct Wasm adapter handles structural carriers and rejects foreign
 imports. It keeps its span handles private to the request. The framed
 adapter supports native and Wasm targets, including relations that need
 compiled wire operations.
+
+The [selection experiment](../harness/experiments/handles/README.md)
+uses a separate live layout to select host resources. It also links the
+planned selector into a typed program that makes two imports. This
+experiment leaves the wire adapter's frame and import checks intact.
 
 ### CPU images and PNG
 

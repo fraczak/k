@@ -35,8 +35,8 @@ operations into a loop that reads and writes packed data directly.
 The caller must wait for complete results, and converting between
 trees and packed data can outweigh the savings. We define how the
 two forms of execution exchange values, share storage, and recover
-from failure. We extend these rules to proposed contracts for foreign
-routines that may overwrite their inputs.
+from failure. For foreign calls we propose contracts specifying how
+a routine can inspect a value and which inputs it may overwrite.
 
 We use K (a programming language we are currently developing)
 to show how explicit tag tests, constructors,
@@ -529,12 +529,13 @@ Both paths use an iterative output writer. A schema error
 or malformed input detected at entry is distinct from ordinary
 failure during evaluation.
 
-A source language can also leave some field types open. A compiler
-can give opaque fields a fixed handle layout. For example, a list
-selector can traverse a list of handles and return the handles it
-selects. An adapter can then recover the corresponding
-payloads. Appendix~\ref{sec:polymorphic} develops this construction
-for K, including the conditions for restoring an output frame.
+A list selector can find the second element without inspecting either
+element. Its adapter still needs to locate the end of the first element
+in the bit stream. The arriving schema supplies that information.
+The adapter records the spans of the elements and lets the compiled
+selector operate on private indices into this table. It then recovers
+the selected payload. Appendix~\ref{sec:polymorphic} gives the conditions
+under which this construction restores a valid output frame.
 
 \section{Sharing across a foreign call}
 \label{sec:writes}
@@ -551,8 +552,11 @@ set of closed wire inputs. If no provider accepts, the machine runs
 the compiled body. Both interfaces rely on the provider to preserve
 input values.
 
-We propose a binding context in which each provider declares the set
-\(W\) of input resource positions it may write. The adapter can give
+We propose a binding context in which each provider specifies how it
+can access its arguments. A representation contract must support every
+required observation, from forwarding an element to inspecting its bits.
+The provider also declares the set \(W\) of input resource positions
+it may write. The adapter can give
 the routine a private copy of each writable input and publish the
 result only on success. Reusing storage requires evidence about all
 observers of the underlying bytes. A reference count on an individual
@@ -909,7 +913,7 @@ canonical name is
 \]
 Here \(H_{\rm K}\) produces a full K name. The versioned encoding
 in \path{foreign/README.md} numbers variables jointly across \(I,O\).
-The compiler names all foreign declarations before resolving their
+The proposed compiler names all foreign declarations before resolving their
 callers, so entry order leaves \(h\) invariant. For a substitute,
 the compiler carries the existing K body's name through specialization
 and matches the concrete argument and result layouts at the call site
@@ -933,7 +937,7 @@ The K composition \texttt{first /ok} is partial because the match fails
 on the second tag. An enclosing choice can then try another arm.
 The binding assigns no special meaning to either tag.
 
-The input and output patterns also determine the wire representation.
+For portable values the input and output patterns determine the wire encoding.
 For example, the bit \(1\) denotes \texttt{red} under
 \verb|< {} blue, {} red >| and \texttt{yellow} under
 \verb|< {} red, {} yellow >|. Each decoding succeeds. Checking the
@@ -943,6 +947,47 @@ Neither a type error nor a crash permits retry through K choice.
 A substitute may decline before acceptance, in which case the K body
 runs. After acceptance it must reproduce the body's behavior, including
 ordinary failure. Retrying the body could duplicate an effect.
+
+\subsection{Representation contracts}
+\label{sec:representation-contracts}
+
+We propose that the execution context associate a representation
+contract with each relevant position of a specialized call. The contract
+states how to carry the value, which observations the representation
+supports, how to convert it when necessary, and how long its storage
+must remain valid. A pattern variable links occurrences of the same
+type. It leaves this implementation choice open.
+
+A small value can fit in an \emph{immediate} machine word. A
+\emph{span} identifies a range of bits under a known schema in a
+retained buffer. A typed \emph{handle} lets the host find a live
+resource in its session. These choices apply to individual subtrees.
+The enclosing product can still travel as a tree.
+
+For example, the K library pattern \verb|byte[]| is a product of eight
+bits. The one-field product \verb|{ byte[] byte }| has a different
+canonical pattern name and the same eight payload bits. A context may
+distinguish the two by name. The label alone has no special meaning.
+The projection \verb|?{ byte[] byte } .byte .7| must recover field~7.
+A representation that permits only forwarding cannot support this use.
+
+Both patterns qualify as immediate values in the wire implementation.
+The structural live interface described below transmits eight variant
+ordinals for either one, each in a separate word. Packing them into
+one word would require agreement at both ends. A resource reference
+also travels in one word, but the host must manage its lifetime.
+
+The experiment in \path{harness/experiments/handles} runs one compiled
+selector on two kinds of entries in a private table. For a wire input,
+the selected entry identifies the original span. For a live input,
+it identifies a typed resource that the host can retain. A second
+compiled program specializes the selected element to the resource
+type required by an addition routine and invokes that routine twice.
+The second invocation borrows the first result directly. Importing a
+K list of integers for this provider requires an explicit conversion
+to a signed 32-bit array, including a range check. The adapter exports
+the final array as a K list only on request. The experiment supplies
+these mappings explicitly. Automatic selection remains open.
 
 \subsection{Handles as live values}
 \label{sec:live-handles}
@@ -969,8 +1014,8 @@ result before publishing session references. A request ledger lets the
 host release outstanding leases after a WebAssembly trap. The host
 then discards the trapped instance.
 
-The direct WebAssembly carrier uses the same mechanism for a retained
-wire span. Restoration checks that the span belongs to this input frame.
+The standard polymorphic WebAssembly adapter uses the same lease
+mechanism for a retained wire span. Restoration checks that the span belongs to this input frame.
 The adapter keeps these spans private and rejects foreign imports in
 this carrier. The framed path of Appendix~\ref{sec:polymorphic} runs on
 both targets. The other implemented path, optional substitution, operates

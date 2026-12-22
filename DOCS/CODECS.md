@@ -4,6 +4,14 @@ A codec converts between external data and a K value with a pattern.
 The shell tools exchange [binary wire frames](../codecs/WIRE_FORMAT.md).
 The [REPL](REPL.md) uses the same codec modules directly.
 
+A foreign adapter can use a codec at an explicit conversion boundary.
+For example, the [selection experiment](../harness/experiments/handles/README.md)
+checks that a selected value is a list of K integers, prints it with
+[the integer codec](../codecs/int.mjs), checks the signed 32-bit range
+and constructs the provider's `Int32Array`. It parses the final result
+back into a K list for export. The provider defines its own representation.
+A live handle to its storage cannot be sent as a k-wire value.
+
 ## Codec commands
 
 Run the modules with `node` from the repository root or use the installed

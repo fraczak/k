@@ -10,6 +10,13 @@ encode(pattern_value : pattern[]) encode(payload : decoded_pattern)
 There is no JSON transport container or value-DAG table in this format.
 Property-list graphs shown below are host-side inspection notation.
 
+The pattern distinguishes `byte[]` from `{ byte[] byte }`. The product
+adds no payload bits, so the same eight bits describe different K values
+under the two patterns. An adapter may index a span in a retained frame.
+That index stays private to the adapter. A host resource needs an explicit
+conversion to portable data before it can appear here.
+[Representation contracts](../DOCS/FOREIGN_RELATIONS_DESIGN.md#representation-contracts)
+
 ## Pattern framing
 
 [core.k](../core.k) defines `pattern[]` as a list of graph nodes. Each node

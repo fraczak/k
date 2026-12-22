@@ -30,7 +30,11 @@ These terms are used throughout the [documentation](README.md).
 | **kVM** | Register-based execution representation, with polymorphic templates and specialized artifacts. |
 | **kTVM** | Transducers over packed channels with a demand-driven scheduler. |
 | **uVM** | Structural control and synchronous transducer kernels sharing a tagged value representation. |
-| **Carrier** | A closed layout used by a compiled kernel. A polymorphic adapter can replace opaque subtrees with handles in this layout. |
+| **Carrier** | The layout or transport used across a boundary. A compiled polymorphic carrier has a closed layout. In a binding, `wire` and `live` select how the complete call travels. |
+| **Representation contract** | Proposed agreement on how an implementation carries a value and supports each required observation, conversion and lifetime. |
+| **Immediate** | A small value whose bits fit directly in a machine word. |
+| **Span** | A range of bits in a retained buffer, interpreted under a pattern. A polymorphic adapter may give it a private index. |
+| **Handle** | A typed reference that a live session resolves to a resource. Its numeric representation has no portable K meaning. |
 | **Provider** | A host implementation of an operation. A required import supplies a foreign relation. An optional provider can substitute for an existing K body. |
 | **Lease** | A request's claim on a live resource. A queued operation needs its own reference until completion or safe cancellation. |
 | **Write set** | Proposed upper bound on the input resource positions a provider may overwrite. The adapter must preserve all observable input versions. |

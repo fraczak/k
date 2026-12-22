@@ -15,6 +15,7 @@ client. The source parser and runtime can run without a browser.
 | `npm run test:llvm` | LLVM runtime/lowering, field-layout regression, shell integration, and shared fixtures |
 | `npm run test:backends` | Both backend suites |
 | `npm --prefix k-vscode test` | Editor grammar, expression backgrounds, and symbol navigation |
+| `node harness/experiments/handles/run.mjs` | [Representation experiment](../harness/experiments/handles/README.md) with polymorphic selection, explicit conversions and live calls. Run separately from the quick checks. |
 | `node tests/test-foreign-context.mjs` | [Foreign binding context](../foreign/README.md) fixtures and semantic model, included in the quick checks |
 | `node tests/test-paper-examples.mjs` | Publication examples, including canonical hashes and the half adder |
 | `node tests/test-doc-examples.mjs` | Textual value pipelines and JavaScript example, selected README, REPL, compiler, live uVM, kTVM, wire and codec examples |

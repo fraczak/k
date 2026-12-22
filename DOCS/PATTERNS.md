@@ -184,6 +184,18 @@ characters derived from SHA-256. A pattern reference also carries its
 arguments. The proposed [foreign binding context](FOREIGN_RELATIONS_DESIGN.md#what-names-a-foreign-relation)
 requires full names for every K reference.
 
+A **one-field product** can give a value a distinct pattern for an
+external contract. With [the core library](../core.k), `byte[]` and
+`{ byte[] byte }` each describe 256 possible values. The product adds
+a field to the pattern and leaves the eight payload bits unchanged.
+Its full canonical name differs from that of `byte[]`. The field
+is observable in `?{ byte[] byte } .byte .7`. A new alias for the
+original pattern would preserve its canonical name.
+
+This convention is optional. The field name `byte` has no built-in
+storage meaning. The proposed [representation contract](FOREIGN_RELATIONS_DESIGN.md#representation-contracts)
+uses the canonical pattern and its arguments to identify a layout choice.
+
 In the REPL, `:pats` lists aliases with parameters, skeleton hashes, and routing
 arguments. `:pat name` shows the alias definition; `:pat @hash` inspects a
 registered canonical pattern. Hash-addressed patterns can also be defined or

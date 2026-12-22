@@ -19,20 +19,24 @@ or [try the browser REPL](https://fraczak.github.io/k/).
 
 ## Foreign relations
 
-The current [uVM embedding interfaces](STANDALONE.md#embedding-interfaces)
-take bindings directly from the host. The following documents describe
-the proposed external context and scheduling rules.
+Start with [a polymorphic selector](../harness/experiments/handles/README.md).
+It runs `second` on ordinary k-wire input and on resources already held
+by the host, then composes selection with two foreign calls.
 
-1. [Foreign binding context](../foreign/README.md) defines the file format,
-   canonical names and resource write contracts. Start with the
+1. [Representation contracts](FOREIGN_RELATIONS_DESIGN.md#representation-contracts)
+   explain when a compiled relation can use immediate bits, a span or a
+   typed handle, and which observations must remain possible.
+2. [Foreign binding context](../foreign/README.md) specifies canonical names,
+   binding time, provider ABI and resource write contracts. See the
    [list example](../foreign/README.md#a-first-example) and [K pattern](../foreign/context.k).
-2. [Provider protocols for K](../foreign/protocols.pdf) ([source](../foreign/protocols.tex))
-   explains how calls coordinate through shared and newly created locations.
+3. [Provider protocols for K](../foreign/protocols.pdf) ([source](../foreign/protocols.tex))
+   explain how calls coordinate through shared and newly created locations.
    See the [proofs](SEMANTICS.md#provider-protocols) and
    [scheduling experiments](../harness/experiments/synchronization/README.md#provider-protocols).
-3. [Implementation notes](FOREIGN_RELATIONS_DESIGN.md) cover compiler and host
-   responsibilities, ownership, acceptance cases and
-   [remaining work](FOREIGN_RELATIONS_DESIGN.md#evidence-and-remaining-work).
+
+The [current embedding APIs](STANDALONE.md#embedding-interfaces) take
+bindings directly from the host. The [implementation plan](FOREIGN_RELATIONS_DESIGN.md#evidence-and-remaining-work)
+distinguishes working mechanisms from proposed compiler and loader support.
 
 ## Papers
 

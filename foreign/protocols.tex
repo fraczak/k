@@ -158,15 +158,15 @@ Their numeric representation carries no meaning.
 
 A location is \emph{live} from creation until retirement. Retirement
 requires that no references or outstanding obligations remain.
-The host can represent a reference
-by an opaque \emph{handle}, a value it resolves to the location.
-After retirement the host may reuse storage only if old handles can
-never refer to the new occupant.
+The host may represent a reference by a typed \emph{handle} local to
+a session. The protocol observes the location it denotes. Changing the
+representation must preserve aliases. Retired handles must never
+resolve to a new occupant of reused storage.
 
 \sub{Who can reach a location?}
 The \emph{topology} of an execution at a given step is an incidence
 graph. Its vertices are locations and individual occurrences of
-references held in K values, calls or provider state. Each occurrence
+references in live arguments, results or provider state. Each occurrence
 $p$ has an edge to the location $\rho(p)$ it denotes. Sharing is the
 equivalence relation
 \[
@@ -636,14 +636,15 @@ An external binding names one provider. A \emph{definition} gives a
 K relation its meaning through a foreign specification. A
 \emph{substitute} implements an existing K body. The proposed protocol
 declarations specify how calls use locations and introduce fresh ones.
+A representation contract specifies how the host carries a reference
+and recovers the location needed for admission.
 
 \sub{Obligations of the compiler and host}
 \textbf{Resolve.} Refer to K patterns and relations by their full
 canonical names, the identifiers derived from their definitions.
 The specification of a foreign definition must include observable
-creation, sharing and effect rules. Check static bindings when building
-the program. Check runtime bindings and the assumptions used to compile
-their callers when loading the program.
+creation, sharing and effect rules. Check static bindings at build time.
+At load time check runtime bindings against the caller's assumptions.
 
 \textbf{Select.} A substitute can decline on a pure eligibility test
 before admission. Then run the original K body once on the original

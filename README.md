@@ -93,9 +93,10 @@ Native builds use Clang. uVM Wasm uses the bundled compiler.
 - [K language paper](paper/k-paper.pdf),
   [kTVM paper](paper/k-transducer-compiler.pdf), and
   [Integrating Transducers into a Procedural Virtual Machine for General-Purpose Processors](paper/uvm.pdf)
-- [Foreign binding proposal and examples](foreign/README.md),
-  [provider protocols](foreign/protocols.pdf) and
-  [implementation notes](DOCS/FOREIGN_RELATIONS_DESIGN.md)
+- [From polymorphic selection to a foreign call](harness/experiments/handles/README.md)
+  and [proposed representation contracts](DOCS/FOREIGN_RELATIONS_DESIGN.md#representation-contracts)
+- [Foreign binding format and examples](foreign/README.md) and
+  [provider protocols](foreign/protocols.pdf)
 - [Built-in libraries and examples](DOCS/GETTING_STARTED.md) and
   [VS Code extension](k-vscode/README.md)
 

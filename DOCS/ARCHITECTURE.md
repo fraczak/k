@@ -68,9 +68,11 @@ the native executable or the freestanding Wasm module.
 
 For a polymorphic entry, [`objects/polymorphic.mjs`](../objects/polymorphic.mjs)
 builds a joint input and output plan. The [wire adapter](../codecs/runtime/polymorphic-wire.mjs)
-binds the arriving envelope, replaces opaque payloads with handles,
-and restores the result. All three engines can run a closed kernel on
-this representation.
+binds the arriving envelope and replaces subtrees the relation only
+forwards with private indices into a table of spans in the retained frame.
+On return it restores the payloads under the bound output pattern.
+All three engines can run a closed kernel on this representation.
+The indices are local to the adapter. They cannot name host resources.
 
 uVM also has two hosting paths. [Wire providers](../uvm/wire-providers.mjs)
 can accelerate an existing K relation on a closed layout. Each call
@@ -79,8 +81,15 @@ body if none accepts. The separate
 [live lowerer](../uvm/live-lower.mjs) accepts required imports and typed
 resources. These interfaces supply the implementation examples in the
 [uVM paper](../paper/uvm.pdf). The external
-[binding context](FOREIGN_RELATIONS_DESIGN.md#external-binding-context)
-and its resource write declarations are proposals.
+[binding context](FOREIGN_RELATIONS_DESIGN.md#external-binding-context),
+automatic [representation selection](FOREIGN_RELATIONS_DESIGN.md#representation-contracts)
+and enforcement of resource write declarations remain proposals.
+
+The [selection experiment](../harness/experiments/handles/README.md)
+reuses a polymorphic body in two ways. Its generic selector forwards
+references without inspecting the elements. A second compiled entry
+specializes the element layout to the provider's resource type before
+calling the provider. The experiment assembles this entry explicitly.
 
 The [standalone guide](STANDALONE.md) covers the three compiler CLIs.
 See the [KIR-P](KIR_V1.md), [kVM](KVM_EXECUTION_MODEL.md), and

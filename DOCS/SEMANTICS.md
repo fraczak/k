@@ -98,6 +98,7 @@ transitions with the K evaluator and kTVM.
 | [Conformance fixtures](../conformance/) | Success results through source, objects, kTVM, and the backend paths that consume these fixtures |
 | [uVM suite](../tests/test-uvm.mjs) | Generated native and Wasm results, binary wire validation, reference-count cleanup, recursion, and standalone exit codes |
 | [Polymorphic boundaries](../tests/test-polymorphic-boundary.mjs) | Frame equality, schema errors, missing fields, and CLI loading across three engines and two targets |
+| [Representation experiment](../harness/experiments/handles/README.md) | Byte payloads and projections, selection over spans and live references, explicit conversion, chained imports and ownership |
 | [Wire providers](../tests/test-uvm-wire-providers.mjs) | Optional substitution, fallback, failure propagation, and provider output checks |
 | [Live resources](../tests/test-uvm-live.mjs) and [queued work](../tests/test-uvm-live-device.mjs) | Required imports, ownership, suspension, cancellation, and simulated device loss |
 | [kTVM validator](../ktvm/validator.mjs) | Structural checks and symbolic checks of eligible lookup tables against their reference kernels |
@@ -124,8 +125,8 @@ upstream producer so uninspected subtrees need not be scanned upfront; see
 [wire ingress validation](../codecs/WIRE_FORMAT.md#ingress-validation-safe-and-trusted-modes).
 
 The tests exercise the embedding interfaces. The proposed external
-context, foreign declaration hashes and write-set
-checks in the [binding design](FOREIGN_RELATIONS_DESIGN.md) still need
+context, foreign declaration hashes, representation selection and
+write-set checks in the [binding design](FOREIGN_RELATIONS_DESIGN.md) still need
 compiler and loader support. The Lean model uses abstract call outcomes.
 It does not verify a provider, its aliasing behavior or device completion.
 

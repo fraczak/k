@@ -1,17 +1,149 @@
-# K foreign binding context and resource write contracts
+# K foreign bindings, representations and resource writes
 
-These notes cover implementation choices, acceptance cases and evidence
-from the uVM prototype. The [binding specification](../foreign/README.md)
-defines the context format. [Provider protocols for K](../foreign/protocols.pdf)
-defines the proposed scheduling model. For runnable host APIs, start with
+A compiled relation can pass an element of an unknown pattern through a
+computation. What must change when a foreign routine needs to inspect it?
+Start with [representation contracts](#representation-contracts) for the
+proposed rule and the [experiment](../harness/experiments/handles/README.md)
+for what we can execute today.
+
+The [binding specification](../foreign/README.md) defines the context
+format. The [protocol paper](../foreign/protocols.pdf) describes how
+providers can coordinate calls. For runnable host APIs, see
 [embedding interfaces](STANDALONE.md#embedding-interfaces).
 
 | Implemented | Proposed extensions |
 | --- | --- |
+| Wire spans in the polymorphic adapter, immediates in uVM and typed references in live calls | Select representations by contract across compiled calls |
 | Required live imports identified by qualified operation IDs | External K context and derived names for total foreign definitions |
 | Optional closed-wire providers keyed by existing K names and layouts | Optional live providers and compiler-selected direct calls |
 | Host-managed lifetimes, suspension, and queued work in the device tests | Write declarations checked by the compiler and loader, including isolation of overlapping inputs |
 | CPU image and PNG operations, guarded binary64 multiplication | Measurement of a resident pipeline on a physical GPU |
+
+## Representation contracts
+
+### Start with a polymorphic relation
+
+```k
+list[X] = < {} nil, { X car, L cdr } cons > = L;
+second = ?list[X] /cons .cdr /cons .car ?X;
+second
+```
+
+The selector follows the list structure. It returns the second element
+when there is one and otherwise produces no result. To locate the second
+element in a bit stream the adapter must find the end of the first one.
+The k-wire envelope supplies the concrete pattern. The adapter
+checks it against the joint input and output contract, records spans in the
+retained frame and gives the compiled selector private references. The
+selected span can then be restored under the bound output pattern.
+
+Now suppose the host already owns the elements. The selector still needs
+only the list structure. The [experiment](../harness/experiments/handles/README.md)
+uses the same compiled selector with a table of typed live references.
+Passing a selected element to a routine that reads its contents raises a
+new question. Which representation can that routine interpret?
+
+### Proposed rule
+
+A **representation contract** states how an implementation carries a value
+at a particular boundary and how it supports every operation the caller
+or callee can perform there. It is a promise made by the execution context.
+The program keeps ordinary K syntax.
+
+| Representation | What crosses this part of the computation | What the implementation must establish |
+| --- | --- | --- |
+| Immediate | The value bits in a machine word | The bits fit and the layout preserves field and tag interpretation. |
+| Span | A retained buffer, bit range and pattern, possibly through a private index | The range denotes one value under that pattern. Its backing storage stays valid and unchanged for every observer. |
+| Handle | A typed reference into a host session | The type, session and lifetime are valid. The agreed operations preserve each observable version of the resource. |
+
+These choices concern a value or subtree. A product can combine them.
+A lease can itself keep a span alive. The table describes what a reference
+denotes, independently of the machine instructions used to move it.
+
+1. Resolve the joint signature and determine which parts the computation
+   forwards, inspects, constructs or exports. Use **full canonical pattern
+   names with their arguments** for K patterns and the qualified resource
+   ID for a nominal live leaf. A variable relates positions in the
+   signature. It does not prescribe storage.
+2. Select a compatible representation for each relevant position. Check
+   the layout, supported observations, conversions, ownership and lifetime
+   against the provider ABI. At a runtime binding, verify the assumptions
+   the compiler made before accepting the provider.
+3. Preserve the same results and ordinary failures as the declared
+   relation. A projection or a tag test must work directly or through a
+   specified conversion. For a portable result, produce the required
+   pattern and payload. A session handle alone supplies neither.
+4. If an observation cannot be implemented, the representation is
+   ineligible. Choose another compatible plan, use the K body for an
+   unavailable optional substitute, or reject an unsatisfied required
+   binding before execution. A fault after acceptance stops evaluation.
+
+### A one-field product can distinguish a pattern
+
+With [`byte[]` from the core library](../core.k), compare `?byte[]` and
+`?{ byte[] byte }`. The product adds no payload bits. It changes the pattern,
+its canonical name and its envelope. Use it when the field itself belongs
+in the program. A contract can also target `byte[]` directly. The field
+label has no reserved meaning.
+
+For example, a host could offer the following contract for the wrapped
+byte. The table describes the proposal independently of any file syntax.
+
+| Question | Answer for this specialization |
+| --- | --- |
+| Which pattern? | `@fL7vwAdcswC3ZKWJxU4D3H87KnRahkmL9AfbrFJWsvYT` with no arguments, the closed product `{ byte[] byte }` |
+| What does the adapter carry? | One unsigned octet with field `i` in numeric bit position `i`, for `0` through `7`. |
+| How can K inspect it? | `.byte` exposes the inner product. `.7` on that product selects the tag `0` or `1` of the high bit. |
+| How does it leave the host? | Reconstruct the product under its declared pattern and emit fields in canonical order. The octet is copied by value and needs no lease. |
+
+For instance, the following relation must still yield field `7`.
+
+```k
+?{ byte[] byte } .byte .7
+```
+
+An implementation may keep the byte in a register, read it from a span,
+or recover it from a host representation. An adapter that can only forward
+a handle cannot implement this projection. The host octet uses numeric
+bit positions. On the wire the fields occur in canonical label order,
+starting with `0`, so copying an octet verbatim may reverse the bits.
+
+**Current layout.** The [byte experiment](../harness/experiments/handles/README.md#a-one-field-product-leaves-the-payload-unchanged)
+checks all 256 values. Both patterns have eight payload bits and both qualify
+for the [uVM immediate representation](../uvm/schema-analyze.mjs).
+[Live transfer](../uvm/live-transfer.mjs) uses one 64-bit ordinal per bit
+variant, hence eight words for either pattern. A live resource leaf needs
+one lease word plus host bookkeeping. Packing
+the byte into one live word would require agreement on a new ABI.
+These counts measure layout size. They give no timing comparison.
+A handle per byte would also require lifetime management.
+
+### Where conversion belongs
+
+Consider `[[2147483648],[2,3]]` in integer-list notation. Both elements
+are valid K lists of integers. Select the second, then explicitly convert
+it to the `Int32Array` view required by the example
+[addition provider](../foreign/examples/functions.mjs). Reversing the
+outer list still gives a valid selection. The conversion would now reject
+the selected integer as out of range. Silently truncating it would change
+the operation's meaning.
+
+The [addition specification](../foreign/examples/add.txt) defines
+`example.org/Vector@1`. This nominal resource and a K list of integers
+have different contracts. The example adapter chooses a codec, checks the
+range and allocates storage. If the host already has a suitable resource,
+a chain of calls can use its typed handles until an explicit export is
+needed. A newly created resource has no span in the original input.
+
+### Status
+
+The [binding format](../foreign/README.md#providers) already describes
+`abi` and `carrier`. The distinction between `wire` and `live` describes
+the whole call boundary. A choice of immediate, span or handle concerns
+the representation of an individual value. The proposal adds no field
+to [`context.k`](../foreign/context.k). The experiment supplies the
+mapping explicitly. General selection by canonical pattern, automatic
+verification of conversions and a packed live scalar ABI remain open.
 
 ## External binding context
 
@@ -38,24 +170,12 @@ a host callback, or an adapter to another process can supply a runtime binding.
 The transport determines how arguments cross the boundary and which failures the
 adapter can observe.
 
-Choose the argument representation after resolving the joint K signature. A required
-foreign function on portable K data can use a byte-frame adapter. An optional
-substitute for a K body that routes an image needs an adapter that can borrow a live
-image. In both cases the kind of binding determines whether a K fallback exists.
-The representation belongs to the provider ABI and preserves the canonical
-K name and signature. If a provider accepts only wire bytes, it is
-ineligible at a call that must preserve a live resource. An ineligible provider follows
-the required or optional rule in the table above. Readback is an explicit operation.
-
-Every K relation is binary. It relates an input value to an output value.
-For example, multiplication relates a product containing both operands to
-a product containing the result and flags. The adapter can pass the operands
-as separate arguments to a foreign function.
-
-Start with portable values and a whole operation, such as decoding
-and transforming an image in one host call. Introduce a typed live handle when K needs
-to pass that same resource between calls, retain it, or choose what happens to it next.
-The compiler can specialize a numeric call while preserving the same public convention.
+The joint signature determines what an operation may observe. The binding
+determines whether a K fallback exists. The ABI and carrier describe how
+a particular provider receives its arguments and returns a result. For
+example, a K multiplication relates a product containing both operands to
+a product containing the result and flags. A foreign routine can receive
+the operands separately.
 
 An ordinary live input denotes a stable logical value for every branch that receives
 it. A transform returns an updated value. A command that must change externally
@@ -274,8 +394,8 @@ relation remains its reference semantics and portable execution path.
 
 | ID | Requirement |
 | --- | --- |
-| R1 | Represent a host resource as a typed live value. K can carry, select, duplicate, and discard it inside products, variants, and recursive structures. The declaration establishes its nominal type. Import into a host session establishes ownership and lifetime. |
-| R2 | Use k-wire for portable K values. The host can export a foreign object through an explicit conversion to K data. The polymorphic adapter can pass wire-backed opaque values directly when the target supports a live entry point. Both paths must agree on schema binding, presence tests, tag recoding, and the restored output. |
+| R1 | A live entry represents a resource by a typed reference. Compiled relations can carry, select, duplicate and discard that reference inside products, variants and recursive structures. The declaration establishes its nominal type. Import into a host session establishes ownership and lifetime. |
+| R2 | Use k-wire for portable K values. The host can export a foreign object through an explicit conversion to K data. The direct polymorphic adapter may use private leases on spans of the input frame. Both paths must agree on schema binding, presence tests, tag recoding, and the restored output. |
 | R3 | Keep decoded images resident through consecutive accelerator operations. Check pixel format, extent, layout, access, and device compatibility at imports and operations. Preserve the resources and ordering dependencies of in-flight work independently of the K reference count. |
 | R4 | Preserve K's strict composition and ordered choice. Ordinary relation failure permits another alternative. Provider unavailability, invalid input at the embedding boundary, and device faults have distinct host outcomes. Pure speculative work can be discarded. Externally visible effects require an explicit host action after a result is selected. |
 | R5 | Load alternative implementations by canonical relation hash and match the specialized input and output contracts, backend capabilities, and ABI. Every eligible provider preserves the reference result or ordinary failure on its declared domain. A missing or inapplicable optional provider selects the compiled K body. |
@@ -400,7 +520,8 @@ Use one logical binding contract for the two kinds of calls. Each compiled slot 
 its argument and result representation. A closed-wire slot marshals frames. A typed
 live-value entry can carry session references in a managed heap object. Required
 foreign operations can also take and return entirely ordinary K data, as in the list
-example. The binding context supplies enough information to generate the selected ABI.
+example. The binding identifies the ABI profile. The toolchain or host supplies
+the corresponding adapter and checks its representation contract.
 
 This keeps the existing `UVal` width and portable wire format, lets images stay
 resident, and lets a verified implementation specialize a K-defined call without
@@ -492,8 +613,8 @@ storage is governed by the provider's descriptor and device limits.
 
 ### Shared resources in a product
 
-Each field of a K product receives the same input. If the input is a handle to a
-counter at 5, a product that increments it in one field and reads it in the other
+Each field of a K product receives the same input. If the host represents
+a counter at 5 by a handle, a product that increments it in one field and reads it in the other
 must yield an updated counter at 6 and a reading of 5. Two increment fields each
 yield 6. To obtain 7, compose the increments so the second receives the first result.
 These statements hold whether the evaluator runs fields sequentially or overlaps
@@ -813,6 +934,12 @@ transfer. A physical GPU run is still needed to quantify hardware performance.
 
 ## Implementation plan
 
+Start with the [representation experiment](../harness/experiments/handles/README.md).
+Check the same projections under a packed scalar ABI and the current
+structural ABI. Reject a representation that cannot expose a required
+field. Measure transfer volume, conversion time and lifetime management
+separately before selecting a default.
+
 Integrate the [context pattern and identity vectors](../foreign/README.md) into
 the compiler. Exercise one required call and one optional substitute
 through static linking and runtime binding. The [context acceptance
@@ -830,6 +957,7 @@ that every proposed case in its group is implemented.
 
 | Area | Evidence | Remaining work |
 | --- | --- | --- |
+| Representations | [Selection over spans and resources, compiled calls and explicit conversion](../harness/experiments/handles/README.md) | Resolve representation contracts per specialization and check every required observation. |
 | Binding context | [K pattern and fixtures](../foreign/README.md#conformance-fixtures), [reference tests](../tests/test-foreign-context.mjs) | Resolve context files in the compiler and loader. |
 | Provider protocols | [Lean model](SEMANTICS.md#provider-protocols) and [finite scheduling checks](../harness/experiments/synchronization/README.md#provider-protocols) | Connect protocol declarations to bindings and enforce admission and settlement during execution. |
 | Wire dispatch (P1–P6) | [Registry and generated calls](../tests/test-uvm-wire-providers.mjs), [guarded multiply](../harness/experiments/uvm-guarded-ieee.mjs) | Compile direct substitutions with build identity checks, including P5. |
