@@ -846,21 +846,18 @@ relation that reads its dimensions, however, needs a host operation
 qualified to interpret that resource. The distinction between carrying
 a value and inspecting it determines the interface.
 
-We propose an external \emph{binding context}, written as a K value
-and checked against a K pattern. The call is an ordinary unary K
-relation. Multiple arguments or results form a product. This convention
-leaves K syntax unchanged. The context supplies the declarations
-needed to type a call and the rules for choosing an implementation.
-The embedding APIs currently support required live imports and
-optional substitutes for relations on closed wire frames.
-The context reader, the configuration pattern, and the rules for
-deriving new names and selecting a failure policy remain proposals.
+A K relation relates an input value to an output value. Either can
+be a product. An external \emph{binding context} associates each listed
+relation with one provider and specifies when to bind it. The context
+is a K value described by \path{foreign/context.k}. The embedding
+APIs support required live imports and optional substitutes on closed
+wire frames. Integrating the context remains open.
 
 \subsection{Meaning and binding time}
 
-A \emph{foreign-defined relation} obtains its meaning from an operation
-specified outside K, together with a K signature and a rule for interpreting
-domain failure. Its implementation is required. A \emph{substitute}
+A \emph{foreign-defined relation} obtains its meaning from an external
+specification and a K signature. Its implementation is required and
+must be total on the declared domain. A \emph{substitute}
 implements an existing K definition on a stated domain. The body provides
 both the reference result and a fallback. Either kind of call admits
 two binding times.
@@ -875,21 +872,18 @@ Foreign operation & Resolve a conforming provider and link it into the
 executable. & Fill a required typed slot from the host's providers. \\
 \addlinespace
 K body & Emit a linked call or instruction. Retain the body wherever the
-guard may decline. & Try compatible providers in the specified order.
-If none accepts, run the compiled body. \\
+guard may decline. & Run the compiled body if the provider is absent,
+incompatible or declines. \\
 \bottomrule
 \end{tabularx}
 \end{center}
 
-A required binding must resolve unambiguously by its chosen binding
-time. At instantiation the embedding fixes the selected bindings for
-that instance. Together with the session owning its resources, they
-form the \emph{host context}. The same artifact can run with different
-providers in two instances. A library routine, a WebAssembly import,
-or an adapter to a separate process can implement a slot. The joint
-signature determines which representations are possible. A pure
-calculation can exchange ordinary frames. A call that must preserve a
-resident image needs access to the session holding it.
+Each instance fixes its bindings at instantiation. Together with the
+session owning its resources, they form the \emph{host context}.
+Two instances of one artifact may use different runtime bindings.
+A library routine, a WebAssembly import, or a process adapter can
+implement a slot. A pure calculation can exchange ordinary frames.
+A call preserving a resident image needs access to its session.
 
 \subsection{Canonical names and provider identity}
 
@@ -900,57 +894,55 @@ K guards, and conversions. Resolution rejects aliases, hash prefixes,
 unresolved names, and references of the wrong kind. For a parameterized
 pattern the context must also supply the arguments and their routing
 to the pattern's open positions. The signature binds these arguments
-jointly. For example, in \(\List{X}\rightharpoonup X\) the
-result has the element type fixed by the argument. Two independently
+jointly. For example, in \(\List{X}\to\operatorname{Result}(X)\) the
+successful payload has the element type fixed by the argument. Two independently
 instantiated pattern skeletons could lose this constraint.
 
-For a new relation, let \(D\) identify an immutable specification of the
-foreign operation, \(S\) the canonical joint signature, \(A\) the domain
-and conversion rules that affect K observations, and \(p\) the failure
-policy. We propose the following construction for its canonical name.
+For a new relation, let \(f\) be the qualified operation identifier,
+\(D\) the SHA-256 digest of its specification, and \(I,O\) the input
+and output terms of the joint signature.
+The specification fixes the domain and conversion rules. The proposed
+canonical name is
 \[
    h = H_{\rm K}\bigl(\operatorname{encode}
-        (\mathsf{foreign},v,D,S,A,p)\bigr).
+        (\mathsf{foreign},v,f,D,I,O)\bigr).
 \]
-Here \(H_{\rm K}\) produces a full K name. The encoding has a reserved
-tag, a version \(v\), and unambiguous component boundaries. It normalizes
-bound variables while retaining their sharing. The compiler derives
-the names of all foreign declarations before resolving references and
-naming their callers. Reordering
-unrelated context entries leaves \(h\) invariant. For a substitute,
+Here \(H_{\rm K}\) produces a full K name. The versioned encoding
+in \path{foreign/README.md} numbers variables jointly across \(I,O\).
+The compiler names all foreign declarations before resolving their
+callers, so entry order leaves \(h\) invariant. For a substitute,
 the compiler carries the existing K body's name through specialization
 and matches the concrete argument and result layouts at the call site
 (Appendix~\ref{app:substitution}).
 
-A qualified operation name such as \texttt{image.example/dimensions@1}
-can identify a specification within a provider's namespace. If the
-source function itself defines the operation, \(D\) pins the repository,
-Git hash algorithm and full commit identifier, path, entry point, and
-any dependencies or numeric assumptions needed to fix its meaning.
-When an independent specification fixes \(D\), several implementations
-can satisfy it. Their source revisions, binary digests, target features,
-and calling conventions identify the code selected for a build or
-instance. A new build of such a provider can implement the same \(h\).
+If a source function defines the operation, its specification pins the
+repository, Git hash algorithm and full commit identifier, path, entry
+point, dependencies and numeric assumptions. Otherwise several
+implementations may satisfy one specification. Changing a provider's
+binary digest, target or calling convention then preserves \(h\).
 
-\subsection{What happens on failure?}
+\subsection{Results and partiality}
 
-The foreign function is total on its own domain. Its adapter can check
-a precondition or recognize a documented failure signal. For example,
-an operation that takes the first element of a nonempty list can serve
-two K relations that both admit the empty list. The adapter detects
-an empty input before entry. Under one policy it produces ordinary K
-failure (\verb|<>|), so a surrounding choice can supply a default.
-Under the other it stops evaluation with a type error at the call.
-The two relations have different canonical names even when they share
-a foreign entry point.
+Consider an operation \texttt{first} that looks up the first element
+of a list. It accepts every finite list. Its output pattern
+\(\operatorname{Result}(X)\) is \verb|< X ok, {} unsuccessful >|.
+On a nonempty list it
+returns the first element under \texttt{ok}. On the empty list it
+returns unit under \texttt{unsuccessful}. Both are valid results.
+The K composition \texttt{first /ok} is partial because the match fails
+on the second tag. An enclosing choice can then try another arm.
+The binding assigns no special meaning to either tag.
 
-The adapter needs evidence for a domain failure. A process adapter
-can observe a specified child exit. A crash that terminates the evaluator
-destroys the continuation needed to try another branch. A malformed
-result, stale handle, or device fault is an execution error. A substitute
-can decline before accepting the call, in which case dispatch continues.
-Once it accepts, its ordinary failure must match that of the K body
-and passes to the caller's failure continuation.
+The input and output patterns also determine the wire representation.
+For example, the bit \(1\) denotes \texttt{red} under
+\verb|< {} blue, {} red >| and \texttt{yellow} under
+\verb|< {} red, {} yellow >|. Each decoding succeeds. Checking the
+incoming envelope against the expected pattern catches the mismatch.
+Neither a type error nor a crash permits retry through K choice.
+
+A substitute may decline before acceptance, in which case the K body
+runs. After acceptance it must reproduce the body's behavior, including
+ordinary failure. Retrying the body could duplicate an effect.
 
 \subsection{Handles as live values}
 \label{sec:live-handles}
@@ -983,7 +975,7 @@ The adapter keeps these spans private and rejects foreign imports in
 this carrier. The framed path of Appendix~\ref{sec:polymorphic} runs on
 both targets. The other implemented path, optional substitution, operates
 on closed wire frames. General static selection, optional live slots,
-and the context reader are extensions to these mechanisms.
+and loading a context into the host are extensions to these mechanisms.
 
 \subsection{Resource write contracts}
 
@@ -1006,8 +998,9 @@ positions that its routine may write. Positions are selected within
 the bound signature by field and variant, with a rule able to cover
 repeated occurrences in a recursive structure. The same image type can
 occur as a source and as a writable destination in one call. An explicit
-\(W=\varnothing\) promises read-only inputs. An omitted declaration
-requires the adapter to protect every potentially writable argument.
+\(W=\varnothing\) promises read-only inputs. The field is required.
+With \texttt{writes: unknown} the adapter must protect every potentially
+writable argument.
 An argument in \(W\) may be read as well as written. Every position
 outside a declared \(W\) is read-only. Writing beyond the declaration
 violates the provider contract.
@@ -1222,8 +1215,9 @@ Here \(\simeq\) means the same K value under the required output envelope
 or the same ordinary failure. The provider must preserve any behavior
 observable by the caller, including its interaction with ordered choice.
 The hash identifies the K body. The provider must establish equivalence
-on its domain. Dispatch tries compatible providers in order until one
-accepts. If none accepts, the compiled K body runs. Ordinary failure
+on its domain. The prototype wire registry can try several providers
+in order. The proposed context selects one. If no provider accepts,
+the compiled K body runs. Ordinary failure
 after acceptance goes directly to the caller's failure continuation.
 
 Runtime substitution requires the compiler to retain a point at which

@@ -1,0 +1,22 @@
+{cons: {car: {
+  relation: {define: {
+    operation: "example.org/first@1",
+    spec: "346f8f041039afcc8439f089cbb49137739e5cea738561499ff3b9b86234e7dc",
+    signature: {
+      input: {pattern: {
+        name: "@JagVexzgseRr4rVZRmVpsMbr2AKXDjzZnz6Qnf8a9SNe",
+        args: {cons: {car: {variable: "0"}, cdr: nil}}
+      }},
+      output: {pattern: {
+        name: "@2RCRjPgApMC4kqSy2D9NgnEtWNYKjpvzjJCNXNgvj5BG",
+        args: {cons: {car: {variable: "0"}, cdr: nil}}
+      }}
+    }
+  }},
+  when: static,
+  provider: {
+    artifact: {sha256: "db60292e9ae4bd82f7aa39c8320dbf9359bb0f24b2dad68a4f51845c7f6c3c8a"},
+    entry: "first", target: "ecmascript@2022", abi: "example.org/functions@1",
+    carrier: wire, writes: {only: nil}
+  }
+}, cdr: nil}}

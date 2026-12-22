@@ -1,6 +1,8 @@
 # Semantics and compiler verification
 
-K relations act on finite trees of products and tagged variants.
+Each K relation is a binary relation between input and output trees of
+products and tagged variants. In pure K, each input has at most one output,
+so the relation is the graph of a partial function.
 The [language paper](../paper/k-paper.tex) describes the source
 operations, and [`run.mjs`](../run.mjs) implements the envelope-aware
 reference evaluator. For a terminating call, its observable result is a
@@ -60,6 +62,35 @@ PATH="$(lean --print-prefix)/bin:$PATH" lean formal/UVM.lean
 The file prints the axioms used by each final theorem. The bit-vector
 checks use Lean's native reduction to verify the solver certificates.
 
+### Provider protocols
+
+The separate [protocol development](../formal/Protocol.lean) checks the
+composition rule in [Provider protocols for K](../foreign/protocols.pdf)
+for events with resolved participants.
+Run it with `lean formal/Protocol.lean` using the same Lean toolchain.
+
+- `projection` characterizes finite executions by one common K event sequence
+  and its projection onto each protocol. `pure_lift`, `exchange` and
+  `invariance` cover silent protocols, exchanging independent events when
+  K permits the swap, and inductive local invariants.
+- `ready` combines local permissions for a step already enabled in the
+  base system. `terminal` transfers properties of terminal states **if**
+  every reachable stuck configuration projects to a stuck base state.
+  This assumption leaves deadlock freedom to be established for each
+  protocol. A decreasing natural-number rank on base steps gives a bound
+  on the length of every joint execution prefix (`bound`).
+- `replacement` lifts local bisimulations to the composition with fixed routing.
+  `scheduler` characterizes bounded winning states by a single policy that
+  chooses a command from the current state and remaining event budget
+  and must succeed for every possible response.
+
+The base transition system, routing, legal replies and scheduler commands
+are parameters. Freshness, scope, invariance under renaming and the
+connection to compiled K and the host remain proof obligations.
+The [semaphore experiment](../harness/experiments/synchronization/README.md#provider-protocols)
+simulates creation under two choices of names and checks the gate's local
+transitions with the K evaluator and kTVM.
+
 ## Checks on generated programs
 
 | Check | Coverage |
@@ -93,7 +124,7 @@ upstream producer so uninspected subtrees need not be scanned upfront; see
 [wire ingress validation](../codecs/WIRE_FORMAT.md#ingress-validation-safe-and-trusted-modes).
 
 The tests exercise the embedding interfaces. The proposed external
-context, foreign declaration hashes, failure policies and write-set
+context, foreign declaration hashes and write-set
 checks in the [binding design](FOREIGN_RELATIONS_DESIGN.md) still need
 compiler and loader support. The Lean model uses abstract call outcomes.
 It does not verify a provider, its aliasing behavior or device completion.

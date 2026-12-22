@@ -1,0 +1,4 @@
+example.org/first@1
+Accept every finite list. For a nonempty list return its first element
+unchanged under the tag ok, preserving its type. For the empty list
+return unit under the tag unsuccessful. There are no side effects.

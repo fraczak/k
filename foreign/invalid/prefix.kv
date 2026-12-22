@@ -1,0 +1,19 @@
+{cons: {car: {
+  relation: {substitute: {
+    name: "@kh7q36Xi",
+    signature: {
+      input: {pattern: {
+        name: "@H4KdUvniJcpnrwy6TWksVDgS7Ev6aVXkrxJgKaRXRdMX",
+        args: {cons: {car: {resource: "example.org/Image@1"}, cdr:
+              {cons: {car: {resource: "example.org/Image@1"}, cdr: nil}}}}
+      }},
+      output: {resource: "example.org/Image@1"}
+    }
+  }},
+  when: runtime,
+  provider: {
+    artifact: {sha256: "db60292e9ae4bd82f7aa39c8320dbf9359bb0f24b2dad68a4f51845c7f6c3c8a"},
+    entry: "left", target: "ecmascript@2022", abi: "example.org/functions@1",
+    carrier: live, writes: {only: nil}
+  }
+}, cdr: nil}}

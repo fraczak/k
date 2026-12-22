@@ -58,6 +58,7 @@ const quickTests = [
   "tests/test-kvm-polymorphic.mjs",
   "tests/test-k-object.mjs",
   "tests/test-uvm-live-session.mjs",
+  "tests/test-foreign-context.mjs",
   "tests/test.mjs",
   "tests/test-named-patterns.mjs",
   ...derivationTests,

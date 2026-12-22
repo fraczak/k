@@ -1,0 +1,52 @@
+ktvm 0.1 mono entry @diamond;
+schema $status = union { bad: unit, ok: unit };
+
+proc @check(%x: $status) -> (%done: unit) {
+  match /ok %x -> %done;
+}
+
+// Demand the second result first. Settlement alone does not require success.
+proc @settle(%x: $status, %y: $status) -> (%second: unit, %first: unit) {
+  spawn @check(%x) -> (%first) as %t;
+  spawn @check(%y) -> (%second) after %t;
+}
+
+// A gate on the only demand path to the second call.
+proc @sequence(%x: $status, %y: $status) -> (%out: unit) {
+  chan %first: unit;
+  chan %second: unit;
+  barrier %done;
+  spawn @check(%x) -> (%first);
+  drain %first : unit -> %done;
+  spawn @check(%y) -> (%second);
+  gate %done, %second -> %out;
+}
+
+// Each branch owns one copy of the completion signal.
+// The two inputs to the join have distinct producers.
+proc @diamond(%x: $status, %y: $status, %z: $status, %w: $status) -> (%out: unit) {
+  chan %first: unit;
+  chan %l: unit;
+  chan %r: unit;
+  chan %left: unit;
+  chan %right: unit;
+  chan %ldone: unit;
+  chan %rdone: unit;
+  chan %last: unit;
+  barrier %startL;
+  barrier %startR;
+  barrier %join;
+
+  spawn @check(%x) -> (%first);
+  tee %first -> (%l, %r);
+  drain %l : unit -> %startL;
+  drain %r : unit -> %startR;
+  spawn @check(%y) -> (%left);
+  spawn @check(%z) -> (%right);
+  gate %startL, %left -> %ldone;
+  gate %startR, %right -> %rdone;
+  drain %ldone : unit -> %join;
+  drain %rdone : unit -> %join;
+  spawn @check(%w) -> (%last);
+  gate %join, %last -> %out;
+}

@@ -1,0 +1,20 @@
+{cons: {car: {
+  relation: {substitute: {
+    name: "@BMicaFUgqZLmiuc655ANQXqQpQ9zdHV9ZEcCuEqZmb2Y",
+    signature: {
+      input: {pattern: {name: "@Cb5NpApgahqchp8DHpbwq3bfwUvJTfZhsFeCUNuqvmAt", args: nil}},
+      output: {pattern: {name: "@hYExEfav5Q54ucFzK34XYfTCMjdhTfc53TqAn83qgpk8", args: nil}}
+    }
+  }},
+  when: static,
+  provider: {
+    artifact: {git: {
+      repository: "https://github.com/fraczak/k.git",
+      commit: "main",
+      path: "uvm/runtime/ieee-mul.h"
+    }},
+    entry: "uvm_ieee_mul_exact_normal", target: "c@11",
+    abi: "example.org/exact-normal-powers-of-two@1",
+    carrier: wire, writes: {only: nil}
+  }
+}, cdr: nil}}
