@@ -18,7 +18,8 @@
  *      in `djson.k`) and branching-recursive orchestrators, leaving them intact.
  */
 
-import { S, cloneAst, createModule } from "../ast.mjs";
+import { S, cloneAst, createModule, walkStmts } from "../ast.mjs";
+import { acyclicProcs, callGraph, maxCallsPerPath } from "../call-graph.mjs";
 import {
   compileSchemaExprToPlist,
   isUnitSchema,
@@ -48,150 +49,47 @@ function sanitize(raw) {
   return /^[A-Za-z_]/.test(s) ? s : `k_${s}`;
 }
 
+/** Edges of a non-empty `closed-product` node, or null for a leaf (a union or `unit`). */
+function productEdges(plist, nodeId) {
+  const [kind, edges] = plist[nodeId];
+  return kind === "closed-product" && edges.length > 0 ? edges : null;
+}
+
 /**
  * Flatten a concrete closed schema into leaf streams (splitting nested closed-products).
  * Empty `closed-product` (`unit`) is kept as a single unit leaf.
  */
 function flattenLeaves(plist, nodeId = 0, path = []) {
-  const [kind, edges] = plist[nodeId];
-  if (kind === "closed-product" && edges.length > 0) {
-    const out = [];
-    for (const [label, target] of edges) {
-      out.push(...flattenLeaves(plist, target, [...path, label]));
-    }
-    return out;
-  }
+  const edges = productEdges(plist, nodeId);
+  if (edges) return edges.flatMap(([label, target]) => flattenLeaves(plist, target, [...path, label]));
   return [{
     path,
     pathKey: path.join("."),
     nodeId,
     plist: subPlist(plist, nodeId),
-    isUnit: kind === "closed-product" && edges.length === 0
+    isUnit: isUnitSchema(plist, nodeId)
   }];
 }
 
-function buildInitialInSVal(plist, nodeId, box) {
-  const [kind, edges] = plist[nodeId];
-  if (kind === "closed-product" && edges.length > 0) {
-    const fields = new Map();
-    for (const [label, target] of edges) {
-      fields.set(label, buildInitialInSVal(plist, target, box));
-    }
-    return { kind: "bundle", fields, plist: subPlist(plist, nodeId) };
-  }
-  const p = box.next++;
-  const leafPl = subPlist(plist, nodeId);
-  if (kind === "closed-product" && edges.length === 0) {
-    return { kind: "port", p, depth: 0, plist: leafPl, nodeId: 0, isUnit: true };
-  }
-  return { kind: "port", p, depth: 0, plist: leafPl, nodeId: 0, isUnit: false };
-}
+// Symbolic values (SVal) of channels:
+//   { kind: "bundle", fields: Map<label, SVal> }  a product
+//   { kind: "cons", tag, tail, plist }            `tail` wrapped in `tag`, of schema `plist`
+//   { kind: "port", p, depth, plist }             input leaf `p` after its first `depth` tags
+//   { kind: "selfOut", q, plist }                 output leaf `q` of the recursive call
+//   { kind: "unit" }
 
-function buildSelfOutSVal(plist, nodeId, box) {
-  const [kind, edges] = plist[nodeId];
-  if (kind === "closed-product" && edges.length > 0) {
-    const fields = new Map();
-    for (const [label, target] of edges) {
-      fields.set(label, buildSelfOutSVal(plist, target, box));
-    }
-    return { kind: "bundle", fields, plist: subPlist(plist, nodeId) };
-  }
-  const q = box.next++;
-  return { kind: "selfOut", q, plist: subPlist(plist, nodeId) };
-}
-
-function svalToLeaves(v, out = []) {
-  if (v.kind === "bundle") {
-    for (const child of v.fields.values()) svalToLeaves(child, out);
-    return out;
-  }
-  out.push(v);
-  return out;
-}
-
-function containsSelfOut(v) {
-  if (!v) return false;
-  if (v.kind === "selfOut") return true;
-  if (v.kind === "cons") return containsSelfOut(v.tail);
-  if (v.kind === "bundle") {
-    for (const c of v.fields.values()) if (containsSelfOut(c)) return true;
-  }
-  if (v.kind === "cont") return v.args.some(containsSelfOut);
-  return false;
-}
-
-function cloneSymState(st) {
+/** SVal of schema `plist`: a bundle for each product and `leaf(plist, index)` for each leaf, in order. */
+function buildSVal(plist, leaf, box, nodeId = 0) {
+  const edges = productEdges(plist, nodeId);
+  if (!edges) return leaf(subPlist(plist, nodeId), box.next++);
   return {
-    peeks: st.peeks.map((a) => a.slice()),
-    schemas: st.schemas.map((s) => ({ plist: s.plist, nodeId: s.nodeId })),
-    drained: st.drained.slice(),
-    mustDrainNonUnit: st.mustDrainNonUnit.slice(),
-    selfCall: st.selfCall
+    kind: "bundle",
+    fields: new Map(edges.map(([label, target]) => [label, buildSVal(plist, leaf, box, target)]))
   };
 }
 
-/**
- * Compute call graph & finiteness (acyclicity) over all procs in a mono module.
- */
-function analyzeProcCallGraph(mod) {
-  const callsOf = new Map();
-  const walkStmts = (stmts, set) => {
-    for (const s of stmts || []) {
-      if (s.op === "spawn") set.add(s.target);
-      else if (s.op === "switch") {
-        for (const a of s.arms) walkStmts(a.body, set);
-        if (s.defaultBody) walkStmts(s.defaultBody, set);
-      } else if (s.op === "spec") {
-        for (const b of s.branches) walkStmts(b.body, set);
-      }
-    }
-  };
-  for (const p of mod.procs || []) {
-    const set = new Set();
-    walkStmts(p.body, set);
-    callsOf.set(p.name, set);
-  }
-
-  const finiteCache = new Map();
-  const isFinite = (name, visiting = new Set()) => {
-    if (finiteCache.has(name)) return finiteCache.get(name);
-    if (visiting.has(name)) return false;
-    if (!callsOf.has(name)) return false; // kernel or unknown
-    visiting.add(name);
-    let ok = true;
-    for (const callee of callsOf.get(name)) {
-      if (!isFinite(callee, visiting)) {
-        ok = false;
-        break;
-      }
-    }
-    visiting.delete(name);
-    if (visiting.size === 0 || ok) finiteCache.set(name, ok);
-    return ok;
-  };
-
-  const hasDirectSelf = (name) => callsOf.get(name)?.has(name) || false;
-
-  // Count max self-calls along any single execution path (exclude branching recursion!)
-  const maxSelfCalls = (stmts, selfName) => {
-    let sum = 0;
-    for (const s of stmts || []) {
-      if (s.op === "spawn" && s.target === selfName) sum += 1;
-      else if (s.op === "switch") {
-        let best = 0;
-        for (const a of s.arms) best = Math.max(best, maxSelfCalls(a.body, selfName));
-        if (s.defaultBody) best = Math.max(best, maxSelfCalls(s.defaultBody, selfName));
-        sum += best;
-      } else if (s.op === "spec") {
-        let best = 0;
-        for (const b of s.branches) best = Math.max(best, maxSelfCalls(b.body, selfName));
-        sum += best;
-      }
-    }
-    return sum;
-  };
-
-  return { callsOf, isFinite, hasDirectSelf, maxSelfCalls };
+function svalToLeaves(v) {
+  return v.kind === "bundle" ? [...v.fields.values()].flatMap(svalToLeaves) : [v];
 }
 
 /**
@@ -200,45 +98,39 @@ function analyzeProcCallGraph(mod) {
 function getUnitEnumInfo(plist) {
   const [kind, edges] = plist[0];
   if (kind !== "closed-union" || edges.length < 2 || edges.length > 8) return null;
-  for (const [, target] of edges) {
-    if (!isUnitSchema(plist, target)) return null;
-  }
-  return {
-    states: edges.length,
-    width: choiceWidth(edges.length),
-    tags: edges.map(([t]) => t),
-    tagToOrd: new Map(edges.map(([t], i) => [t, i]))
-  };
+  if (!edges.every(([, target]) => isUnitSchema(plist, target))) return null;
+  return { states: edges.length, width: choiceWidth(edges.length) };
 }
 
 /**
  * Check if a leaf schema is a self-recursive LIFO bit-stackable union (e.g. `$bits = { 0: $bits, 1: $bits, _: unit }`),
- * with 1 terminal `unit` tag and `2^k` (specifically 2) self-recursive tags!
+ * with 1 terminal `unit` tag and 1 or 2 self-recursive tags, so that 1 stack bit stands for a pushed tag!
  */
 function getBitStackSchemaInfo(plist) {
   const [kind, edges] = plist[0];
   if (kind !== "closed-union" || edges.length < 2 || edges.length > 5) return null;
   const termTags = [];
   const recTags = [];
-  for (let i = 0; i < edges.length; i++) {
-    const [tag, target] = edges[i];
-    if (isUnitSchema(plist, target)) termTags.push({ tag, ord: i });
-    else if (schemasEquivalent(plist, 0, plist, target)) recTags.push({ tag, ord: i });
+  for (const [ord, [tag, target]] of edges.entries()) {
+    if (isUnitSchema(plist, target)) termTags.push({ tag, ord });
+    else if (schemasEquivalent(plist, 0, plist, target)) recTags.push({ tag, ord });
     else return null;
   }
-  if (termTags.length !== 1) return null;
-  if (recTags.length !== 1 && recTags.length !== 2) return null;
-  const tagWidth = choiceWidth(edges.length);
-  const stackBitWidth = recTags.length === 1 ? 1 : 1; // 1 bit per pushed recTag (0 or 1)
+  if (termTags.length !== 1 || recTags.length < 1 || recTags.length > 2) return null;
   return {
-    tagWidth,
+    tagWidth: choiceWidth(edges.length),
     termTag: termTags[0].tag,
     termOrd: termTags[0].ord,
     recTags,
-    recTagToBit: new Map(recTags.map((r, i) => [r.tag, i])),
-    bitToRecTag: recTags.map((r) => r),
-    stackBitWidth
+    recTagToBit: new Map(recTags.map((r, i) => [r.tag, i]))
   };
+}
+
+/** `push_bits` or `unshift_bits` statements for the non-empty tag codes in `tokens`. */
+function bitsStmts(op, dst, tokens) {
+  return tokens
+    .filter((tok) => tok.width > 0)
+    .map((tok) => ({ op, dst, bits: toBitsLit(tok.ord, tok.width), width: tok.width }));
 }
 
 /**
@@ -276,26 +168,25 @@ export function fuseKernels(
   const emittedSchemas = cloneAst(mod.schemas || []);
   const schemaByMoore = new Map();
   for (const s of emittedSchemas) {
-    const pl = resolvePlist(S.ref(s.name));
-    schemaByMoore.set(mooreMinimize(pl, 0).key, { expr: S.ref(s.name), plist: pl });
+    schemaByMoore.set(mooreMinimize(resolvePlist(S.ref(s.name)), 0).key, S.ref(s.name));
   }
   let schemaSeq = 0;
 
-  function internSchemaExpr(plist, hint = "K") {
+  function internSchemaExpr(plist, hint) {
     const min = mooreMinimize(plist, 0);
     if (isUnitSchema(min.plist, 0)) return S.unit();
-    if (schemaByMoore.has(min.key)) return schemaByMoore.get(min.key).expr;
-    const prefix = `$${sanitize(hint)}_k${schemaSeq++}`;
-    const { decls, rootExpr } = plistToSchemaAst(min.plist, prefix);
+    if (schemaByMoore.has(min.key)) return schemaByMoore.get(min.key);
+    const { decls, rootExpr } = plistToSchemaAst(min.plist, `$${sanitize(hint)}_k${schemaSeq++}`);
     for (const d of decls) {
       emittedSchemas.push(d);
       schemaDecls.set(d.name, d);
     }
-    schemaByMoore.set(min.key, { expr: rootExpr, plist: min.plist });
+    schemaByMoore.set(min.key, rootExpr);
     return rootExpr;
   }
 
-  const cg = analyzeProcCallGraph(mod);
+  const calls = callGraph(mod.procs);
+  const acyclic = acyclicProcs(calls);
   const emittedKernels = cloneAst(mod.kernels || []);
   const existingKernelNames = new Set(emittedKernels.map((k) => k.name));
   const newProcs = [];
@@ -312,48 +203,33 @@ export function fuseKernels(
 
   let helperSeq = 0;
 
-  // Attempt to fuse each eligible procedure
-  for (const proc of mod.procs || []) {
-    // Only fuse single-input single-output procs (or multi-port procs with <= 4 leaves)
-    const isFin = cg.isFinite(proc.name);
-    const hasSelf = cg.hasDirectSelf(proc.name);
-    if (!isFin && !hasSelf) {
-      newProcs.push(cloneAst(proc));
-      continue;
-    }
-    if (hasSelf && (proc.attrs?.includes("branching") || cg.maxSelfCalls(proc.body, proc.name) > 1)) {
-      newProcs.push(cloneAst(proc));
-      continue;
-    }
+  /** Only single-pass procs and linear self-recursion can become a kernel. */
+  function isFusible(proc) {
+    const isLoop = calls.get(proc.name).has(proc.name);
+    if (!isLoop && !acyclic.has(proc.name)) return false;
+    if (isLoop && (proc.attrs?.includes("branching") || maxCallsPerPath(proc.body, proc.name) > 1)) return false;
     // Don't fuse trivial 1-statement `splice`/`exec` wrappers
-    if (proc.body.length <= 2 && proc.body.every((s) => s.op === "splice" || s.op === "exec" || s.op === "const_unit")) {
+    return proc.body.length > 2 || proc.body.some((s) => !["splice", "exec", "const_unit"].includes(s.op));
+  }
+
+  for (const proc of mod.procs || []) {
+    if (!isFusible(proc)) {
       newProcs.push(cloneAst(proc));
       continue;
     }
-
-    const compiled = trySymbolicFuseProc(proc, isFin, hasSelf);
+    const compiled = trySymbolicFuseProc(proc);
     if (!compiled) {
       stats.skippedWideOrComplex += 1;
       newProcs.push(cloneAst(proc));
       continue;
     }
 
-    const emitted = emitKernelFromDecisionDag(proc, compiled);
-    if (!emitted) {
-      stats.skippedWideOrComplex += 1;
-      newProcs.push(cloneAst(proc));
-      continue;
-    }
-
-    emittedKernels.push(emitted.kernel);
-    newProcs.push(emitted.wrapperProc);
-    if (emitted.fallbackProc) helperProcs.push(emitted.fallbackProc);
-
+    newProcs.push(emitKernelFromDecisionDag(proc, compiled));
     if (compiled.isLoop) {
       stats.fusedLoops += 1;
       if (compiled.hasTmcEmit) stats.tmcLoops += 1;
-      stats.registerPromotions += emitted.promotedRegCount;
-      if (emitted.hasVirtualStack) stats.stackKernels += 1;
+      stats.registerPromotions += compiled.regPorts.size;
+      if (compiled.stackPort) stats.stackKernels += 1;
     } else {
       stats.fusedFSMs += 1;
     }
@@ -361,38 +237,24 @@ export function fuseKernels(
 
   // --- Core Symbolic Evaluator over Concrete `kTVM` `proc` DAG ---
 
-  function trySymbolicFuseProc(proc, isFinite, hasSelf) {
+  function trySymbolicFuseProc(proc) {
+    const hasSelf = calls.get(proc.name).has(proc.name);
     const inPortPlists = proc.inputs.map((p) => resolvePlist(p.schema));
     const outPortPlists = proc.outputs.map((p) => resolvePlist(p.schema));
-
-    const inLeaves = [];
-    const inPortLeafRanges = [];
-    for (let i = 0; i < proc.inputs.length; i++) {
-      const start = inLeaves.length;
-      const leaves = flattenLeaves(inPortPlists[i], 0, proc.inputs.length === 1 ? [] : [proc.inputs[i].name.slice(1)]);
-      inLeaves.push(...leaves);
-      inPortLeafRanges.push({ start, count: leaves.length });
-    }
-
-    const outLeaves = [];
-    for (let i = 0; i < proc.outputs.length; i++) {
-      outLeaves.push(...flattenLeaves(outPortPlists[i], 0, proc.outputs.length === 1 ? [] : [proc.outputs[i].name.slice(1)]));
-    }
+    const leavesOf = (ports, plists) =>
+      ports.flatMap((port, i) => flattenLeaves(plists[i], 0, ports.length === 1 ? [] : [port.name.slice(1)]));
+    const inLeaves = leavesOf(proc.inputs, inPortPlists);
+    const outLeaves = leavesOf(proc.outputs, outPortPlists);
 
     const P = inLeaves.length;
     const Q = outLeaves.length;
     if (P === 0 || Q === 0 || P > 6 || Q > 4) return null;
 
     // Bail early on wide-alphabet schemas (`ascii[]`/`unicode[]`)
-    for (const l of inLeaves) {
-      if (l.plist[0][0] === "closed-union" && l.plist[0][1].length > maxUnionTags) {
-        return null;
-      }
-    }
+    if (inLeaves.some(({ plist: [[kind, edges]] }) => kind === "closed-union" && edges.length > maxUnionTags)) return null;
 
     let nodeIdSeq = 0;
     let evalSteps = 0;
-    const dnodeById = new Map();
     const dnodeByKey = new Map();
     const plistKeyCache = new WeakMap();
     const FAIL_NODE = { id: -1, kind: "fail" };
@@ -401,313 +263,176 @@ export function fuseKernels(
     let hasFail = false;
 
     const getPlKey = (pl) => {
-      if (!pl) return "null";
-      let k = plistKeyCache.get(pl);
-      if (k === undefined) {
-        k = mooreMinimize(pl, 0).key;
-        plistKeyCache.set(pl, k);
-      }
-      return k;
+      if (!plistKeyCache.has(pl)) plistKeyCache.set(pl, mooreMinimize(pl, 0).key);
+      return plistKeyCache.get(pl);
     };
 
-    const allocDNode = (obj, canonicalKey = null) => {
-      if (canonicalKey && dnodeByKey.has(canonicalKey)) {
-        return dnodeByKey.get(canonicalKey);
+    /** The decision node of `obj`, shared by all nodes with the same `key`. */
+    const allocDNode = (obj, key) => {
+      const text = JSON.stringify([obj.kind, key]);
+      if (!dnodeByKey.has(text)) {
+        if (nodeIdSeq >= maxDecisionNodes) bail("maxDecisionNodes");
+        dnodeByKey.set(text, { id: nodeIdSeq++, ...obj });
       }
-      if (nodeIdSeq >= maxDecisionNodes) bail("maxDecisionNodes");
-      const n = { id: nodeIdSeq++, ...obj };
-      dnodeById.set(n.id, n);
-      if (canonicalKey) dnodeByKey.set(canonicalKey, n);
-      return n;
+      return dnodeByKey.get(text);
     };
+    const codeKey = (tokens) => tokens.map((t) => [t.ord, t.width]);
+    const exprKey = (e) => (e.kind === "const" ? codeKey(e.tokens) : [e.p, e.consumeCount, codeKey(e.prefix)]);
+    const shiftKey = (tokens) => tokens.map((t) => [t.width, getPlKey(t.nextPlist)]);
 
     const tick = () => {
       if (++evalSteps > maxEvalSteps) bail("maxEvalSteps");
     };
 
-    const inLeafIsUnitEnum = inLeaves.map((l) => Boolean(getUnitEnumInfo(l.plist)));
+    /** The tags read in turn from a stream of schema `plist`: { tag, ord, width, nextPlist }. */
+    function readTags(plist, tags, reason) {
+      let cur = plist;
+      return tags.map((tag) => {
+        const info = unionTagInfo(cur, 0, tag);
+        if (!info) bail(reason);
+        cur = subPlist(cur, info.targetId);
+        return { tag, ord: info.ordinal, width: info.width, nextPlist: cur };
+      });
+    }
+    /** Schema of what follows `tokens` in a stream of schema `plist`. */
+    const restAfter = (plist, tokens) => (tokens.length > 0 ? tokens[tokens.length - 1].nextPlist : plist);
+
+    /** The tags wrapped around `v`, outermost first, and the value `inner` in them. */
+    function unwrap(v, reason) {
+      const prefix = [];
+      let inner = v;
+      for (; inner.kind === "cons"; inner = inner.tail) {
+        const info = unionTagInfo(inner.plist, 0, inner.tag);
+        if (!info) bail(reason);
+        prefix.push({ tag: inner.tag, ord: info.ordinal, width: info.width });
+      }
+      return { prefix, inner };
+    }
+
+    const tagsOf = (tokens) => tokens.map((t) => t.tag);
 
     /**
      * Compile an output leaf SVal into:
      *   - `{ kind: "const", tokens: [{ tag, ord, width }] }`
-     *   - `{ kind: "splice", prefix: [{ tag, ord, width }], p, consumeCount, tailPlist }`
+     *   - `{ kind: "splice", prefix: [{ tag, ord, width }], p, consumeCount }`
      *
      * When `forLoop === true`, `port(p, depth)` shifts ONLY `depth` actually consumed
      * tokens (leaving peeked-but-unconsumed tokens untouched in `%p`) and keeps `prefix`
      * strictly equal to explicitly `wrap`ped tags.
      */
     function compileLeafOutExpr(v, st, expectedPlist, { forLoop = false } = {}) {
-      const prefix = [];
-      let cur = v;
-      while (cur.kind === "cons") {
-        const info = unionTagInfo(cur.plist, cur.nodeId, cur.tag);
-        if (!info) bail("cons-tag-info");
-        prefix.push({ tag: cur.tag, ord: info.ordinal, width: info.width, nextPlist: subPlist(cur.plist, info.targetId) });
-        cur = cur.tail;
+      const { prefix, inner } = unwrap(v, "cons-tag-info");
+      if (inner.kind === "unit") return { kind: "const", tokens: prefix };
+      if (inner.kind !== "port") bail("leaf-out-expr");
+      const { p, depth, plist } = inner;
+      const expectedAfter = (tokens, reason) => restAfter(expectedPlist, readTags(expectedPlist, tagsOf(tokens), reason));
+      if (forLoop) {
+        // Leave any unconsumed peeked tags `st.peeks[p].slice(depth)` in `%p`!
+        if (!schemasEquivalent(plist, 0, expectedAfter(prefix, "loop-prefix-schema"), 0)) bail("loop-tail-schema");
+        return { kind: "splice", prefix, p, consumeCount: depth };
       }
-      if (cur.kind === "unit") {
-        return { kind: "const", tokens: prefix };
-      }
-      if (cur.kind === "port") {
-        const { p, depth } = cur;
-        if (forLoop) {
-          // Leave any unconsumed peeked tags `st.peeks[p].slice(depth)` in `%p`!
-          let checkPl = expectedPlist;
-          let checkNid = 0;
-          for (const tok of prefix) {
-            const info = unionTagInfo(checkPl, checkNid, tok.tag);
-            if (!info) bail("loop-prefix-schema");
-            checkNid = info.targetId;
-          }
-          const curTailPl = subPlist(cur.plist, cur.nodeId);
-          if (!schemasEquivalent(curTailPl, 0, checkPl, checkNid)) bail("loop-tail-schema");
-          return {
-            kind: "splice",
-            prefix,
-            p,
-            consumeCount: depth,
-            tailPlist: curTailPl
-          };
-        }
 
-        // Emit leaf: re-emit unconsumed peeked tags in order so all `st.peeks[p]` can be shifted cleanly.
-        const unconsumed = [];
-        let curPl = cur.plist;
-        let curNid = cur.nodeId;
-        for (let d = depth; d < st.peeks[p].length; d++) {
-          const t = st.peeks[p][d];
-          const info = unionTagInfo(curPl, curNid, t);
-          if (!info) bail("emit-unconsumed-info");
-          unconsumed.push({ tag: t, ord: info.ordinal, width: info.width, nextPlist: subPlist(curPl, info.targetId) });
-          curNid = info.targetId;
-        }
-        const tailPlist = subPlist(curPl, curNid);
-        if (st.drained[p] || isUnitSchema(tailPlist, 0)) {
-          // The remaining unit is drained at the exit. The output is fully known.
-          return { kind: "const", tokens: [...prefix, ...unconsumed] };
-        }
-        // Verify tail schema matches expected suffix schema (after prefix + unconsumed)
-        const allPrefix = [...prefix, ...unconsumed];
-        let checkPl = expectedPlist;
-        let checkNid = 0;
-        for (const tok of allPrefix) {
-          const info = unionTagInfo(checkPl, checkNid, tok.tag);
-          if (!info) bail("emit-prefix-schema");
-          checkNid = info.targetId;
-        }
-        if (!schemasEquivalent(tailPlist, 0, checkPl, checkNid)) bail("emit-tail-schema");
-        // Kernel `push_bits` does not advance `dst.prodSchema`, so `splice` after non-empty prefix
-        // requires `tailPlist` to remain schema-equivalent to `expectedPlist` (true for all recursive streams!).
-        if (allPrefix.length > 0 && !schemasEquivalent(tailPlist, 0, expectedPlist, 0)) {
-          bail("emit-nonrec-splice");
-        }
-        return {
-          kind: "splice",
-          prefix: allPrefix,
-          p,
-          consumeCount: st.peeks[p].length,
-          tailPlist
-        };
-      }
-      bail("leaf-out-expr");
+      // Emit leaf: re-emit unconsumed peeked tags in order so all `st.peeks[p]` can be shifted cleanly.
+      const unconsumed = readTags(plist, st.peeks[p].slice(depth), "emit-unconsumed-info");
+      const tailPlist = restAfter(plist, unconsumed);
+      const allPrefix = [...prefix, ...unconsumed];
+      // The remaining unit is drained at the exit. The output is fully known.
+      if (st.drained[p] || isUnitSchema(tailPlist, 0)) return { kind: "const", tokens: allPrefix };
+      // Verify tail schema matches expected suffix schema (after prefix + unconsumed)
+      if (!schemasEquivalent(tailPlist, 0, expectedAfter(allPrefix, "emit-prefix-schema"), 0)) bail("emit-tail-schema");
+      // Kernel `push_bits` does not advance `dst.prodSchema`, so `splice` after non-empty prefix
+      // requires `tailPlist` to remain schema-equivalent to `expectedPlist` (true for all recursive streams!).
+      if (allPrefix.length > 0 && !schemasEquivalent(tailPlist, 0, expectedPlist, 0)) bail("emit-nonrec-splice");
+      return { kind: "splice", prefix: allPrefix, p, consumeCount: st.peeks[p].length };
     }
 
-    function markSValDrained(v, st) {
-      if (!v || v.kind === "unit") return;
-      if (v.kind === "cons") {
-        markSValDrained(v.tail, st);
-        return;
-      }
-      if (v.kind === "bundle") {
-        for (const c of v.fields.values()) markSValDrained(c, st);
-        return;
-      }
-      if (v.kind === "port") {
-        const { p, depth } = v;
-        let curPl = v.plist;
-        let curNid = v.nodeId;
-        for (let d = depth; d < st.peeks[p].length; d++) {
-          const info = unionTagInfo(curPl, curNid, st.peeks[p][d]);
-          if (!info) bail();
-          curNid = info.targetId;
-        }
-        const remPl = subPlist(curPl, curNid);
-        if (!isUnitSchema(remPl, 0)) st.mustDrainNonUnit[p] = true;
-        return;
-      }
-      bail();
+    /** Input ports whose undrained rest a `drain` of `v` leaves non-unit. */
+    function nonUnitDrains(v, st) {
+      if (!v || v.kind === "unit") return [];
+      if (v.kind === "cons") return nonUnitDrains(v.tail, st);
+      if (v.kind === "bundle") return [...v.fields.values()].flatMap((c) => nonUnitDrains(c, st));
+      if (v.kind !== "port") bail();
+      const rest = restAfter(v.plist, readTags(v.plist, st.peeks[v.p].slice(v.depth)));
+      return isUnitSchema(rest, 0) ? [] : [v.p];
     }
 
     function makeEmitLeaf(outVals, st) {
-      const outLeafVals = [];
-      for (const ov of outVals) svalToLeaves(ov, outLeafVals);
+      const outLeafVals = outVals.flatMap(svalToLeaves);
       if (outLeafVals.length !== Q) bail();
-
       const outExprs = outLeafVals.map((lv, q) => compileLeafOutExpr(lv, st, outLeaves[q].plist));
 
       // Verify no input port is spliced twice across outputs (SPSC linearity!)
-      const splicedPorts = new Set();
-      for (const e of outExprs) {
-        if (e.kind === "splice") {
-          if (splicedPorts.has(e.p)) bail();
-          splicedPorts.add(e.p);
-        }
-      }
+      const spliced = outExprs.filter((e) => e.kind === "splice").map((e) => e.p);
+      if (new Set(spliced).size !== spliced.length) bail();
 
-      // Compute exact shifts and remaining drains per input port
-      const shifts = new Array(P).fill(0);
-      const shiftTokens = Array.from({ length: P }, () => []);
-      const drainGuards = new Array(P).fill(null);
+      // Compute exact shifts and remaining drains per input port.
+      // A tee alias may have inspected more tags since a symbolic drain.
+      // The guard runs after every peeked tag above has been shifted.
+      const shiftTokens = inLeaves.map((l, p) => readTags(l.plist, st.peeks[p]));
+      const drainGuards = inLeaves.map((l, p) => (spliced.includes(p) ? null : restAfter(l.plist, shiftTokens[p])));
 
-      for (let p = 0; p < P; p++) {
-        let curPl = inLeaves[p].plist;
-        let curNid = 0;
-        for (const t of st.peeks[p]) {
-          const info = unionTagInfo(curPl, curNid, t);
-          if (!info) bail();
-          shifts[p] += info.width;
-          shiftTokens[p].push({ width: info.width, nextPlist: subPlist(curPl, info.targetId) });
-          curNid = info.targetId;
-        }
-        if (!splicedPorts.has(p)) {
-          // A tee alias may have inspected more tags since a symbolic drain.
-          // The guard runs after every peeked tag above has been shifted.
-          drainGuards[p] = subPlist(curPl, curNid);
-        }
-      }
-
-      const emitKey = `E|${outExprs.map((e) =>
-        e.kind === "const"
-          ? `C:${e.tokens.map((t) => `${t.ord}/${t.width}`).join(",")}`
-          : `S:${e.p}:${e.prefix.map((t) => `${t.ord}/${t.width}`).join(",")}`
-      ).join(";")}|${shiftTokens.map((ts) => ts.map((t) => `${t.width}:${getPlKey(t.nextPlist)}`).join(",")).join(";")}|${drainGuards.map((d) => getPlKey(d)).join(",")}`;
-
-      return allocDNode({
-        kind: "emit",
-        outExprs,
-        shifts,
-        shiftTokens,
-        drainGuards
-      }, emitKey);
+      return allocDNode(
+        { kind: "emit", outExprs, shiftTokens, drainGuards },
+        [outExprs.map(exprKey), shiftTokens.map(shiftKey), drainGuards.map((d) => d && getPlKey(d))]
+      );
     }
 
     function makeLoopLeaf(outVals, st) {
-      if (!st.selfCall) bail("no-self-call");
-      const nextInLeafVals = [];
-      for (const nv of st.selfCall.nextArgs) svalToLeaves(nv, nextInLeafVals);
+      const nextInLeafVals = st.selfCall.nextArgs.flatMap(svalToLeaves);
       if (nextInLeafVals.length !== P) bail("self-arity");
 
       // Check TMC output wrapping around `selfOut(q)`
-      const outLeafVals = [];
-      for (const ov of outVals) svalToLeaves(ov, outLeafVals);
+      const outLeafVals = outVals.flatMap(svalToLeaves);
       if (outLeafVals.length !== Q) bail("loop-out-arity");
-
-      const outEmitPrefixes = new Array(Q).fill(null);
-      for (let q = 0; q < Q; q++) {
-        const prefix = [];
-        let cur = outLeafVals[q];
-        while (cur.kind === "cons") {
-          const info = unionTagInfo(cur.plist, cur.nodeId, cur.tag);
-          if (!info) bail("tmc-prefix-info");
-          prefix.push({ tag: cur.tag, ord: info.ordinal, width: info.width });
-          cur = cur.tail;
-        }
-        if (cur.kind !== "selfOut" || cur.q !== q) bail("not-tmc-selfout");
+      const outEmitPrefixes = outLeafVals.map((v, q) => {
+        const { prefix, inner } = unwrap(v, "tmc-prefix-info");
+        if (inner.kind !== "selfOut" || inner.q !== q) bail("not-tmc-selfout");
         if (prefix.length > 0) hasTmcEmit = true;
-        outEmitPrefixes[q] = prefix;
-      }
+        return prefix;
+      });
 
-      const stCopy = cloneSymState(st);
-      const nextExprs = nextInLeafVals.map((nv, p) =>
-        compileLeafOutExpr(nv, stCopy, inLeaves[p].plist, { forLoop: true })
-      );
-
-      // Terminal-keep equivalence: on non-unit-enum ports (e.g. `$bits`), if `p` was peeked
-      // all the way to terminal tag `t` (`st.drained[p] === true`, last peek === `t`) and the
-      // recursive call passes `const([t])` (e.g. `pop_lsb_bit` or `drop2` clamping at `_`),
-      // leaving `t` unshifted on `%p` (`consumeCount = st.peeks[p].length - 1`) is bit-exact!
-      for (let p = 0; p < P; p++) {
-        if (inLeafIsUnitEnum[p]) continue;
-        const ne = nextExprs[p];
-        if (
-          ne.kind === "const" &&
-          ne.tokens.length === 1 &&
-          stCopy.drained[p] &&
-          stCopy.peeks[p].length >= 1 &&
-          stCopy.peeks[p][stCopy.peeks[p].length - 1] === ne.tokens[0].tag
-        ) {
-          const keepDepth = stCopy.peeks[p].length - 1;
-          let curPl = inLeaves[p].plist;
-          let curNid = 0;
-          let ok = true;
-          for (let d = 0; d < keepDepth; d++) {
-            const info = unionTagInfo(curPl, curNid, stCopy.peeks[p][d]);
-            if (!info) { ok = false; break; }
-            curNid = info.targetId;
-          }
-          if (ok && schemasEquivalent(curPl, curNid, inLeaves[p].plist, 0)) {
-            nextExprs[p] = {
-              kind: "splice",
-              prefix: [],
-              p,
-              consumeCount: keepDepth,
-              tailPlist: inLeaves[p].plist
-            };
-          }
-        }
-      }
+      const nextExprs = nextInLeafVals.map((nv, p) => {
+        const { plist } = inLeaves[p];
+        const expr = compileLeafOutExpr(nv, st, plist, { forLoop: true });
+        // Terminal-keep equivalence: on non-unit-enum ports (e.g. `$bits`), if `p` was peeked
+        // all the way to terminal tag `t` (`st.drained[p] === true`, last peek === `t`) and the
+        // recursive call passes `const([t])` (e.g. `pop_lsb_bit` or `drop2` clamping at `_`),
+        // leaving `t` unshifted on `%p` (`consumeCount = st.peeks[p].length - 1`) is bit-exact!
+        const kept = st.peeks[p].slice(0, -1);
+        const isTerminalKept =
+          !getUnitEnumInfo(plist) &&
+          expr.kind === "const" &&
+          expr.tokens.length === 1 &&
+          st.drained[p] &&
+          st.peeks[p][kept.length] === expr.tokens[0].tag &&
+          schemasEquivalent(restAfter(plist, readTags(plist, kept)), 0, plist, 0);
+        return isTerminalKept ? { kind: "splice", prefix: [], p, consumeCount: kept.length } : expr;
+      });
 
       // Verify every non-constant port maps to itself (no port permutation in-place)
-      for (let p = 0; p < P; p++) {
-        const ne = nextExprs[p];
-        if (ne.kind === "splice" && ne.p !== p) bail("port-permute");
-      }
+      if (nextExprs.some((e, p) => e.kind === "splice" && e.p !== p)) bail("port-permute");
 
       // Record any non-unit drain where port `p` is NOT kept live in `nextExprs[p]`
       // (a `drain` on a `tee`'d copy of a still-live port `p` is redundant because `p` remains owned!).
-      const droppedDrainFull = new Array(P).fill(false);
-      for (let p = 0; p < P; p++) {
-        if (st.mustDrainNonUnit[p]) {
-          const ne = nextExprs[p];
-          const keptLive = ne.kind === "splice" && ne.p === p;
-          if (!keptLive) droppedDrainFull[p] = true;
-        }
-      }
+      const droppedDrainFull = nextExprs.map((e, p) => st.mustDrainNonUnit[p] && e.kind !== "splice");
 
       // Compute exact bit shifts per port (ONLY `consumeCount` tokens for splice ports!)
-      const shifts = new Array(P).fill(0);
-      const shiftTokens = Array.from({ length: P }, () => []);
-      for (let p = 0; p < P; p++) {
-        const ne = nextExprs[p];
-        const count = ne.kind === "splice" ? ne.consumeCount : 0;
-        let curPl = inLeaves[p].plist;
-        let curNid = 0;
-        for (let d = 0; d < count; d++) {
-          const t = stCopy.peeks[p][d];
-          const info = unionTagInfo(curPl, curNid, t);
-          if (!info) bail("loop-shift-info");
-          shifts[p] += info.width;
-          shiftTokens[p].push({ width: info.width, nextPlist: subPlist(curPl, info.targetId) });
-          curNid = info.targetId;
-        }
-      }
-
-      const loopKey = `L|${nextExprs.map((e) =>
-        e.kind === "const"
-          ? `C:${e.tokens.map((t) => `${t.ord}/${t.width}`).join(",")}`
-          : `S:${e.p}:${e.consumeCount}:${e.prefix.map((t) => `${t.ord}/${t.width}`).join(",")}`
-      ).join(";")}|${outEmitPrefixes.map((ps) => ps.map((t) => `${t.ord}/${t.width}`).join(",")).join(";")}|${shiftTokens.map((ts) => ts.map((t) => `${t.width}:${getPlKey(t.nextPlist)}`).join(",")).join(";")}|${droppedDrainFull.map((b) => (b ? "1" : "0")).join("")}`;
+      const shiftTokens = nextExprs.map((e, p) =>
+        readTags(inLeaves[p].plist, e.kind === "splice" ? st.peeks[p].slice(0, e.consumeCount) : [], "loop-shift-info")
+      );
 
       hasLoopLeaf = true;
-      return allocDNode({
-        kind: "loop",
-        nextExprs,
-        outEmitPrefixes,
-        shifts,
-        shiftTokens,
-        droppedDrainFull
-      }, loopKey);
+      return allocDNode(
+        { kind: "loop", nextExprs, outEmitPrefixes, shiftTokens, droppedDrainFull },
+        [nextExprs.map(exprKey), outEmitPrefixes.map(codeKey), shiftTokens.map(shiftKey), droppedDrainFull]
+      );
     }
+
+    /** What remains of port value `val` after its next tag, whose payload is node `targetId`. */
+    const payloadOf = ({ p, depth, plist }, targetId) =>
+      isUnitSchema(plist, targetId)
+        ? { kind: "unit" }
+        : { kind: "port", p, depth: depth + 1, plist: subPlist(plist, targetId) };
 
     /**
      * Symbolically inspect a single union SVal `val`, calling `onTag(tag, payloadVal, nextSt)`
@@ -715,279 +440,155 @@ export function fuseKernels(
      */
     function inspectUnion(val, st, onTag, onFail) {
       tick();
-      if (val.kind === "cons") {
-        return onTag(val.tag, val.tail, st);
+      if (val.kind === "cons") return onTag(val.tag, val.tail, st);
+      if (val.kind !== "port") bail();
+      const { p, depth, plist } = val;
+      const [kind, edges] = plist[0];
+      if (kind !== "closed-union" || edges.length > maxUnionTags) bail();
+
+      if (depth < st.peeks[p].length) {
+        const tag = st.peeks[p][depth];
+        const info = unionTagInfo(plist, 0, tag);
+        return info ? onTag(tag, payloadOf(val, info.targetId), st) : onFail(st);
       }
-      if (val.kind === "port") {
-        const { p, depth, plist, nodeId } = val;
-        const [kind, edges] = plist[nodeId];
-        if (kind !== "closed-union") bail();
-        if (edges.length > maxUnionTags) bail();
 
-        if (depth < st.peeks[p].length) {
-          const tag = st.peeks[p][depth];
-          const info = unionTagInfo(plist, nodeId, tag);
-          if (!info) return onFail(st);
-          const nextPl = subPlist(plist, info.targetId);
-          const payload = isUnitSchema(nextPl, 0)
-            ? { kind: "unit" }
-            : { kind: "port", p, depth: depth + 1, plist: nextPl, nodeId: 0 };
-          return onTag(tag, payload, st);
-        }
-
-        // Singleton 1-tag union (`width === 0`): no peek bits needed, step deterministically!
-      if (edges.length === 1) {
-        const [tag, targetId] = edges[0];
-        const nextSt = cloneSymState(st);
-        nextSt.peeks[p].push(tag);
-        const nextPl = subPlist(plist, targetId);
-        if (isUnitSchema(nextPl, 0)) nextSt.drained[p] = true;
-        const payload = isUnitSchema(nextPl, 0)
-          ? { kind: "unit" }
-          : { kind: "port", p, depth: depth + 1, plist: nextPl, nodeId: 0 };
+      const readNext = ([tag, targetId]) => {
+        const payload = payloadOf(val, targetId);
+        const nextSt = {
+          ...st,
+          peeks: st.peeks.map((tags, i) => (i === p ? [...tags, tag] : tags)),
+          drained: st.drained.map((isDrained, i) => (i === p ? isDrained || payload.kind === "unit" : isDrained))
+        };
         return onTag(tag, payload, nextSt);
-      }
+      };
+      // Singleton 1-tag union (`width === 0`): no peek bits needed, step deterministically!
+      if (edges.length === 1) return readNext(edges[0]);
 
       // Branch decision node `peek(p, depth)`!
-        const cases = Object.create(null);
-        let offsetBits = 0;
-        {
-          let cPl = inLeaves[p].plist;
-          let cNid = 0;
-          for (const t of st.peeks[p]) {
-            const inf = unionTagInfo(cPl, cNid, t);
-            offsetBits += inf.width;
-            cNid = inf.targetId;
-          }
-        }
-        const width = choiceWidth(edges.length);
-        for (let ord = 0; ord < edges.length; ord++) {
-          const [tag, targetId] = edges[ord];
-          const nextSt = cloneSymState(st);
-          nextSt.peeks[p].push(tag);
-          const nextPl = subPlist(plist, targetId);
-          if (isUnitSchema(nextPl, 0)) nextSt.drained[p] = true;
-          const payload = isUnitSchema(nextPl, 0)
-            ? { kind: "unit" }
-            : { kind: "port", p, depth: depth + 1, plist: nextPl, nodeId: 0 };
-          cases[tag] = {
-            ord,
-            bits: toBitsLit(ord, width),
-            node: onTag(tag, payload, nextSt)
-          };
-        }
-        // Redundant-peek elimination: if all tags lead to the exact same canonical DNode,
-        // collapse this peek node directly (only skip bit-validation when the alphabet fills
-        // all `2^width` codes OR when the collapsed sub-DAG never shifts `p` past `depth`!).
-        const caseVals = Object.values(cases);
-        const firstTarget = caseVals[0]?.node;
-        if (firstTarget && caseVals.every((c) => c.node === firstTarget)) {
-          const isFullPowerOf2 = edges.length === (1 << width);
-          const shiftsAtOrPastDepth = (n, seen = new Set()) => {
-            if (!n || n === FAIL_NODE || seen.has(n.id)) return false;
-            seen.add(n.id);
-            if (n.kind === "peek") {
-              if (n.p === p && n.depth >= depth) return true;
-              return Object.values(n.cases).some((c) => shiftsAtOrPastDepth(c.node, seen));
-            }
-            return (n.shiftTokens && n.shiftTokens[p] && n.shiftTokens[p].length > depth);
-          };
-          if (isFullPowerOf2 || !shiftsAtOrPastDepth(firstTarget)) {
-            return firstTarget;
-          }
-        }
-
-        const peekKey = `P|${p}|${depth}|${offsetBits}|${width}|${caseVals.map((c) => `${c.bits}:${c.node.id}`).join(",")}`;
-        return allocDNode({
-          kind: "peek",
-          p,
-          depth,
-          offsetBits,
-          width,
-          plist,
-          nodeId,
-          cases
-        }, peekKey);
+      const offsetBits = readTags(inLeaves[p].plist, st.peeks[p]).reduce((sum, t) => sum + t.width, 0);
+      const width = choiceWidth(edges.length);
+      const cases = Object.create(null);
+      for (const [ord, edge] of edges.entries()) {
+        cases[edge[0]] = { ord, bits: toBitsLit(ord, width), node: readNext(edge) };
       }
-      bail();
+      // Redundant-peek elimination: if all tags lead to the exact same canonical DNode,
+      // collapse this peek node directly (only skip bit-validation when the alphabet fills
+      // all `2^width` codes OR when the collapsed sub-DAG never shifts `p` past `depth`!).
+      const caseVals = Object.values(cases);
+      const firstTarget = caseVals[0].node;
+      if (caseVals.every((c) => c.node === firstTarget)) {
+        const seen = new Set();
+        const shiftsAtOrPastDepth = (n) => {
+          if (seen.has(n)) return false;
+          seen.add(n);
+          if (n.kind !== "peek") return n.shiftTokens?.[p].length > depth;
+          return (n.p === p && n.depth >= depth) || Object.values(n.cases).some((c) => shiftsAtOrPastDepth(c.node));
+        };
+        const isFullPowerOf2 = edges.length === (1 << width);
+        if (isFullPowerOf2 || !shiftsAtOrPastDepth(firstTarget)) return firstTarget;
+      }
+
+      return allocDNode(
+        { kind: "peek", p, depth, offsetBits, width, cases },
+        [p, depth, offsetBits, width, caseVals.map((c) => [c.bits, c.node.id])]
+      );
     }
+
+    /** Env entry of a channel before anything is written to it. */
+    const unwritten = (plist) => ({ kind: "unwritten", plist });
 
     /**
      * Symbolically execute a block of kTVM statements in `env` with explicit CPS
-     * `(onDone(finalEnv, finalSt), onFail(st))`.
+     * `(onDone(finalEnv, finalSt), onFail(st))`. Neither `env` nor `st` is ever changed in place.
      */
     function symExecBlock(stmts, idx, env, st, inlineDepth, onDone, onFail) {
       tick();
-      if (idx >= stmts.length) {
-        return onDone(env, st);
-      }
+      if (idx >= stmts.length) return onDone(env, st);
       const s = stmts[idx];
       const cont = (nextEnv, nextSt) => symExecBlock(stmts, idx + 1, nextEnv, nextSt, inlineDepth, onDone, onFail);
+      const bind = (...entries) => new Map([...env, ...entries]);
 
       switch (s.op) {
-        case "chan": {
-          const nextEnv = new Map(env);
-          nextEnv.set(s.name, { __schema: resolvePlist(s.schema) });
-          return cont(nextEnv, st);
-        }
+        case "chan":
+          return cont(bind([s.name, unwritten(resolvePlist(s.schema))]), st);
         case "barrier":
           return cont(env, st);
-        case "const_unit": {
-          const nextEnv = new Map(env);
-          nextEnv.set(s.dst, { kind: "unit" });
-          return cont(nextEnv, st);
-        }
-        case "splice": {
-          const nextEnv = new Map(env);
-          nextEnv.set(s.dst, env.get(s.src));
-          return cont(nextEnv, st);
-        }
-        case "gate": {
-          const nextEnv = new Map(env);
-          nextEnv.set(s.dst, env.get(s.src));
-          return cont(nextEnv, st);
-        }
+        case "const_unit":
+          return cont(bind([s.dst, { kind: "unit" }]), st);
+        case "splice":
+        case "gate":
+          return cont(bind([s.dst, env.get(s.src)]), st);
+        case "tee":
+          return cont(bind(...s.dsts.map((d) => [d, env.get(s.src)])), st);
         case "drain": {
-          const nextSt = cloneSymState(st);
-          markSValDrained(env.get(s.src), nextSt);
-          return cont(env, nextSt);
-        }
-        case "tee": {
-          const val = env.get(s.src);
-          const nextEnv = new Map(env);
-          for (const d of s.dsts) nextEnv.set(d, val);
-          return cont(nextEnv, st);
+          const ports = nonUnitDrains(env.get(s.src), st);
+          const mustDrainNonUnit = st.mustDrainNonUnit.map((must, p) => must || ports.includes(p));
+          return cont(env, { ...st, mustDrainNonUnit });
         }
         case "mux": {
-          const pl = resolvePlist(s.schema);
-          const fields = new Map();
-          const pf = productFields(pl, 0);
-          const byLbl = new Map(s.fields.map((f) => [f.label, env.get(f.name)]));
-          for (const f of pf) fields.set(f.label, byLbl.get(f.label));
-          const nextEnv = new Map(env);
-          nextEnv.set(s.dst, { kind: "bundle", fields, plist: pl });
-          return cont(nextEnv, st);
+          const nameByLabel = new Map(s.fields.map((f) => [f.label, f.name]));
+          const labels = productFields(resolvePlist(s.schema), 0).map((f) => f.label);
+          const fields = new Map(labels.map((label) => [label, env.get(nameByLabel.get(label))]));
+          return cont(bind([s.dst, { kind: "bundle", fields }]), st);
         }
         case "demux": {
           const val = env.get(s.src);
-          if (!val || val.kind !== "bundle") bail();
-          const nextEnv = new Map(env);
-          for (const f of s.fields) nextEnv.set(f.name, val.fields.get(f.label));
-          return cont(nextEnv, st);
+          if (val?.kind !== "bundle") bail();
+          return cont(bind(...s.fields.map((f) => [f.name, val.fields.get(f.label)])), st);
         }
         case "wrap": {
-          const dstMeta = env.get(s.dst);
-          const dstPl = dstMeta?.__schema || env.get(`__port_schema__${s.dst}`);
-          if (!dstPl) bail();
-          const nextEnv = new Map(env);
-          nextEnv.set(s.dst, { kind: "cons", tag: s.tag, tail: env.get(s.src), plist: dstPl, nodeId: 0 });
-          return cont(nextEnv, st);
+          const dst = env.get(s.dst);
+          if (dst?.kind !== "unwritten") bail();
+          return cont(bind([s.dst, { kind: "cons", tag: s.tag, tail: env.get(s.src), plist: dst.plist }]), st);
         }
-        case "match": {
-          const val = env.get(s.src);
+        case "match":
           return inspectUnion(
-            val,
+            env.get(s.src),
             st,
-            (tag, payload, nextSt) => {
-              if (tag !== s.tag) return onFail(nextSt);
-              const nextEnv = new Map(env);
-              nextEnv.set(s.dst, payload);
-              return cont(nextEnv, nextSt);
-            },
+            (tag, payload, nextSt) => (tag === s.tag ? cont(bind([s.dst, payload]), nextSt) : onFail(nextSt)),
             onFail
           );
-        }
         case "coerce": {
-          const sPl = resolvePlist(s.srcSchema);
           const dPl = resolvePlist(s.dstSchema);
           const val = env.get(s.src);
-          if (schemasEquivalent(sPl, 0, dPl, 0)) {
-            const nextEnv = new Map(env);
-            nextEnv.set(s.dst, val);
-            return cont(nextEnv, st);
-          }
+          if (schemasEquivalent(resolvePlist(s.srcSchema), 0, dPl, 0)) return cont(bind([s.dst, val]), st);
           // Re-tag known `cons` values (common in variant widening/narrowing!)
-          if (val.kind === "cons") {
-            const info = unionTagInfo(dPl, 0, val.tag);
-            if (!info) return onFail(st);
-            const nextEnv = new Map(env);
-            nextEnv.set(s.dst, { kind: "cons", tag: val.tag, tail: val.tail, plist: dPl, nodeId: 0 });
-            return cont(nextEnv, st);
-          }
-          bail();
+          if (val.kind !== "cons") bail();
+          return unionTagInfo(dPl, 0, val.tag) ? cont(bind([s.dst, { ...val, plist: dPl }]), st) : onFail(st);
         }
         case "switch": {
           // Inspect all non-wildcard switch inputs sequentially!
-          const needed = [];
-          for (let j = 0; j < s.inputs.length; j++) {
-            if (s.arms.some((a) => a.patterns[j].kind === "tag")) needed.push(j);
-          }
+          const needed = [...s.inputs.keys()].filter((j) => s.arms.some((a) => a.patterns[j].kind === "tag"));
           const observedTags = new Array(s.inputs.length).fill(null);
-
           const inspectNext = (k, curSt) => {
             if (k >= needed.length) {
-              let chosen = null;
-              for (const arm of s.arms) {
-                let ok = true;
-                for (let j = 0; j < arm.patterns.length; j++) {
-                  if (arm.patterns[j].kind === "tag" && observedTags[j] !== arm.patterns[j].tag) {
-                    ok = false;
-                    break;
-                  }
-                }
-                if (ok) {
-                  chosen = arm.body;
-                  break;
-                }
-              }
-              if (!chosen) chosen = s.defaultBody;
-              if (!chosen) return onFail(curSt);
-              return symExecBlock(chosen, 0, env, curSt, inlineDepth, (armEnv, armSt) => cont(armEnv, armSt), onFail);
+              const arm = s.arms.find((a) => a.patterns.every((p, j) => p.kind !== "tag" || p.tag === observedTags[j]));
+              const chosen = arm ? arm.body : s.defaultBody;
+              return chosen ? symExecBlock(chosen, 0, env, curSt, inlineDepth, cont, onFail) : onFail(curSt);
             }
             const j = needed[k];
-            return inspectUnion(
-              env.get(s.inputs[j]),
-              curSt,
-              (tag, _payload, nxtSt) => {
-                observedTags[j] = tag;
-                return inspectNext(k + 1, nxtSt);
-              },
-              onFail
-            );
+            const onTag = (tag, _payload, nextSt) => {
+              observedTags[j] = tag;
+              return inspectNext(k + 1, nextSt);
+            };
+            return inspectUnion(env.get(s.inputs[j]), curSt, onTag, onFail);
           };
           return inspectNext(0, st);
         }
         case "spec": {
-          if (s.branches.length === 0) return onFail(st);
+          const brEnv = new Map([...s.inputs, ...s.outputs].map((v) => [v, env.get(v)]));
           const tryBranch = (bIdx, curSt) => {
             if (bIdx >= s.branches.length) return onFail(curSt);
-            const brEnv = new Map();
-            for (const v of s.inputs) brEnv.set(v, env.get(v));
-            for (const v of s.outputs) {
-              brEnv.set(v, env.get(v));
-              if (env.has(`__port_schema__${v}`)) brEnv.set(`__port_schema__${v}`, env.get(`__port_schema__${v}`));
-            }
             return symExecBlock(
               s.branches[bIdx].body,
               0,
               brEnv,
-              cloneSymState(curSt),
+              curSt,
               inlineDepth,
-              (outEnv, okSt) => {
-                const merged = new Map(env);
-                for (const v of s.outputs) merged.set(v, outEnv.get(v));
-                return cont(merged, okSt);
-              },
-              (failSt) => {
-                // Roll back local side effects of the failed speculative branch while preserving
-                // `peeks` and `drained` already committed by ancestor `peek` nodes along this path!
-                const rbSt = cloneSymState(curSt);
-                if (failSt) {
-                  rbSt.peeks = failSt.peeks.map((a) => a.slice());
-                  rbSt.drained = failSt.drained.slice();
-                }
-                return tryBranch(bIdx + 1, rbSt);
-              }
+              (outEnv, okSt) => cont(bind(...s.outputs.map((v) => [v, outEnv.get(v)])), okSt),
+              // Roll back local side effects of the failed speculative branch while preserving
+              // `peeks` and `drained` already committed by ancestor `peek` nodes along this path!
+              (failSt) => tryBranch(bIdx + 1, { ...curSt, peeks: failSt.peeks, drained: failSt.drained })
             );
           };
           return tryBranch(0, st);
@@ -996,48 +597,23 @@ export function fuseKernels(
           // 1. Direct self-recursion -> tail-loop or TMC streaming loop!
           if (s.target === proc.name) {
             if (st.selfCall !== null || inlineDepth > 0) bail();
-            const nextSt = cloneSymState(st);
-            nextSt.selfCall = { nextArgs: s.inputs.map((v) => env.get(v)) };
-            const nextEnv = new Map(env);
             const box = { next: 0 };
-            for (let oi = 0; oi < s.outputs.length; oi++) {
-              const outPl = outPortPlists[oi];
-              nextEnv.set(s.outputs[oi], buildSelfOutSVal(outPl, 0, box));
-            }
-            return cont(nextEnv, nextSt);
+            const selfOut = (plist, q) => ({ kind: "selfOut", q, plist });
+            const outputs = s.outputs.map((v, i) => [v, buildSVal(outPortPlists[i], selfOut, box)]);
+            return cont(bind(...outputs), { ...st, selfCall: { nextArgs: s.inputs.map((v) => env.get(v)) } });
           }
 
           // 2. Acyclic helper proc -> inline symbolically!
+          // (an external recursive call stays in the outer proc orchestrator)
+          if (!acyclic.has(s.target) || inlineDepth >= maxInlineDepth) bail();
           const callee = procMap.get(s.target);
-          if (callee && cg.isFinite(s.target) && inlineDepth < maxInlineDepth) {
-            const subEnv = new Map();
-            for (let i = 0; i < callee.inputs.length; i++) {
-              subEnv.set(callee.inputs[i].name, env.get(s.inputs[i]));
-            }
-            for (let i = 0; i < callee.outputs.length; i++) {
-              const oPl = resolvePlist(callee.outputs[i].schema);
-              subEnv.set(callee.outputs[i].name, { __schema: oPl });
-              subEnv.set(`__port_schema__${callee.outputs[i].name}`, oPl);
-            }
-            return symExecBlock(
-              callee.body,
-              0,
-              subEnv,
-              st,
-              inlineDepth + 1,
-              (doneEnv, doneSt) => {
-                const nextEnv = new Map(env);
-                for (let i = 0; i < s.outputs.length; i++) {
-                  nextEnv.set(s.outputs[i], doneEnv.get(callee.outputs[i].name));
-                }
-                return cont(nextEnv, doneSt);
-              },
-              onFail
-            );
-          }
-
-          // External recursive call -> bail (keep as outer proc orchestrator)
-          bail();
+          const subEnv = new Map([
+            ...callee.inputs.map((p, i) => [p.name, env.get(s.inputs[i])]),
+            ...callee.outputs.map((p) => [p.name, unwritten(resolvePlist(p.schema))])
+          ]);
+          const onReturn = (doneEnv, doneSt) =>
+            cont(bind(...s.outputs.map((v, i) => [v, doneEnv.get(callee.outputs[i].name)])), doneSt);
+          return symExecBlock(callee.body, 0, subEnv, st, inlineDepth + 1, onReturn, onFail);
         }
         default:
           bail();
@@ -1046,282 +622,33 @@ export function fuseKernels(
 
     try {
       const initSt = {
-        peeks: inLeaves.map(() => []),
-        schemas: inLeaves.map((l) => ({ plist: l.plist, nodeId: 0 })),
+        peeks: inLeaves.map(() => []), // tags read from each input leaf so far
         drained: inLeaves.map((l) => l.isUnit),
         mustDrainNonUnit: inLeaves.map(() => false),
         selfCall: null
       };
-
-      const initEnv = new Map();
       const inBox = { next: 0 };
-      for (let i = 0; i < proc.inputs.length; i++) {
-        initEnv.set(proc.inputs[i].name, buildInitialInSVal(inPortPlists[i], 0, inBox));
-      }
-      for (let i = 0; i < proc.outputs.length; i++) {
-        initEnv.set(proc.outputs[i].name, { __schema: outPortPlists[i] });
-        initEnv.set(`__port_schema__${proc.outputs[i].name}`, outPortPlists[i]);
-      }
+      const inPort = (plist, p) => ({ kind: "port", p, depth: 0, plist });
+      const initEnv = new Map([
+        ...proc.inputs.map((port, i) => [port.name, buildSVal(inPortPlists[i], inPort, inBox)]),
+        ...proc.outputs.map((port, i) => [port.name, unwritten(outPortPlists[i])])
+      ]);
 
-      const root = symExecBlock(
-        proc.body,
-        0,
-        initEnv,
-        initSt,
-        0,
-        (finalEnv, finalSt) => {
-          const outVals = proc.outputs.map((o) => finalEnv.get(o.name));
-          return finalSt.selfCall ? makeLoopLeaf(outVals, finalSt) : makeEmitLeaf(outVals, finalSt);
-        },
-        () => {
-          hasFail = true;
-          return FAIL_NODE;
-        }
-      );
+      const onDone = (finalEnv, finalSt) => {
+        const outVals = proc.outputs.map((o) => finalEnv.get(o.name));
+        return finalSt.selfCall ? makeLoopLeaf(outVals, finalSt) : makeEmitLeaf(outVals, finalSt);
+      };
+      const onFail = () => {
+        hasFail = true;
+        return FAIL_NODE;
+      };
+      const root = symExecBlock(proc.body, 0, initEnv, initSt, 0, onDone, onFail);
 
       if (root === FAIL_NODE) return null;
       if (hasSelf && !hasLoopLeaf) return null;
 
-      // Collect actually reachable decision nodes
-      const reachable = new Set();
-      const visit = (n) => {
-        if (!n || reachable.has(n.id)) return;
-        reachable.add(n.id);
-        if (n.kind === "peek") {
-          for (const c of Object.values(n.cases)) visit(c.node);
-        }
-      };
-      visit(root);
-
-      // Identify finite-enum register ports (e.g. `c`, `b`, `mode`, `ord`)!
-      const regPorts = new Map(); // p -> enumInfo
-      if (hasLoopLeaf) {
-        for (let p = 0; p < P; p++) {
-          const enumInfo = getUnitEnumInfo(inLeaves[p].plist);
-          if (!enumInfo) continue;
-          let valid = true;
-          let hasConst = false;
-          for (const id of reachable) {
-            const n = dnodeById.get(id);
-            if (!n || n.kind !== "loop") continue;
-            const ne = n.nextExprs[p];
-            if (ne.kind === "const" && ne.tokens.length === 1) {
-              hasConst = true;
-            } else if (ne.kind === "splice" && ne.p === p && ne.consumeCount === 0 && ne.prefix.length === 0) {
-              // identity unchanged
-            } else {
-              valid = false;
-              break;
-            }
-          }
-          if (valid && hasConst) {
-            regPorts.set(p, enumInfo);
-          }
-        }
-      }
-
-      // Identify write-only prepend accumulators -> `unshift_bits` directly onto output `q`!
-      // (Handles `rev_bits`, `half_max_tally`, `f64_rev_step`, `f64_lsb_inc_step`, `f64_prepend_zeros`
-      // with ZERO virtual stack overhead and full multi-input `chunk_table` + SWAR support!)
-      const unshiftAccPorts = new Map(); // p -> { outIdx }
-      const unshiftOutToPort = new Map(); // q -> p
-      if (hasLoopLeaf) {
-        const peekedPorts = new Set();
-        for (const id of reachable) {
-          const n = dnodeById.get(id);
-          if (n && n.kind === "peek") peekedPorts.add(n.p);
-        }
-        for (let p = 0; p < P; p++) {
-          if (regPorts.has(p) || peekedPorts.has(p)) continue;
-          let okLoop = true;
-          let hasPrepend = false;
-          for (const id of reachable) {
-            const n = dnodeById.get(id);
-            if (!n || n.kind !== "loop") continue;
-            const ne = n.nextExprs[p];
-            if (ne.kind === "splice" && ne.p === p && ne.consumeCount === 0) {
-              if (ne.prefix.length > 0) hasPrepend = true;
-            } else {
-              okLoop = false;
-              break;
-            }
-          }
-          if (!okLoop || !hasPrepend) continue;
-
-          // Every reachable `emit` leaf must splice `p` to the SAME output `q` with matching schema!
-          let targetQ = -1;
-          let okExit = true;
-          for (const id of reachable) {
-            const n = dnodeById.get(id);
-            if (!n || n.kind !== "emit") continue;
-            const idxQ = n.outExprs.findIndex((e) => e.kind === "splice" && e.p === p);
-            if (idxQ < 0 || (targetQ >= 0 && targetQ !== idxQ)) {
-              okExit = false;
-              break;
-            }
-            targetQ = idxQ;
-          }
-          if (!okExit || targetQ < 0) continue;
-          if (unshiftOutToPort.has(targetQ)) continue;
-          if (!schemasEquivalent(inLeaves[p].plist, 0, outLeaves[targetQ].plist, 0)) continue;
-
-          // Output `targetQ` must NOT also emit forward TMC `push_bits` in any loop leaf!
-          let conflictsTmc = false;
-          for (const id of reachable) {
-            const n = dnodeById.get(id);
-            if (n && n.kind === "loop" && (n.outEmitPrefixes[targetQ] || []).length > 0) {
-              conflictsTmc = true;
-              break;
-            }
-          }
-          if (conflictsTmc) continue;
-
-          unshiftAccPorts.set(p, { outIdx: targetQ });
-          unshiftOutToPort.set(targetQ, p);
-        }
-      }
-
-      // Identify read/write virtual LIFO bit-stack ports (e.g. `_lsb_trim`'s `z`)!
-      const stackPorts = new Map(); // p -> { stackInfo, exitMode: "clear" | "flush_to_out", outIdx? }
-      if (hasLoopLeaf && enableVirtualStack) {
-        for (let p = 0; p < P; p++) {
-          if (regPorts.has(p) || unshiftAccPorts.has(p)) continue;
-          const sInfo = getBitStackSchemaInfo(inLeaves[p].plist);
-          if (!sInfo) continue;
-
-          // Check loop updates: ONLY LIFO push, LIFO pop, identity, or clear/const(termTag)!
-          let okLoop = true;
-          let hasPush = false;
-          for (const id of reachable) {
-            const n = dnodeById.get(id);
-            if (!n || n.kind !== "loop") continue;
-            const ne = n.nextExprs[p];
-            if (ne.kind === "splice" && ne.p === p) {
-              if (ne.consumeCount === 0 && ne.prefix.length > 0) {
-                // LIFO push of recTags!
-                if (ne.prefix.every((tok) => sInfo.recTagToBit.has(tok.tag))) {
-                  hasPush = true;
-                } else {
-                  okLoop = false;
-                  break;
-                }
-              } else if (ne.prefix.length === 0) {
-                // Identity (`consumeCount === 0`) OR LIFO pop (`consumeCount >= 1`)!
-              } else {
-                okLoop = false;
-                break;
-              }
-            } else if (ne.kind === "const" && ne.tokens.length === 1 && ne.tokens[0].tag === sInfo.termTag) {
-              // Reset/clear to empty!
-            } else {
-              okLoop = false;
-              break;
-            }
-          }
-          if (!okLoop || !hasPush) continue;
-
-          // Check exit leaves: must either discard (`drain`) OR splice cleanly to one output!
-          let exitMode = null;
-          let outIdx = -1;
-          let okExit = true;
-          for (const id of reachable) {
-            const n = dnodeById.get(id);
-            if (!n || n.kind !== "emit") continue;
-            const splicedOut = n.outExprs.findIndex((e) => e.kind === "splice" && e.p === p);
-            if (splicedOut >= 0) {
-              if (exitMode === "clear" || (outIdx >= 0 && outIdx !== splicedOut)) {
-                okExit = false;
-                break;
-              }
-              exitMode = "flush_to_out";
-              outIdx = splicedOut;
-            } else {
-              if (exitMode === "flush_to_out") {
-                okExit = false;
-                break;
-              }
-              exitMode = "clear";
-            }
-          }
-          if (okExit && exitMode) {
-            stackPorts.set(p, { stackInfo: sInfo, exitMode, outIdx });
-            break; // At most 1 virtual stack per kernel (matches stack_table_step!)
-          }
-        }
-      }
-
-      // Validate loop-step invariants for all non-promoted ports & dropped drains!
-      if (hasLoopLeaf) {
-        for (const id of reachable) {
-          const n = dnodeById.get(id);
-          if (!n || n.kind !== "loop") continue;
-          let makesProgress = false;
-          for (let p = 0; p < P; p++) {
-            const ne = n.nextExprs[p];
-            if (n.droppedDrainFull[p] && !regPorts.has(p) && !stackPorts.has(p)) {
-              bail("dropped-drain-in-loop");
-            }
-            if (regPorts.has(p)) {
-              if (ne.kind === "const") makesProgress = true;
-              continue;
-            }
-            if (unshiftAccPorts.has(p)) continue;
-            if (stackPorts.has(p)) {
-              if (ne.kind === "splice" && ne.consumeCount > 0) makesProgress = true;
-              if (ne.kind === "const") makesProgress = true;
-              continue;
-            }
-            if (ne.kind === "const") bail("const-stream-in-loop");
-            if (ne.kind === "splice" && ne.prefix.length > 0) bail("prepend-stream-in-loop");
-            if (n.shifts[p] > 0) makesProgress = true;
-          }
-          if (!makesProgress) bail("zero-progress-loop");
-        }
-      }
-
-      // Must only have single-level peek (`depth === 0`) on stack ports, and every non-empty
-      // branch of a `peek(sp)` MUST consume `sp` (since `stack_pop` pops 1 bit eagerly!).
-      for (const [sp, spMeta] of stackPorts.entries()) {
-        const sInfo = spMeta.stackInfo;
-        const verifyConsumes = (node, seen = new Set()) => {
-          if (!node || node === FAIL_NODE || seen.has(node.id)) return;
-          seen.add(node.id);
-          if (node.kind === "peek") {
-            if (node.p === sp) bail("nested-stack-peek");
-            for (const c of Object.values(node.cases)) verifyConsumes(c.node, seen);
-          } else if (node.kind === "loop") {
-            const ne = node.nextExprs[sp];
-            if (ne.kind === "splice" && ne.consumeCount === 0) bail("unconsumed-stack-pop");
-          }
-        };
-        for (const id of reachable) {
-          const n = dnodeById.get(id);
-          if (n && n.kind === "peek" && n.p === sp) {
-            if (n.depth > 0) bail("deep-stack-peek");
-            for (const [tag, c] of Object.entries(n.cases)) {
-              if (tag !== sInfo.termTag) verifyConsumes(c.node);
-            }
-          }
-        }
-      }
-
-      return {
-        isLoop: hasLoopLeaf,
-        hasTmcEmit,
-        inLeaves,
-        outLeaves,
-        inPortPlists,
-        outPortPlists,
-        inPortLeafRanges,
-        root,
-        reachable,
-        dnodeById,
-        regPorts,
-        unshiftAccPorts,
-        unshiftOutToPort,
-        stackPorts,
-        hasFail
-      };
+      const compiled = { isLoop: hasLoopLeaf, hasTmcEmit, hasFail, inLeaves, outLeaves, inPortPlists, outPortPlists, root };
+      return { ...compiled, ...promotePorts(compiled) };
     } catch (err) {
       if (err && err[BAIL]) {
         if (process.env.KTVM_OPT_DEBUG) {
@@ -1333,648 +660,450 @@ export function fuseKernels(
     }
   }
 
+  /**
+   * Input leaves that a loop kernel does not keep as streams:
+   *   - `regPorts`: p -> enum info, held in a register
+   *   - `unshiftAccPorts` / `unshiftOutToPort`: p -> q and q -> p, prepended directly onto output `q`
+   *   - `stackPort`: { p, info, outIdx } or null, held in a virtual bit-stack that an exit
+   *     flushes to output `outIdx` (-1: every exit discards it)
+   */
+  function promotePorts({ isLoop, inLeaves, outLeaves, root }) {
+    const regPorts = new Map();
+    const unshiftAccPorts = new Map();
+    const unshiftOutToPort = new Map();
+    let stackPort = null;
+    if (!isLoop) return { regPorts, unshiftAccPorts, unshiftOutToPort, stackPort };
+
+    // Actually reachable decision nodes
+    const reachable = new Set([root]);
+    for (const n of reachable) {
+      if (n.kind === "peek") for (const c of Object.values(n.cases)) reachable.add(c.node);
+    }
+    const nodesOf = (kind) => [...reachable].filter((n) => n.kind === kind);
+    const loops = nodesOf("loop");
+    const emits = nodesOf("emit");
+    const peeks = nodesOf("peek");
+    const isToken = (e) => e.kind === "const" && e.tokens.length === 1;
+    const isUnread = (e) => e.kind === "splice" && e.consumeCount === 0;
+    /** The outputs that port `p` is spliced to at the exits (-1: none). */
+    const exitOutputs = (p) =>
+      [...new Set(emits.map((n) => n.outExprs.findIndex((e) => e.kind === "splice" && e.p === p)))];
+
+    for (const [p, { plist }] of inLeaves.entries()) {
+      const updates = loops.map((n) => n.nextExprs[p]);
+
+      // Identify finite-enum register ports (e.g. `c`, `b`, `mode`, `ord`)!
+      const enumInfo = getUnitEnumInfo(plist);
+      const isKept = (e) => isUnread(e) && e.prefix.length === 0;
+      if (enumInfo && updates.every((e) => isToken(e) || isKept(e)) && updates.some(isToken)) {
+        regPorts.set(p, enumInfo);
+        continue;
+      }
+
+      // Identify write-only prepend accumulators -> `unshift_bits` directly onto output `q`!
+      // (Handles `rev_bits`, `half_max_tally`, `f64_rev_step`, `f64_lsb_inc_step`, `f64_prepend_zeros`
+      // with ZERO virtual stack overhead and full multi-input `chunk_table` + SWAR support!)
+      if (peeks.some((n) => n.p === p) || !updates.every(isUnread) || !updates.some((e) => e.prefix.length > 0)) continue;
+      // Every reachable `emit` leaf must splice `p` to the SAME output `q` with matching schema!
+      const [q = -1, ...others] = exitOutputs(p);
+      if (q < 0 || others.length > 0 || unshiftOutToPort.has(q)) continue;
+      if (!schemasEquivalent(plist, 0, outLeaves[q].plist, 0)) continue;
+      // Output `q` must NOT also emit forward TMC `push_bits` in any loop leaf!
+      if (loops.some((n) => n.outEmitPrefixes[q].length > 0)) continue;
+      unshiftAccPorts.set(p, q);
+      unshiftOutToPort.set(q, p);
+    }
+
+    // Identify a read/write virtual LIFO bit-stack port (e.g. `_lsb_trim`'s `z`)!
+    // At most 1 virtual stack per kernel (matches stack_table_step!)
+    for (const [p, { plist }] of enableVirtualStack ? inLeaves.entries() : []) {
+      const info = regPorts.has(p) || unshiftAccPorts.has(p) ? null : getBitStackSchemaInfo(plist);
+      if (!info) continue;
+      // Check loop updates: ONLY LIFO push of recTags, LIFO pop, identity, or clear/const(termTag)!
+      const updates = loops.map((n) => n.nextExprs[p]);
+      const isPush = (e) => isUnread(e) && e.prefix.length > 0 && e.prefix.every((tok) => info.recTagToBit.has(tok.tag));
+      const isPopOrKeep = (e) => e.kind === "splice" && e.prefix.length === 0;
+      const isClear = (e) => isToken(e) && e.tokens[0].tag === info.termTag;
+      if (!updates.every((e) => isPush(e) || isPopOrKeep(e) || isClear(e)) || !updates.some(isPush)) continue;
+      // Check exit leaves: must either discard (`drain`) OR splice cleanly to one output!
+      const outputs = exitOutputs(p);
+      if (outputs.length !== 1) continue;
+      stackPort = { p, info, outIdx: outputs[0] };
+      break;
+    }
+
+    // Validate loop-step invariants for all non-promoted ports & dropped drains!
+    for (const n of loops) {
+      const makesProgress = n.nextExprs.map((e, p) => {
+        const isStack = stackPort?.p === p;
+        if (n.droppedDrainFull[p] && !regPorts.has(p) && !isStack) bail("dropped-drain-in-loop");
+        if (regPorts.has(p)) return e.kind === "const";
+        if (unshiftAccPorts.has(p)) return false;
+        if (isStack) return e.kind === "const" || e.consumeCount > 0;
+        if (e.kind === "const") bail("const-stream-in-loop");
+        if (e.prefix.length > 0) bail("prepend-stream-in-loop");
+        return n.shiftTokens[p].some((t) => t.width > 0);
+      });
+      if (!makesProgress.includes(true)) bail("zero-progress-loop");
+    }
+
+    // Must only have single-level peek (`depth === 0`) on stack ports, and every non-empty
+    // branch of a `peek(sp)` MUST consume `sp` (since `stack_pop` pops 1 bit eagerly!).
+    if (stackPort) {
+      const { p: sp, info } = stackPort;
+      const verifyConsumes = (node, seen) => {
+        if (seen.has(node)) return;
+        seen.add(node);
+        if (node.kind === "loop" && isUnread(node.nextExprs[sp])) bail("unconsumed-stack-pop");
+        if (node.kind !== "peek") return;
+        if (node.p === sp) bail("nested-stack-peek");
+        for (const c of Object.values(node.cases)) verifyConsumes(c.node, seen);
+      };
+      for (const n of peeks.filter((peek) => peek.p === sp)) {
+        if (n.depth > 0) bail("deep-stack-peek");
+        for (const [tag, c] of Object.entries(n.cases)) {
+          if (tag !== info.termTag) verifyConsumes(c.node, new Set());
+        }
+      }
+    }
+    return { regPorts, unshiftAccPorts, unshiftOutToPort, stackPort };
+  }
+
   // --- Emit Concrete `kTVM` `kernel` Basic-Block CFG from Decision DAG ---
 
-  function emitKernelFromDecisionDag(proc, c) {
-    const { inLeaves, outLeaves, root, dnodeById, regPorts, unshiftAccPorts, unshiftOutToPort, stackPorts, isLoop, hasTmcEmit } = c;
-    const P = inLeaves.length;
-    const Q = outLeaves.length;
+  /**
+   * Statements that split products into leaves and build them again, in fresh channels
+   * `%<prefix>_<hint>_<n>`.
+   */
+  function newLeafWiring(prefix) {
+    const stmts = [];
+    let seq = 0;
+    const declare = (hint, plist, schemaHint) => {
+      const name = `%${prefix}_${hint}_${seq++}`;
+      stmts.push({ op: "chan", name, schema: internSchemaExpr(plist, schemaHint) });
+      return name;
+    };
+    /** Demux `src` down to its leaves and pass the channel of each one to `onLeaf`. */
+    const split = (src, plist, nodeId, schemaHint, onLeaf) => {
+      const edges = productEdges(plist, nodeId);
+      if (!edges) {
+        onLeaf(src);
+        return;
+      }
+      const fields = edges.map(([label, target]) => ({ label, name: declare(label, subPlist(plist, target), label) }));
+      stmts.push({ op: "demux", src, schema: internSchemaExpr(subPlist(plist, nodeId), schemaHint), fields });
+      edges.forEach(([, target], i) => split(fields[i].name, plist, target, schemaHint, onLeaf));
+    };
+    /** Mux the next channels of `leaves` into a value of node `nodeId`, in `dst` if given; returns its channel. */
+    const build = (leaves, plist, nodeId, schemaHint, dst = null) => {
+      const edges = productEdges(plist, nodeId);
+      if (!edges) {
+        const leaf = leaves.shift();
+        if (dst && leaf !== dst) stmts.push({ op: "splice", src: leaf, dst });
+        return dst || leaf;
+      }
+      const fields = edges.map(([label, target]) => ({ label, name: build(leaves, plist, target, schemaHint) }));
+      const plistHere = subPlist(plist, nodeId);
+      const out = dst || declare("mux", plistHere, schemaHint);
+      stmts.push({ op: "mux", fields, dst: out, schema: internSchemaExpr(plistHere, schemaHint) });
+      return out;
+    };
+    return { stmts, declare, split, build };
+  }
+
+  /**
+   * Proc on flat leaf ports that runs a copy of the original `proc`: `entry` hands off to it
+   * if the initial value of a stack port is not empty at runtime!
+   */
+  function addFallbackProc(proc, { inPortPlists, outPortPlists }, kInputs, kOutputs) {
+    const fbName = `@${sanitize(proc.name)}_fb_${helperSeq++}`;
+    const origCopy = { ...cloneAst(proc), name: `@${sanitize(proc.name)}_orig_${helperSeq++}` };
+    walkStmts(origCopy.body, (s) => {
+      if (s.op === "spawn" && s.target === proc.name) s.target = origCopy.name;
+    });
+
+    const { stmts, declare, split, build } = newLeafWiring("fb");
+    const leaves = kInputs.map((port) => port.name);
+    const inputs = inPortPlists.map((plist) => build(leaves, plist, 0, "fb"));
+    const outputs = outPortPlists.map((plist, i) => declare(`out${i}`, plist, "fbo"));
+    stmts.push({ op: "spawn", target: origCopy.name, schemaArgs: [], inputs, outputs, after: null, token: null });
+    const outNames = kOutputs.map((port) => port.name);
+    outputs.forEach((out, i) => {
+      split(out, outPortPlists[i], 0, "fb", (leaf) => stmts.push({ op: "splice", src: leaf, dst: outNames.shift() }));
+    });
+
+    helperProcs.push(origCopy);
+    return {
+      name: fbName,
+      params: [],
+      inputs: cloneAst(kInputs),
+      outputs: cloneAst(kOutputs),
+      attrs: [],
+      body: stmts
+    };
+  }
+
+  /** Add the kernel of `proc` to `emittedKernels`; returns the wrapper proc that takes the place of `proc`. */
+  function emitKernelFromDecisionDag(proc, compiled) {
+    const { inLeaves, outLeaves, root, regPorts, unshiftAccPorts, unshiftOutToPort, stackPort, isLoop, hasTmcEmit } =
+      compiled;
 
     let kName = `@${sanitize(proc.name)}_k`;
     while (existingKernelNames.has(kName)) kName = `@${sanitize(proc.name)}_k${helperSeq++}`;
     existingKernelNames.add(kName);
 
-    const kInNames = inLeaves.map((l, i) => `%i${i}_${sanitize(l.pathKey || "in")}`);
-    const kOutNames = outLeaves.map((l, i) => `%o${i}_${sanitize(l.pathKey || "out")}`);
-    const kInputs = inLeaves.map((l, i) => ({ name: kInNames[i], schema: internSchemaExpr(l.plist, `ki${i}`) }));
-    const kOutputs = outLeaves.map((l, i) => ({ name: kOutNames[i], schema: internSchemaExpr(l.plist, `ko${i}`) }));
-
-    const regs = [];
-    const regNameOfPort = new Map();
-    for (const [p, info] of regPorts.entries()) {
-      const rName = `r${p}`;
-      regNameOfPort.set(p, rName);
-      regs.push({ name: rName, states: info.states, init: 0 });
-    }
-
-    const stacks = [];
-    const stackNameOfPort = new Map();
-    for (const [p] of stackPorts.entries()) {
-      const sName = `s${p}`;
-      stackNameOfPort.set(p, sName);
-      stacks.push({ name: sName });
-    }
+    const portsOf = (leaves, prefix) =>
+      leaves.map((l, i) => ({
+        name: `%${prefix}${i}_${sanitize(l.pathKey || (prefix === "i" ? "in" : "out"))}`,
+        schema: internSchemaExpr(l.plist, `k${prefix}${i}`)
+      }));
+    const kInputs = portsOf(inLeaves, "i");
+    const kOutputs = portsOf(outLeaves, "o");
+    const kInNames = kInputs.map((port) => port.name);
+    const kOutNames = kOutputs.map((port) => port.name);
+    const streamPorts = [...inLeaves.keys()].filter(
+      (p) => !regPorts.has(p) && !unshiftAccPorts.has(p) && stackPort?.p !== p
+    );
+    const regName = (p) => `r${p}`;
+    const stackName = stackPort && `s${stackPort.p}`;
 
     const blocks = [];
     let blkSeq = 0;
     const freshLbl = (p) => `${p}_${blkSeq++}`;
+    const emitBlock = (label, stmts, term) => blocks.push({ label, stmts, term });
+    const goto = (target) => ({ op: "goto", target });
+    const switchBits = (src, cases, defaultTarget = "err") => ({ op: "switch_bits", src, cases, defaultTarget });
+    const peekBits = (dst, p, offset, width) =>
+      ({ op: "peek_bits", dst, src: kInNames[p], offset, width, onEof: "err" });
+    const popStack = (dst, onEmpty) => ({ op: "stack_pop", dst, stack: stackName, width: 1, onEmpty });
+    const dropLastTag = (p, width) => [
+      { op: "shift_tag", src: kInNames[p], width, nextSchema: S.unit() },
+      { op: "drain_guard", src: kInNames[p], schema: S.unit() }
+    ];
+    const shiftStreams = (dnode) => streamPorts.flatMap((p) =>
+      dnode.shiftTokens[p].map((tok) => ({
+        op: "shift_tag",
+        src: kInNames[p],
+        width: tok.width,
+        nextSchema: internSchemaExpr(tok.nextPlist, `st${p}`)
+      }))
+    );
 
-    // If a stack port might receive a non-empty initial value at runtime, keep a fallback proc
-    // so `entry_init` can handoff safely if initial stack != termTag!
-    let fallbackProc = null;
-    if (stackPorts.size > 0) {
-      const fbName = `@${sanitize(proc.name)}_fb_${helperSeq++}`;
-      const fbIn = kInputs.map((x) => cloneAst(x));
-      const fbOut = kOutputs.map((x) => cloneAst(x));
-      // Build a proc taking flat leaf ports -> muxing into original proc body -> demuxing!
-      const fbBody = [];
-      let fvSeq = 0;
-      const fvar = (p) => `%fb_${p}_${fvSeq++}`;
-
-      const rebuildFromLeaves = (plist, nodeId, leafVars, idxBox, stmts) => {
-        const [kind, edges] = plist[nodeId];
-        if (kind === "closed-product" && edges.length > 0) {
-          const mFields = edges.map(([lbl, t]) => ({
-            label: lbl,
-            name: rebuildFromLeaves(plist, t, leafVars, idxBox, stmts)
-          }));
-          const subPl = subPlist(plist, nodeId);
-          const v = fvar("mux");
-          stmts.push({ op: "chan", name: v, schema: internSchemaExpr(subPl, "fb") });
-          stmts.push({ op: "mux", fields: mFields, dst: v, schema: internSchemaExpr(subPl, "fb") });
-          return v;
-        }
-        return leafVars[idxBox.i++];
-      };
-
-      const splitToLeaves = (srcVar, plist, nodeId, dstVars, idxBox, stmts) => {
-        const [kind, edges] = plist[nodeId];
-        if (kind === "closed-product" && edges.length > 0) {
-          const subPl = subPlist(plist, nodeId);
-          const dFields = [];
-          const subPairs = [];
-          for (const [lbl, t] of edges) {
-            const tPl = subPlist(plist, t);
-            const v = fvar(lbl);
-            stmts.push({ op: "chan", name: v, schema: internSchemaExpr(tPl, lbl) });
-            dFields.push({ label: lbl, name: v });
-            subPairs.push({ v, t });
-          }
-          stmts.push({ op: "demux", src: srcVar, schema: internSchemaExpr(subPl, "fb"), fields: dFields });
-          for (const sp of subPairs) splitToLeaves(sp.v, plist, sp.t, dstVars, idxBox, stmts);
-          return;
-        }
-        stmts.push({ op: "splice", src: srcVar, dst: dstVars[idxBox.i++] });
-      };
-
-      // Clone original proc as fallback helper and wrap it
-      const origCopyName = `@${sanitize(proc.name)}_orig_${helperSeq++}`;
-      const origCopy = cloneAst(proc);
-      origCopy.name = origCopyName;
-      // Rewrite self-spawns inside origCopy to origCopyName
-      const rewriteSelf = (stmts) => {
-        for (const s of stmts || []) {
-          if (s.op === "spawn" && s.target === proc.name) s.target = origCopyName;
-          else if (s.op === "switch") {
-            for (const a of s.arms) rewriteSelf(a.body);
-            if (s.defaultBody) rewriteSelf(s.defaultBody);
-          } else if (s.op === "spec") {
-            for (const b of s.branches) rewriteSelf(b.body);
-          }
-        }
-      };
-      rewriteSelf(origCopy.body);
-      helperProcs.push(origCopy);
-
-      const boxIn = { i: 0 };
-      const origArgs = c.inPortPlists.map((pl) => rebuildFromLeaves(pl, 0, kInNames, boxIn, fbBody));
-      const origOuts = c.outPortPlists.map((pl, idx) => {
-        const v = fvar(`out${idx}`);
-        fbBody.push({ op: "chan", name: v, schema: internSchemaExpr(pl, "fbo") });
-        return v;
-      });
-      fbBody.push({
-        op: "spawn",
-        target: origCopyName,
-        schemaArgs: [],
-        inputs: origArgs,
-        outputs: origOuts,
-        after: null,
-        token: null
-      });
-      const boxOut = { i: 0 };
-      for (let i = 0; i < origOuts.length; i++) {
-        splitToLeaves(origOuts[i], c.outPortPlists[i], 0, kOutNames, boxOut, fbBody);
-      }
-      fallbackProc = {
-        name: fbName,
-        params: [],
-        inputs: fbIn,
-        outputs: fbOut,
-        attrs: [],
-        body: fbBody
-      };
-    }
-
-    const loopHeaderLabel = (regPorts.size > 0 || stackPorts.size > 0) ? "loop_hdr" : "entry";
+    const fallbackProc = stackPort ? addFallbackProc(proc, compiled, kInputs, kOutputs) : null;
+    const loopHeaderLabel = regPorts.size > 0 || stackPort ? "loop_hdr" : "entry";
     const slowStepLabel = "slow_step";
 
-    // Preamble `entry` initializing promoted `reg`s and checking `stack`s
-    if (loopHeaderLabel !== "entry") {
-      let curLbl = "entry";
-      const initRegPorts = [...regPorts.entries()];
-      const initStackPorts = [...stackPorts.entries()];
-
-      // Read initial enum values from promoted register ports & drain them to unit!
-      for (let idx = 0; idx < initRegPorts.length; idx++) {
-        const [p, info] = initRegPorts[idx];
-        const nextLbl = (idx === initRegPorts.length - 1 && initStackPorts.length === 0)
-          ? loopHeaderLabel
-          : freshLbl("init");
-        const tmp = `%ir_${p}`;
-        const cases = [];
-        for (let ord = 0; ord < info.states; ord++) {
-          const setLbl = freshLbl(`set_r${p}_${ord}`);
-          cases.push({ bits: toBitsLit(ord, info.width), target: setLbl });
-          blocks.push({
-            label: setLbl,
-            stmts: [
-              { op: "shift_tag", src: kInNames[p], width: info.width, nextSchema: S.unit() },
-              { op: "drain_guard", src: kInNames[p], schema: S.unit() },
-              { op: "set_reg", reg: regNameOfPort.get(p), value: ord }
-            ],
-            term: { op: "goto", target: nextLbl }
-          });
-        }
-        blocks.push({
-          label: curLbl,
-          stmts: [
-            { op: "peek_bits", dst: tmp, src: kInNames[p], offset: 0, width: info.width, onEof: "err" }
-          ],
-          term: { op: "switch_bits", src: tmp, cases, defaultTarget: "err" }
-        });
-        curLbl = nextLbl;
+    // Preamble `entry` initializing promoted `reg`s and checking the stack: every step
+    // ends in the entry label of the next one.
+    let curLbl = "entry";
+    // Read initial enum values from promoted register ports & drain them to unit!
+    [...regPorts].forEach(([p, info], idx) => {
+      const isLast = idx === regPorts.size - 1 && !stackPort;
+      const nextLbl = isLast ? loopHeaderLabel : freshLbl("init");
+      const tmp = `%ir_${p}`;
+      const cases = [];
+      for (let ord = 0; ord < info.states; ord++) {
+        const setLbl = freshLbl(`set_r${p}_${ord}`);
+        cases.push({ bits: toBitsLit(ord, info.width), target: setLbl });
+        const setReg = { op: "set_reg", reg: regName(p), value: ord };
+        emitBlock(setLbl, [...dropLastTag(p, info.width), setReg], goto(nextLbl));
       }
-
-      // Check initial stack port: if `exitMode === "clear"`, check empty (`termTag`),
-      // else if `exitMode === "flush_to_out"`, keep `%in_p` untouched to splice after flushing stack!
-      for (let idx = 0; idx < initStackPorts.length; idx++) {
-        const [p, spMeta] = initStackPorts[idx];
-        const nextLbl = idx === initStackPorts.length - 1 ? loopHeaderLabel : freshLbl("init");
-        if (spMeta.exitMode === "flush_to_out") {
-          // Don't even need `%in_p` to be empty: stack accumulates new prepended tags,
-          // and on exit we pop stack then `splice %in_p -> %out`!
-          if (curLbl !== nextLbl) {
-            blocks.push({ label: curLbl, stmts: [], term: { op: "goto", target: nextLbl } });
-            curLbl = nextLbl;
-          }
-        } else {
-          // `exitMode === "clear"` (e.g. `_lsb_trim`): verify initial `%z` starts with `termTag`,
-          // shift + drain it, otherwise handoff to fallbackProc!
-          const sInfo = spMeta.stackInfo;
-          const tmp = `%iz_${p}`;
-          const emptyOkLbl = freshLbl("stack_init_ok");
-          const fbLbl = freshLbl("stack_init_fb");
-          blocks.push({
-            label: curLbl,
-            stmts: [
-              { op: "peek_bits", dst: tmp, src: kInNames[p], offset: 0, width: sInfo.tagWidth, onEof: "err" }
-            ],
-            term: {
-              op: "switch_bits",
-              src: tmp,
-              cases: [{ bits: toBitsLit(sInfo.termOrd, sInfo.tagWidth), target: emptyOkLbl }],
-              defaultTarget: fbLbl
-            }
-          });
-          blocks.push({
-            label: emptyOkLbl,
-            stmts: [
-              { op: "shift_tag", src: kInNames[p], width: sInfo.tagWidth, nextSchema: S.unit() },
-              { op: "drain_guard", src: kInNames[p], schema: S.unit() }
-            ],
-            term: { op: "goto", target: nextLbl }
-          });
-          blocks.push({
-            label: fbLbl,
-            stmts: [],
-            term: { op: "handoff", target: fallbackProc.name, inputs: [...kInNames], outputs: [...kOutNames] }
-          });
-          curLbl = nextLbl;
-        }
-      }
+      emitBlock(curLbl, [peekBits(tmp, p, 0, info.width)], switchBits(tmp, cases));
+      curLbl = nextLbl;
+    });
+    if (stackPort?.outIdx >= 0) {
+      // Don't even need `%in_p` to be empty: stack accumulates new prepended tags,
+      // and on exit we pop stack then `splice %in_p -> %out`!
+      emitBlock(curLbl, [], goto(loopHeaderLabel));
+    } else if (stackPort) {
+      // Stack discarded on exit (e.g. `_lsb_trim`): verify initial `%z` starts with `termTag`,
+      // shift + drain it, otherwise handoff to fallbackProc!
+      const { p, info } = stackPort;
+      const tmp = `%iz_${p}`;
+      const emptyOkLbl = freshLbl("stack_init_ok");
+      const fbLbl = freshLbl("stack_init_fb");
+      const cases = [{ bits: toBitsLit(info.termOrd, info.tagWidth), target: emptyOkLbl }];
+      emitBlock(curLbl, [peekBits(tmp, p, 0, info.tagWidth)], switchBits(tmp, cases, fbLbl));
+      emitBlock(emptyOkLbl, dropLastTag(p, info.tagWidth), goto(loopHeaderLabel));
+      emitBlock(fbLbl, [], { op: "handoff", target: fallbackProc.name, inputs: [...kInNames], outputs: [...kOutNames] });
     }
 
     // Loop header block (with cooperative `yield` ONLY for forward-push TMC outputs!)
-    const hdrStmts = [];
-    if (isLoop && hasTmcEmit && !unshiftOutToPort.has(0)) {
-      hdrStmts.push({ op: "yield", dst: kOutNames[0], threshold: 64 });
-    }
-    blocks.push({
-      label: loopHeaderLabel,
-      stmts: hdrStmts,
-      term: { op: "goto", target: slowStepLabel }
-    });
+    const needsYield = isLoop && hasTmcEmit && !unshiftOutToPort.has(0);
+    emitBlock(
+      loopHeaderLabel,
+      needsYield ? [{ op: "yield", dst: kOutNames[0], threshold: 64 }] : [],
+      goto(slowStepLabel)
+    );
 
     // Lower Decision DAG nodes -> kernel basic blocks!
-    const emittedDNodes = new Map(); // dnode.id -> blockLabel
-    const exitBlocks = []; // tracked for table synthesis metadata!
+    const emittedDNodes = new Map(); // dnode -> blockLabel
+    const exitBlocks = []; // labels, tracked for table synthesis metadata!
 
     function lowerDNode(dnode, preferredLabel = null) {
       if (dnode.kind === "fail") return "err";
-      if (!preferredLabel && emittedDNodes.has(dnode.id)) return emittedDNodes.get(dnode.id);
-
+      if (emittedDNodes.has(dnode)) return emittedDNodes.get(dnode);
       const lbl = preferredLabel || freshLbl(`d${dnode.id}`);
-      emittedDNodes.set(dnode.id, lbl);
+      emittedDNodes.set(dnode, lbl);
+      if (dnode.kind === "peek") lowerPeek(dnode, lbl);
+      else if (dnode.kind === "loop") lowerLoop(dnode, lbl);
+      else lowerEmit(dnode, lbl);
+      return lbl;
+    }
 
-      if (dnode.kind === "peek") {
-        // Case 1: Promoted finite-enum register!
-        if (regPorts.has(dnode.p)) {
-          const rName = regNameOfPort.get(dnode.p);
-          const cases = Object.values(dnode.cases).map((c) => ({
-            value: c.ord,
-            target: lowerDNode(c.node)
-          }));
-          blocks.push({
-            label: lbl,
-            stmts: [],
-            term: { op: "switch_reg", reg: rName, cases }
-          });
-          return lbl;
-        }
-
-        // Case 2: Promoted virtual LIFO bit-stack!
-        if (stackPorts.has(dnode.p)) {
-          const spMeta = stackPorts.get(dnode.p);
-          const sInfo = spMeta.stackInfo;
-          const sName = stackNameOfPort.get(dnode.p);
-          const emptyCase = dnode.cases[sInfo.termTag];
-          const emptyTarget = emptyCase ? lowerDNode(emptyCase.node) : "err";
-          const tmp = `%sp_${dnode.id}`;
-          const recCases = sInfo.recTags.map((rt, bitIdx) => ({
-            bits: toBitsLit(bitIdx, sInfo.stackBitWidth),
-            target: dnode.cases[rt.tag] ? lowerDNode(dnode.cases[rt.tag].node) : "err"
-          }));
-          // Pop top bit (on empty -> branch to `termTag` case!).
-          // If a child path does NOT consume the stack (identity), we re-push it there!
-          // Wait: let's track `poppedStackTag` cleanly — even simpler: in every loop/emit
-          // leaf, `dnode.cases[rt]` already has `st.peeks[sp] = [rt.tag]` (`consumeCount = 1`)!
-          // If a leaf has `ne.consumeCount === 0` on `sp` (meaning it only peeked without popping!),
-          // that leaf simply re-pushes `rt.tag`! That way `stack_pop` works in 1 op!
-          blocks.push({
-            label: lbl,
-            stmts: [
-              { op: "stack_pop", dst: tmp, stack: sName, width: sInfo.stackBitWidth, onEmpty: emptyTarget }
-            ],
-            term: { op: "switch_bits", src: tmp, cases: recCases, defaultTarget: "err" }
-          });
-          return lbl;
-        }
-
-        // Case 3: Normal stream input `peek_bits`!
-        const tmp = `%t_${dnode.id}`;
-        const cases = Object.values(dnode.cases).map((c) => ({
-          bits: c.bits,
-          target: lowerDNode(c.node)
+    function lowerPeek(dnode, lbl) {
+      const { p } = dnode;
+      const dnodeCases = Object.values(dnode.cases);
+      // Case 1: Promoted finite-enum register!
+      if (regPorts.has(p)) {
+        const cases = dnodeCases.map((c) => ({ value: c.ord, target: lowerDNode(c.node) }));
+        emitBlock(lbl, [], { op: "switch_reg", reg: regName(p), cases });
+        return;
+      }
+      // Case 2: Promoted virtual LIFO bit-stack! Pop top bit (on empty -> branch to `termTag` case!)
+      if (stackPort?.p === p) {
+        const tmp = `%sp_${dnode.id}`;
+        const emptyTarget = lowerDNode(dnode.cases[stackPort.info.termTag].node);
+        const cases = stackPort.info.recTags.map(({ tag }, bit) => ({
+          bits: toBitsLit(bit, 1),
+          target: lowerDNode(dnode.cases[tag].node)
         }));
-        blocks.push({
-          label: lbl,
-          stmts: [
-            {
-              op: "peek_bits",
-              dst: tmp,
-              src: kInNames[dnode.p],
-              offset: dnode.offsetBits,
-              width: dnode.width,
-              onEof: "err"
-            }
-          ],
-          term: { op: "switch_bits", src: tmp, cases, defaultTarget: "err" }
-        });
-        return lbl;
+        emitBlock(lbl, [popStack(tmp, emptyTarget)], switchBits(tmp, cases));
+        return;
+      }
+      // Case 3: Normal stream input `peek_bits`!
+      const tmp = `%t_${dnode.id}`;
+      const cases = dnodeCases.map((c) => ({ bits: c.bits, target: lowerDNode(c.node) }));
+      emitBlock(lbl, [peekBits(tmp, p, dnode.offsetBits, dnode.width)], switchBits(tmp, cases));
+    }
+
+    function lowerLoop(dnode, lbl) {
+      // 1. Shift consumed input tags on stream ports
+      const stmts = shiftStreams(dnode);
+      // 2. Push TMC forward output bits
+      dnode.outEmitPrefixes.forEach((prefix, q) => stmts.push(...bitsStmts("push_bits", kOutNames[q], prefix)));
+      // 2b. Unshift write-only prepend accumulator tags directly onto output `q`!
+      for (const [p, q] of unshiftAccPorts) stmts.push(...unshiftPrefix(q, dnode.nextExprs[p].prefix));
+      // 3. Update promoted registers
+      for (const p of regPorts.keys()) {
+        const next = dnode.nextExprs[p];
+        if (next.kind === "const") stmts.push({ op: "set_reg", reg: regName(p), value: next.tokens[0].ord });
+      }
+      // 4. Update promoted virtual stack (push / clear)
+      const next = stackPort && dnode.nextExprs[stackPort.p];
+      if (next?.kind === "const") {
+        stmts.push({ op: "stack_clear", stack: stackName });
+      } else if (next) {
+        // Push in reverse so first tag in `prefix` ends up on TOP of LIFO stack!
+        for (const { tag } of [...next.prefix].reverse()) {
+          const bits = toBitsLit(stackPort.info.recTagToBit.get(tag), 1);
+          stmts.push({ op: "stack_push", stack: stackName, bits, width: 1 });
+        }
+      }
+      emitBlock(lbl, stmts, goto(loopHeaderLabel));
+    }
+
+    /** Prepend `prefix` onto output `q`, in reverse order. */
+    const unshiftPrefix = (q, prefix) => bitsStmts("unshift_bits", kOutNames[q], [...prefix].reverse());
+
+    /** Statements that emit output `q` from `expr`, unless that needs a register (see `chainRegOutputs`). */
+    function emitOutput(q, expr) {
+      const dst = kOutNames[q];
+      if (expr.kind === "const") return [...bitsStmts("push_bits", dst, expr.tokens), { op: "close", dst }];
+      const prefix = unshiftOutToPort.has(q) ? unshiftPrefix(q, expr.prefix) : bitsStmts("push_bits", dst, expr.prefix);
+      return [...prefix, { op: "splice", src: kInNames[expr.p], dst }];
+    }
+
+    /**
+     * Block `startLbl` with `startStmts` that ends in `finalTerm`, after a chain of `switch_reg`
+     * blocks that emit the outputs `regOuts` (`[q, expr]`) of promoted registers.
+     */
+    function chainRegOutputs(regOuts, startLbl, startStmts, finalTerm) {
+      let label = startLbl;
+      let stmts = startStmts;
+      regOuts.forEach(([q, expr], i) => {
+        const { states, width } = regPorts.get(expr.p);
+        const nextLbl = i === regOuts.length - 1 ? null : freshLbl("reg_out_next");
+        const cases = [];
+        for (let ord = 0; ord < states; ord++) {
+          const target = freshLbl(`emit_r${expr.p}_${ord}`);
+          const value = { kind: "const", tokens: [...expr.prefix, { ord, width }] };
+          emitBlock(target, emitOutput(q, value), nextLbl ? goto(nextLbl) : finalTerm);
+          cases.push({ value: ord, target });
+        }
+        emitBlock(label, stmts, { op: "switch_reg", reg: regName(expr.p), cases });
+        label = nextLbl;
+        stmts = [];
+      });
+      if (label) emitBlock(label, stmts, finalTerm);
+    }
+
+    function lowerEmit(dnode, lbl) {
+      // Split emit into: (a) shift block (runs on `slow_step`), jumping to
+      // (b) clean exit handler block `exit_N` (which BOTH `slow_step` AND `table_step`
+      // can jump to — running `drain_guard`s, final emits, `splice`/`close`, `retire`!)
+      const exitLbl = freshLbl("exit");
+      exitBlocks.push(exitLbl);
+      emitBlock(lbl, shiftStreams(dnode), goto(exitLbl));
+
+      const { outExprs, shiftTokens, drainGuards } = dnode;
+      const stmts = [];
+      // Re-align `consSchema` on any spliced stream port whose post-shift schema differs from its
+      // entry schema (so `table_step`/`fsm_table_step` raw `shiftBits` transitions align cleanly!).
+      for (const p of streamPorts) {
+        const last = shiftTokens[p][shiftTokens[p].length - 1];
+        if (!last || !outExprs.some((e) => e.kind === "splice" && e.p === p)) continue;
+        if (schemasEquivalent(last.nextPlist, 0, inLeaves[p].plist, 0)) continue;
+        const nextSchema = internSchemaExpr(last.nextPlist, `re${p}`);
+        stmts.push({ op: "shift_tag", src: kInNames[p], width: 0, nextSchema });
+      }
+      for (const p of inLeaves.keys()) {
+        if (stackPort?.p === p && stackPort.outIdx < 0) stmts.push({ op: "stack_clear", stack: stackName });
+        if (!streamPorts.includes(p) || !drainGuards[p]) continue;
+        stmts.push({ op: "drain_guard", src: kInNames[p], schema: internSchemaExpr(drainGuards[p], `dg${p}`) });
       }
 
-      if (dnode.kind === "loop") {
-        const stmts = [];
-        // 1. Shift consumed input tags on stream ports
-        for (let p = 0; p < P; p++) {
-          if (regPorts.has(p) || unshiftAccPorts.has(p) || stackPorts.has(p)) continue;
-          for (const st of dnode.shiftTokens[p]) {
-            stmts.push({
-              op: "shift_tag",
-              src: kInNames[p],
-              width: st.width,
-              nextSchema: internSchemaExpr(st.nextPlist, `st${p}`)
-            });
-          }
-        }
-        // 2. Push TMC forward output bits
-        for (let q = 0; q < Q; q++) {
-          for (const tok of dnode.outEmitPrefixes[q] || []) {
-            if (tok.width > 0) {
-              stmts.push({
-                op: "push_bits",
-                dst: kOutNames[q],
-                bits: toBitsLit(tok.ord, tok.width),
-                width: tok.width
-              });
-            }
-          }
-        }
-        // 2b. Unshift write-only prepend accumulator tags directly onto output `q`!
-        for (const [p, uMeta] of unshiftAccPorts.entries()) {
-          const ne = dnode.nextExprs[p];
-          if (ne.kind === "splice" && ne.prefix.length > 0) {
-            for (let i = ne.prefix.length - 1; i >= 0; i--) {
-              const tok = ne.prefix[i];
-              if (tok.width > 0) {
-                stmts.push({
-                  op: "unshift_bits",
-                  dst: kOutNames[uMeta.outIdx],
-                  bits: toBitsLit(tok.ord, tok.width),
-                  width: tok.width
-                });
-              }
-            }
-          }
-        }
-        // 3. Update promoted registers
-        for (const [p, info] of regPorts.entries()) {
-          const ne = dnode.nextExprs[p];
-          if (ne.kind === "const" && ne.tokens.length === 1) {
-            stmts.push({ op: "set_reg", reg: regNameOfPort.get(p), value: ne.tokens[0].ord });
-          }
-        }
-        // 4. Update promoted virtual stack (push / clear)
-        for (const [p, spMeta] of stackPorts.entries()) {
-          const sInfo = spMeta.stackInfo;
-          const sName = stackNameOfPort.get(p);
-          const ne = dnode.nextExprs[p];
-          if (ne.kind === "const") {
-            stmts.push({ op: "stack_clear", stack: sName });
-          } else if (ne.kind === "splice" && ne.prefix.length > 0) {
-            // Push in reverse so first tag in `prefix` ends up on TOP of LIFO stack!
-            for (let i = ne.prefix.length - 1; i >= 0; i--) {
-              const bit = sInfo.recTagToBit.get(ne.prefix[i].tag);
-              stmts.push({
-                op: "stack_push",
-                stack: sName,
-                bits: toBitsLit(bit, sInfo.stackBitWidth),
-                width: sInfo.stackBitWidth
-              });
-            }
-          }
-        }
-        blocks.push({
-          label: lbl,
-          stmts,
-          term: { op: "goto", target: loopHeaderLabel }
-        });
-        return lbl;
+      // Emit every output cleanly, those of promoted registers last, and the one that the stack
+      // port flushes to after all others, so no output is ever left open!
+      const flushQ = stackPort ? stackPort.outIdx : -1;
+      const others = [...outExprs.entries()].filter(([q]) => q !== flushQ);
+      const isRegOut = ([, expr]) => expr.kind === "splice" && regPorts.has(expr.p);
+      for (const [q, expr] of others) if (!isRegOut([q, expr])) stmts.push(...emitOutput(q, expr));
+      const regOuts = others.filter(isRegOut);
+      if (flushQ < 0) {
+        chainRegOutputs(regOuts, exitLbl, stmts, { op: "retire" });
+        return;
       }
 
-      if (dnode.kind === "emit") {
-        // Split emit into: (a) shift block (runs on `slow_step`), jumping to
-        // (b) clean exit handler block `exit_N` (which BOTH `slow_step` AND `table_step`
-        // can jump to — running `drain_guard`s, final emits, `splice`/`close`, `retire`!)
-        const exitLbl = freshLbl("exit");
-        exitBlocks.push({ label: exitLbl, dnode });
-
-        const shiftStmts = [];
-        for (let p = 0; p < P; p++) {
-          if (regPorts.has(p) || unshiftAccPorts.has(p) || stackPorts.has(p)) continue;
-          for (const st of dnode.shiftTokens[p]) {
-            shiftStmts.push({
-              op: "shift_tag",
-              src: kInNames[p],
-              width: st.width,
-              nextSchema: internSchemaExpr(st.nextPlist, `st${p}`)
-            });
-          }
-        }
-        blocks.push({
-          label: lbl,
-          stmts: shiftStmts,
-          term: { op: "goto", target: exitLbl }
-        });
-
-        // Build the exit handler block `exitLbl`
-        const exitStmts = [];
-        // Re-align `consSchema` on any spliced stream port whose post-shift schema differs from its
-        // entry schema (so `table_step`/`fsm_table_step` raw `shiftBits` transitions align cleanly!).
-        for (let p = 0; p < P; p++) {
-          if (regPorts.has(p) || unshiftAccPorts.has(p) || stackPorts.has(p)) continue;
-          const toks = dnode.shiftTokens[p];
-          if (toks.length > 0 && dnode.outExprs.some((e) => e.kind === "splice" && e.p === p)) {
-            const remPl = toks[toks.length - 1].nextPlist;
-            if (!schemasEquivalent(remPl, 0, inLeaves[p].plist, 0)) {
-              exitStmts.push({
-                op: "shift_tag",
-                src: kInNames[p],
-                width: 0,
-                nextSchema: internSchemaExpr(remPl, `re${p}`)
-              });
-            }
-          }
-        }
-        for (let p = 0; p < P; p++) {
-          if (regPorts.has(p) || unshiftAccPorts.has(p)) continue;
-          if (stackPorts.has(p)) {
-            const spMeta = stackPorts.get(p);
-            if (spMeta.exitMode === "clear") {
-              exitStmts.push({ op: "stack_clear", stack: stackNameOfPort.get(p) });
-            }
-            continue;
-          }
-          if (dnode.drainGuards[p]) {
-            exitStmts.push({
-              op: "drain_guard",
-              src: kInNames[p],
-              schema: internSchemaExpr(dnode.drainGuards[p], `dg${p}`)
-            });
-          }
-        }
-
-        // Helper to emit a single standard or unshift-acc output `q` (returns true if emitted inline,
-        // or false if `e` splices a promoted `reg` port that must be emitted via `switch_reg`!)
-        const regOutList = [];
-        const emitOutputToStmts = (q, targetStmts) => {
-          const e = dnode.outExprs[q];
-          if (e.kind === "splice" && regPorts.has(e.p)) {
-            regOutList.push({ q, e });
-            return;
-          }
-          if (unshiftOutToPort.has(q)) {
-            // `unshift` output: prepend any exit prefix in reverse order, then `splice %acc -> %out`!
-            const pref = e.prefix || [];
-            for (let i = pref.length - 1; i >= 0; i--) {
-              const tok = pref[i];
-              if (tok.width > 0) {
-                targetStmts.push({
-                  op: "unshift_bits",
-                  dst: kOutNames[q],
-                  bits: toBitsLit(tok.ord, tok.width),
-                  width: tok.width
-                });
-              }
-            }
-            targetStmts.push({ op: "splice", src: kInNames[e.p], dst: kOutNames[q] });
-            return;
-          }
-          if (e.kind === "const") {
-            for (const tok of e.tokens) {
-              if (tok.width > 0) {
-                targetStmts.push({
-                  op: "push_bits",
-                  dst: kOutNames[q],
-                  bits: toBitsLit(tok.ord, tok.width),
-                  width: tok.width
-                });
-              }
-            }
-            targetStmts.push({ op: "close", dst: kOutNames[q] });
-          } else if (e.kind === "splice") {
-            for (const tok of e.prefix) {
-              if (tok.width > 0) {
-                targetStmts.push({
-                  op: "push_bits",
-                  dst: kOutNames[q],
-                  bits: toBitsLit(tok.ord, tok.width),
-                  width: tok.width
-                });
-              }
-            }
-            targetStmts.push({ op: "splice", src: kInNames[e.p], dst: kOutNames[q] });
-          }
-        };
-
-        // Chain `switch_reg` blocks to emit any promoted register outputs before jumping to `finalTerm`
-        const chainRegOutputs = (startLbl, startStmts, finalTerm) => {
-          if (regOutList.length === 0) {
-            blocks.push({ label: startLbl, stmts: startStmts, term: finalTerm });
-            return;
-          }
-          let curLbl = startLbl;
-          let curStmts = startStmts;
-          for (let ri = 0; ri < regOutList.length; ri++) {
-            const { q, e } = regOutList[ri];
-            const info = regPorts.get(e.p);
-            const rName = regNameOfPort.get(e.p);
-            const isLast = ri === regOutList.length - 1;
-            const nextLbl = isLast ? null : freshLbl("reg_out_next");
-            const cases = [];
-            for (let ord = 0; ord < info.states; ord++) {
-              const cLbl = freshLbl(`emit_r${e.p}_${ord}`);
-              const cStmts = [];
-              for (const tok of e.prefix || []) {
-                if (tok.width > 0) {
-                  cStmts.push({
-                    op: "push_bits",
-                    dst: kOutNames[q],
-                    bits: toBitsLit(tok.ord, tok.width),
-                    width: tok.width
-                  });
-                }
-              }
-              if (info.width > 0) {
-                cStmts.push({
-                  op: "push_bits",
-                  dst: kOutNames[q],
-                  bits: toBitsLit(ord, info.width),
-                  width: info.width
-                });
-              }
-              cStmts.push({ op: "close", dst: kOutNames[q] });
-              blocks.push({
-                label: cLbl,
-                stmts: cStmts,
-                term: isLast ? finalTerm : { op: "goto", target: nextLbl }
-              });
-              cases.push({ value: ord, target: cLbl });
-            }
-            blocks.push({
-              label: curLbl,
-              stmts: curStmts,
-              term: { op: "switch_reg", reg: rName, cases }
-            });
-            curLbl = nextLbl;
-            curStmts = [];
-          }
-        };
-
-        // Check if any read/write stack port flushes to an output on exit!
-        let flushStackPort = null;
-        for (const [p, spMeta] of stackPorts.entries()) {
-          if (spMeta.exitMode === "flush_to_out") {
-            flushStackPort = { p, spMeta };
-          }
-        }
-
-        if (flushStackPort) {
-          const { p, spMeta } = flushStackPort;
-          const sInfo = spMeta.stackInfo;
-          const sName = stackNameOfPort.get(p);
-          const flushQ = spMeta.outIdx;
-          // Emit ALL OTHER outputs `q2 !== flushQ` first so no output is ever left open!
-          for (let q2 = 0; q2 < Q; q2++) {
-            if (q2 !== flushQ) emitOutputToStmts(q2, exitStmts);
-          }
-          const expr = dnode.outExprs[flushQ];
-          for (const tok of expr.prefix || []) {
-            if (tok.width > 0) {
-              exitStmts.push({
-                op: "push_bits",
-                dst: kOutNames[flushQ],
-                bits: toBitsLit(tok.ord, tok.width),
-                width: tok.width
-              });
-            }
-          }
-          const flushLoopLbl = freshLbl("flush_stack");
-          const flushDoneLbl = freshLbl("flush_done");
-          chainRegOutputs(exitLbl, exitStmts, { op: "goto", target: flushLoopLbl });
-
-          const tmp = `%fl_${blkSeq++}`;
-          const recCases = sInfo.recTags.map((rt, bitIdx) => {
-            const emitBitLbl = freshLbl(`emit_s${bitIdx}`);
-            blocks.push({
-              label: emitBitLbl,
-              stmts: [{ op: "push_bits", dst: kOutNames[flushQ], bits: toBitsLit(rt.ord, sInfo.tagWidth), width: sInfo.tagWidth }],
-              term: { op: "goto", target: flushLoopLbl }
-            });
-            return { bits: toBitsLit(bitIdx, sInfo.stackBitWidth), target: emitBitLbl };
-          });
-          blocks.push({
-            label: flushLoopLbl,
-            stmts: [{ op: "stack_pop", dst: tmp, stack: sName, width: sInfo.stackBitWidth, onEmpty: flushDoneLbl }],
-            term: { op: "switch_bits", src: tmp, cases: recCases, defaultTarget: "err" }
-          });
-          blocks.push({
-            label: flushDoneLbl,
-            stmts: [{ op: "splice", src: kInNames[p], dst: kOutNames[flushQ] }],
-            term: { op: "retire" }
-          });
-          return lbl;
-        }
-
-        // Standard exit: emit every output cleanly!
-        for (let q = 0; q < Q; q++) {
-          emitOutputToStmts(q, exitStmts);
-        }
-        chainRegOutputs(exitLbl, exitStmts, { op: "retire" });
-        return lbl;
-      }
-
-      return "err";
+      const dst = kOutNames[flushQ];
+      stmts.push(...bitsStmts("push_bits", dst, outExprs[flushQ].prefix));
+      const flushLoopLbl = freshLbl("flush_stack");
+      const flushDoneLbl = freshLbl("flush_done");
+      chainRegOutputs(regOuts, exitLbl, stmts, goto(flushLoopLbl));
+      const tmp = freshLbl("%fl");
+      const cases = stackPort.info.recTags.map(({ ord }, bit) => {
+        const target = freshLbl(`emit_s${bit}`);
+        emitBlock(target, bitsStmts("push_bits", dst, [{ ord, width: stackPort.info.tagWidth }]), goto(flushLoopLbl));
+        return { bits: toBitsLit(bit, 1), target };
+      });
+      emitBlock(flushLoopLbl, [popStack(tmp, flushDoneLbl)], switchBits(tmp, cases));
+      emitBlock(flushDoneLbl, [{ op: "splice", src: kInNames[stackPort.p], dst }], { op: "retire" });
     }
 
     lowerDNode(root, slowStepLabel);
-
-    blocks.push({ label: "err", stmts: [], term: { op: "fail" } });
+    emitBlock("err", [], { op: "fail" });
 
     const attrs = [];
-    if (!c.hasFail) attrs.push("total");
+    if (!compiled.hasFail) attrs.push("total");
     if (isLoop && hasTmcEmit) attrs.push("tmc");
 
-    const outputModes = outLeaves.map((_, q) => (unshiftOutToPort.has(q) ? "unshift" : "push"));
-
-    const kernel = {
+    emittedKernels.push({
       name: kName,
       inputs: kInputs,
       outputs: kOutputs,
       attrs,
-      regs,
-      stacks,
+      regs: [...regPorts].map(([p, info]) => ({ name: regName(p), states: info.states, init: 0 })),
+      stacks: stackPort ? [{ name: stackName }] : [],
       blocks,
       // Internal metadata consumed by `synthesize-tables.mjs` (stripped before JSON/DSL export)
       _optMeta: {
@@ -1982,109 +1111,40 @@ export function fuseKernels(
         hasTmcEmit,
         loopHeaderLabel,
         slowStepLabel,
-        exitBlocks: exitBlocks.map((e) => e.label),
-        streamPortIndices: inLeaves.map((_, i) => i).filter((i) => !regPorts.has(i) && !unshiftAccPorts.has(i) && !stackPorts.has(i)),
+        exitBlocks,
+        streamPortIndices: streamPorts,
         regPortIndices: [...regPorts.keys()],
         unshiftAccPortIndices: [...unshiftAccPorts.keys()],
-        stackPortIndices: [...stackPorts.keys()],
-        outputModes,
+        stackPortIndices: stackPort ? [stackPort.p] : [],
+        outputModes: outLeaves.map((_, q) => (unshiftOutToPort.has(q) ? "unshift" : "push")),
         inLeaves,
         outLeaves
       }
-    };
-
-    // Build wrapper proc: `demux` product inputs -> `exec @kernel` -> `mux` product outputs
-    const wrapBody = [];
-    let wv = 0;
-    const wvar = (p) => `%w_${p}_${wv++}`;
-
-    const emitDemuxLeaves = (srcVar, plist, nodeId, outVars) => {
-      const [kind, edges] = plist[nodeId];
-      if (kind === "closed-product" && edges.length > 0) {
-        const subPl = subPlist(plist, nodeId);
-        const dFields = [];
-        const pairs = [];
-        for (const [lbl, t] of edges) {
-          const tPl = subPlist(plist, t);
-          const v = wvar(lbl);
-          wrapBody.push({ op: "chan", name: v, schema: internSchemaExpr(tPl, lbl) });
-          dFields.push({ label: lbl, name: v });
-          pairs.push({ v, t });
-        }
-        wrapBody.push({ op: "demux", src: srcVar, schema: internSchemaExpr(subPl, "wd"), fields: dFields });
-        for (const pair of pairs) emitDemuxLeaves(pair.v, plist, pair.t, outVars);
-        return;
-      }
-      outVars.push(srcVar);
-    };
-
-    const emitMuxLeaves = (plist, nodeId, leafVars, idxBox, targetVar = null) => {
-      const [kind, edges] = plist[nodeId];
-      if (kind === "closed-product" && edges.length > 0) {
-        const subPl = subPlist(plist, nodeId);
-        const mFields = edges.map(([lbl, t]) => ({
-          label: lbl,
-          name: emitMuxLeaves(plist, t, leafVars, idxBox, null)
-        }));
-        const dst = targetVar || wvar("mux");
-        if (!targetVar) wrapBody.push({ op: "chan", name: dst, schema: internSchemaExpr(subPl, "wm") });
-        wrapBody.push({ op: "mux", fields: mFields, dst, schema: internSchemaExpr(subPl, "wm") });
-        return dst;
-      }
-      const v = leafVars[idxBox.i++];
-      if (targetVar && v !== targetVar) {
-        wrapBody.push({ op: "splice", src: v, dst: targetVar });
-        return targetVar;
-      }
-      return v;
-    };
-
-    const flatInVars = [];
-    for (let i = 0; i < proc.inputs.length; i++) {
-      emitDemuxLeaves(proc.inputs[i].name, c.inPortPlists[i], 0, flatInVars);
-    }
-
-    const flatOutVars = [];
-    const directOut = proc.outputs.length === 1 && Q === 1;
-    if (directOut) {
-      flatOutVars.push(proc.outputs[0].name);
-    } else {
-      for (let q = 0; q < Q; q++) {
-        const v = wvar(`o${q}`);
-        wrapBody.push({ op: "chan", name: v, schema: internSchemaExpr(outLeaves[q].plist, `wo${q}`) });
-        flatOutVars.push(v);
-      }
-    }
-
-    wrapBody.push({
-      op: "exec",
-      target: kName,
-      inputs: flatInVars,
-      outputs: flatOutVars
     });
+    if (fallbackProc) helperProcs.push(fallbackProc);
 
-    if (!directOut) {
-      const box = { i: 0 };
-      for (let i = 0; i < proc.outputs.length; i++) {
-        emitMuxLeaves(c.outPortPlists[i], 0, flatOutVars, box, proc.outputs[i].name);
-      }
+    // Wrapper proc: `demux` product inputs -> `exec @kernel` -> `mux` product outputs
+    const { stmts, declare, split, build } = newLeafWiring("w");
+    const inputs = [];
+    proc.inputs.forEach((port, i) => {
+      split(port.name, compiled.inPortPlists[i], 0, "wd", (leaf) => inputs.push(leaf));
+    });
+    const isDirectOut = proc.outputs.length === 1 && outLeaves.length === 1;
+    const outputs = isDirectOut
+      ? [proc.outputs[0].name]
+      : outLeaves.map((l, q) => declare(`o${q}`, l.plist, `wo${q}`));
+    stmts.push({ op: "exec", target: kName, inputs, outputs });
+    if (!isDirectOut) {
+      const leaves = [...outputs];
+      proc.outputs.forEach((port, i) => build(leaves, compiled.outPortPlists[i], 0, "wm", port.name));
     }
-
-    const wrapperProc = {
+    return {
       name: proc.name,
       params: [],
       inputs: cloneAst(proc.inputs),
       outputs: cloneAst(proc.outputs),
       attrs: [...(proc.attrs || [])],
-      body: wrapBody
-    };
-
-    return {
-      kernel,
-      wrapperProc,
-      fallbackProc,
-      promotedRegCount: regPorts.size,
-      hasVirtualStack: stackPorts.size > 0
+      body: stmts
     };
   }
 
