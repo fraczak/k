@@ -1,6 +1,6 @@
 import { Buffer } from "./buffer.mjs";
 
-function sha256(input) {
+function sha256(bytes) {
   const K = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
     0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -15,7 +15,6 @@ function sha256(input) {
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
     0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
   ];
-  const bytes = typeof input === "string" ? new TextEncoder().encode(input) : input;
   const bitLen = bytes.length * 8;
   const padLen = ((bytes.length + 8) >> 6) + 1;
   const words = new Uint32Array(padLen * 16);
@@ -49,22 +48,10 @@ function sha256(input) {
       h = g; g = f; f = e; e = (d + temp1) | 0;
       d = c0; c0 = b; b = a; a = (temp1 + temp2) | 0;
     }
-    H[0] = (H[0] + a) | 0;
-    H[1] = (H[1] + b) | 0;
-    H[2] = (H[2] + c0) | 0;
-    H[3] = (H[3] + d) | 0;
-    H[4] = (H[4] + e) | 0;
-    H[5] = (H[5] + f) | 0;
-    H[6] = (H[6] + g) | 0;
-    H[7] = (H[7] + h) | 0;
+    [a, b, c0, d, e, f, g, h].forEach((word, i) => { H[i] = (H[i] + word) | 0; });
   }
-  const out = new Uint8Array(32);
-  for (let i = 0; i < 8; i++) {
-    out[i * 4] = (H[i] >>> 24) & 0xff;
-    out[i * 4 + 1] = (H[i] >>> 16) & 0xff;
-    out[i * 4 + 2] = (H[i] >>> 8) & 0xff;
-    out[i * 4 + 3] = H[i] & 0xff;
-  }
+  const out = Buffer.alloc(32);
+  H.forEach((word, i) => out.writeInt32BE(word, i * 4));
   return out;
 }
 
@@ -72,30 +59,15 @@ export function createHash(algorithm) {
   if (algorithm.toLowerCase() !== "sha256") {
     throw new Error(`Unsupported hash algorithm in browser: ${algorithm}`);
   }
-  let chunks = [];
+  const chunks = [];
   return {
     update(data) {
-      if (typeof data === "string") {
-        chunks.push(new TextEncoder().encode(data));
-      } else if (data instanceof Uint8Array) {
-        chunks.push(data);
-      } else {
-        chunks.push(new TextEncoder().encode(String(data)));
-      }
+      chunks.push(data instanceof Uint8Array ? data : new TextEncoder().encode(String(data)));
       return this;
     },
     digest(encoding) {
-      let totalLength = chunks.reduce((acc, c) => acc + c.length, 0);
-      let merged = new Uint8Array(totalLength);
-      let offset = 0;
-      for (const c of chunks) {
-        merged.set(c, offset);
-        offset += c.length;
-      }
-      const raw = sha256(merged);
-      const buf = Buffer.from(raw);
-      if (encoding) return buf.toString(encoding);
-      return buf;
+      const hash = sha256(Buffer.concat(chunks));
+      return encoding ? hash.toString(encoding) : hash;
     }
   };
 }
