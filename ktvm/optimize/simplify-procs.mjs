@@ -19,7 +19,19 @@
  *   4. Dead unreachable procedure elimination.
  */
 
-import { cloneAst, createModule, renameStmtRefs } from "../ast.mjs";
+import {
+  childBodies,
+  cloneAst,
+  collectSwitchOuterIO,
+  createModule,
+  forEachRead,
+  forEachWrite,
+  mapChildBodies,
+  renameStmtRefs,
+  someStmt,
+  walkStmts
+} from "../ast.mjs";
+import { choiceWidth } from "../../codecs/runtime/prefix-codec.mjs";
 import {
   compileSchemaExprToPlist,
   isUnitSchema,
@@ -33,220 +45,67 @@ import {
 // Generic AST helpers
 // ---------------------------------------------------------------------------
 
-function countStmts(stmts) {
+function countStmts(stmts, test = () => true) {
   let n = 0;
-  for (const s of stmts || []) {
-    n += 1;
-    if (s.op === "switch") {
-      for (const a of s.arms) n += countStmts(a.body);
-      if (s.defaultBody) n += countStmts(s.defaultBody);
-    } else if (s.op === "spec") {
-      for (const b of s.branches) n += countStmts(b.body);
-    }
-  }
+  walkStmts(stmts, (s) => {
+    if (test(s)) n += 1;
+  });
   return n;
 }
 
 function hasSpecialOps(stmts, { allowExec = false } = {}) {
-  for (const s of stmts || []) {
-    if (s.op === "exec" && !allowExec) return true;
-    if (s.op === "spawn" && (s.after || s.token)) return true;
-    if (s.op === "switch") {
-      for (const a of s.arms) if (hasSpecialOps(a.body, { allowExec })) return true;
-      if (s.defaultBody && hasSpecialOps(s.defaultBody, { allowExec })) return true;
-    } else if (s.op === "spec") {
-      for (const b of s.branches) if (hasSpecialOps(b.body, { allowExec })) return true;
-    }
-  }
-  return false;
+  return someStmt(stmts, (s) => (s.op === "exec" && !allowExec) || (s.op === "spawn" && (s.after || s.token)));
 }
 
-function hasSpecOp(stmts) {
-  for (const s of stmts || []) {
-    if (s.op === "spec") return true;
-    if (s.op === "switch") {
-      for (const a of s.arms) if (hasSpecOp(a.body)) return true;
-      if (s.defaultBody && hasSpecOp(s.defaultBody)) return true;
-    }
-  }
-  return false;
-}
+const hasSpecOp = (stmts) => someStmt(stmts, (s) => s.op === "spec");
 
 function computeModuleStrictFailure(mod) {
-  for (const p of mod.procs || []) {
-    if ((p.outputs || []).length !== 1) return false;
-    const checkBlock = (stmts) => {
-      const localBars = new Set();
-      const gatedBars = new Set();
-      for (const s of stmts || []) {
-        if (s.op === "barrier") localBars.add(s.name);
-        else if (s.op === "drain" && !s.barrier) return false;
-        else if (s.op === "gate" && s.barrier) gatedBars.add(s.barrier);
+  const checkBlock = (stmts) => {
+    const localBars = new Set();
+    const gatedBars = new Set();
+    for (const s of stmts || []) {
+      if (s.op === "barrier") localBars.add(s.name);
+      else if (s.op === "drain" && !s.barrier) return false;
+    }
+    // Gates may be nested in child switches of the block that declares the barrier
+    const collectGates = (list) => {
+      for (const s of list || []) {
+        if (s.op === "gate" && s.barrier) gatedBars.add(s.barrier);
+        else if (s.op === "switch") childBodies(s).forEach(collectGates);
       }
-      // Also check gates nested in child switches for barriers declared in this block
-      const collectGatesDeep = (list) => {
-        for (const s of list || []) {
-          if (s.op === "gate" && s.barrier) gatedBars.add(s.barrier);
-          else if (s.op === "switch") {
-            for (const a of s.arms) collectGatesDeep(a.body);
-            if (s.defaultBody) collectGatesDeep(s.defaultBody);
-          }
-        }
-      };
-      collectGatesDeep(stmts);
-      for (const b of localBars) {
-        if (!gatedBars.has(b)) return false;
-      }
-      for (const s of stmts || []) {
-        if (s.op === "switch") {
-          for (const a of s.arms) if (!checkBlock(a.body)) return false;
-          if (s.defaultBody && !checkBlock(s.defaultBody)) return false;
-        } else if (s.op === "spec") {
-          for (const br of s.branches) if (!checkBlock(br.body)) return false;
-        }
-      }
-      return true;
     };
-    if (!checkBlock(p.body)) return false;
-  }
-  return true;
+    collectGates(stmts);
+    for (const b of localBars) {
+      if (!gatedBars.has(b)) return false;
+    }
+    return (stmts || []).every((s) => childBodies(s).every(checkBlock));
+  };
+  return (mod.procs || []).every((p) => (p.outputs || []).length === 1 && checkBlock(p.body));
 }
 
-function collectLocalDeclsDeep(stmts, chanSet = new Set(), barSet = new Set(), tokSet = new Set()) {
-  for (const s of stmts || []) {
+function collectLocalDeclsDeep(stmts) {
+  const chanSet = new Set();
+  const barSet = new Set();
+  const tokSet = new Set();
+  walkStmts(stmts, (s) => {
     if (s.op === "chan") chanSet.add(s.name);
     else if (s.op === "barrier") barSet.add(s.name);
     else if (s.op === "spawn" && s.token) tokSet.add(s.token);
-    else if (s.op === "switch") {
-      for (const a of s.arms) collectLocalDeclsDeep(a.body, chanSet, barSet, tokSet);
-      if (s.defaultBody) collectLocalDeclsDeep(s.defaultBody, chanSet, barSet, tokSet);
-    } else if (s.op === "spec") {
-      for (const b of s.branches) collectLocalDeclsDeep(b.body, chanSet, barSet, tokSet);
-    }
-  }
+  });
   return { chanSet, barSet, tokSet };
 }
 
 function countChanRefsDeep(stmts, chanName) {
   let count = 0;
-  const visit = (list) => {
-    for (const s of list || []) {
-      switch (s.op) {
-        case "drain": if (s.src === chanName) count++; break;
-        case "gate":
-        case "splice":
-        case "coerce":
-        case "wrap":
-        case "match":
-          if (s.src === chanName) count++;
-          if (s.dst === chanName) count++;
-          break;
-        case "const_unit":
-          if (s.dst === chanName) count++;
-          break;
-        case "tee":
-          if (s.src === chanName) count++;
-          for (const d of s.dsts) if (d === chanName) count++;
-          break;
-        case "demux":
-          if (s.src === chanName) count++;
-          for (const f of s.fields) if (f.name === chanName) count++;
-          break;
-        case "mux":
-          if (s.dst === chanName) count++;
-          for (const f of s.fields) if (f.name === chanName) count++;
-          break;
-        case "spawn":
-        case "exec":
-          for (const v of s.inputs) if (v === chanName) count++;
-          for (const v of s.outputs) if (v === chanName) count++;
-          break;
-        case "switch":
-          for (const v of s.inputs) if (v === chanName) count++;
-          for (const a of s.arms) visit(a.body);
-          if (s.defaultBody) visit(s.defaultBody);
-          break;
-        case "spec":
-          for (const v of s.inputs) if (v === chanName) count++;
-          for (const v of s.outputs) if (v === chanName) count++;
-          for (const b of s.branches) visit(b.body);
-          break;
-      }
-    }
+  const visit = (v) => {
+    if (v === chanName) count++;
   };
-  visit(stmts);
+  walkStmts(stmts, (s) => {
+    forEachRead(s, visit);
+    forEachWrite(s, visit);
+    if (s.op === "switch") s.inputs.forEach(visit);
+  });
   return count;
-}
-
-function collectBlockIO(stmts, outerChans) {
-  const local = new Set();
-  const cons = new Set();
-  const prod = new Set();
-  const walk = (list) => {
-    for (const s of list || []) {
-      switch (s.op) {
-        case "chan":
-          local.add(s.name);
-          break;
-        case "drain":
-          if (!local.has(s.src) && outerChans.has(s.src)) cons.add(s.src);
-          break;
-        case "gate":
-        case "splice":
-        case "coerce":
-        case "wrap":
-        case "match":
-          if (!local.has(s.src) && outerChans.has(s.src)) cons.add(s.src);
-          if (!local.has(s.dst) && outerChans.has(s.dst)) prod.add(s.dst);
-          break;
-        case "const_unit":
-          if (!local.has(s.dst) && outerChans.has(s.dst)) prod.add(s.dst);
-          break;
-        case "tee":
-          if (!local.has(s.src) && outerChans.has(s.src)) cons.add(s.src);
-          for (const d of s.dsts) if (!local.has(d) && outerChans.has(d)) prod.add(d);
-          break;
-        case "demux":
-          if (!local.has(s.src) && outerChans.has(s.src)) cons.add(s.src);
-          for (const f of s.fields) if (!local.has(f.name) && outerChans.has(f.name)) prod.add(f.name);
-          break;
-        case "mux":
-          for (const f of s.fields) if (!local.has(f.name) && outerChans.has(f.name)) cons.add(f.name);
-          if (!local.has(s.dst) && outerChans.has(s.dst)) prod.add(s.dst);
-          break;
-        case "spawn":
-        case "exec":
-          for (const v of s.inputs) if (!local.has(v) && outerChans.has(v)) cons.add(v);
-          for (const v of s.outputs) if (!local.has(v) && outerChans.has(v)) prod.add(v);
-          break;
-        case "switch": {
-          const first = s.arms.length > 0 ? s.arms[0].body : (s.defaultBody || []);
-          walk(first);
-          break;
-        }
-        case "spec":
-          for (const v of s.inputs) if (!local.has(v) && outerChans.has(v)) cons.add(v);
-          for (const v of s.outputs) if (!local.has(v) && outerChans.has(v)) prod.add(v);
-          break;
-      }
-    }
-  };
-  walk(stmts);
-  return { cons, prod };
-}
-
-function collectBarrierDrainsDeep(stmts, counts = new Map()) {
-  for (const s of stmts || []) {
-    if (s.op === "drain" && s.barrier) {
-      counts.set(s.barrier, (counts.get(s.barrier) || 0) + 1);
-    } else if (s.op === "switch") {
-      for (const a of s.arms) collectBarrierDrainsDeep(a.body, counts);
-      if (s.defaultBody) collectBarrierDrainsDeep(s.defaultBody, counts);
-    } else if (s.op === "spec") {
-      for (const b of s.branches) collectBarrierDrainsDeep(b.body, counts);
-    }
-  }
-  return counts;
 }
 
 function replaceBarrierGatesDeep(stmts, deadBarriers) {
@@ -254,21 +113,74 @@ function replaceBarrierGatesDeep(stmts, deadBarriers) {
     if (s.op === "gate" && deadBarriers.has(s.barrier)) {
       return { op: "splice", src: s.src, dst: s.dst };
     }
-    if (s.op === "switch") {
-      return {
-        ...s,
-        arms: s.arms.map((a) => ({ ...a, body: replaceBarrierGatesDeep(a.body, deadBarriers) })),
-        defaultBody: s.defaultBody ? replaceBarrierGatesDeep(s.defaultBody, deadBarriers) : null
-      };
-    }
-    if (s.op === "spec") {
-      return {
-        ...s,
-        branches: s.branches.map((b) => ({ ...b, body: replaceBarrierGatesDeep(b.body, deadBarriers) }))
-      };
-    }
-    return s;
+    return mapChildBodies(s, (body) => replaceBarrierGatesDeep(body, deadBarriers));
   });
+}
+
+/**
+ * Copy of `stmts` where every name declared in it is replaced by `fresh(kind)` and every
+ * channel in `bindings` (`[name, channel]` pairs) by the channel it is bound to.
+ */
+function renameLocals(stmts, fresh, bindings = []) {
+  const { chanSet, barSet, tokSet } = collectLocalDeclsDeep(stmts);
+  const freshNames = (names, kind) => [...names].map((name) => [name, fresh(kind)]);
+  const chanMap = new Map([...bindings, ...freshNames(chanSet, "")]);
+  const barMap = new Map(freshNames(barSet, "b"));
+  const tokMap = new Map(freshNames(tokSet, "t"));
+  return renameStmtRefs(cloneAst(stmts), chanMap, barMap, tokMap);
+}
+
+/** Body of `callee` with its ports bound to the channels of the `spawn` statement `call`. */
+function instantiateCall(callee, call, prefix, seqBox) {
+  const seq = seqBox.seq++;
+  let idx = 0;
+  return renameLocals(callee.body, (kind) => `%${prefix}${kind}${seq}_${idx++}`, [
+    ...callee.inputs.map((p, i) => [p.name, call.inputs[i]]),
+    ...callee.outputs.map((p, i) => [p.name, call.outputs[i]])
+  ]);
+}
+
+// ---------------------------------------------------------------------------
+// Call graph
+// ---------------------------------------------------------------------------
+
+/** Map from the name of each proc to the names it spawns. */
+function callGraph(procs) {
+  return new Map((procs || []).map((p) => {
+    const targets = new Set();
+    walkStmts(p.body, (s) => {
+      if (s.op === "spawn") targets.add(s.target);
+    });
+    return [p.name, targets];
+  }));
+}
+
+/** `names` and everything they call, directly or not. */
+function reachableProcs(calls, names) {
+  const seen = new Set(names);
+  for (const name of seen) {
+    for (const callee of calls.get(name) || []) seen.add(callee);
+  }
+  return seen;
+}
+
+/** Whether `name` is a proc that cannot call itself again, not even through others. */
+function isNonCyclicProc(calls, name) {
+  return calls.has(name) && !reachableProcs(calls, calls.get(name)).has(name);
+}
+
+/** Names of the procs that `follow` accepts, callees before callers. */
+function calleesFirst(calls, follow = () => true) {
+  const visited = new Set();
+  const order = [];
+  const visit = (name) => {
+    if (visited.has(name) || !calls.has(name) || !follow(name)) return;
+    visited.add(name);
+    for (const callee of calls.get(name)) visit(callee);
+    order.push(name);
+  };
+  for (const name of calls.keys()) visit(name);
+  return order;
 }
 
 // ---------------------------------------------------------------------------
@@ -511,69 +423,22 @@ function inlineSmallAcyclicProcs(
     seqBox = { seq: 0 }
   } = {}
 ) {
-  const procMap = new Map((mod.procs || []).map((p) => [p.name, p]));
-  const callsOf = new Map();
+  const calls = callGraph(mod.procs);
   const callCounts = new Map();
-
-  const walkCalls = (stmts, set) => {
-    for (const s of stmts || []) {
-      if (s.op === "spawn") {
-        set.add(s.target);
-        callCounts.set(s.target, (callCounts.get(s.target) || 0) + 1);
-      } else if (s.op === "switch") {
-        for (const a of s.arms) walkCalls(a.body, set);
-        if (s.defaultBody) walkCalls(s.defaultBody, set);
-      } else if (s.op === "spec") {
-        for (const b of s.branches) walkCalls(b.body, set);
-      }
-    }
-  };
   for (const p of mod.procs || []) {
-    const s = new Set();
-    walkCalls(p.body, s);
-    callsOf.set(p.name, s);
+    walkStmts(p.body, (s) => {
+      if (s.op === "spawn") callCounts.set(s.target, (callCounts.get(s.target) || 0) + 1);
+    });
   }
 
-  // Non-cyclic check: a proc `P` is safe to inline iff `P` cannot reach `P`
-  // (it is not part of any recursive SCC cycle, even if it calls a separate
-  // recursive loop such as `@dj_string_loop_19` or `@trim_bits`).
-  const nonCyclicCache = new Map();
-  const isNonCyclic = (name) => {
-    if (nonCyclicCache.has(name)) return nonCyclicCache.get(name);
-    if (!procMap.has(name)) {
-      nonCyclicCache.set(name, false);
-      return false;
-    }
-    const seen = new Set();
-    const stk = [...(callsOf.get(name) || [])];
-    let reachesSelf = false;
-    while (stk.length > 0) {
-      const cur = stk.pop();
-      if (cur === name) {
-        reachesSelf = true;
-        break;
-      }
-      if (seen.has(cur)) continue;
-      seen.add(cur);
-      for (const nxt of callsOf.get(cur) || []) stk.push(nxt);
-    }
-    nonCyclicCache.set(name, !reachesSelf);
-    return !reachesSelf;
-  };
+  // A proc `P` is safe to inline iff `P` cannot reach `P` (it is not part of any
+  // recursive SCC cycle, even if it calls a separate recursive loop such as
+  // `@dj_string_loop_19` or `@trim_bits`).
+  const nonCyclic = new Set([...calls.keys()].filter((name) => isNonCyclicProc(calls, name)));
 
-  // Topological order of non-cyclic procs (callees before callers)
-  const topo = [];
-  const visited = new Set();
-  const visitTopo = (name) => {
-    if (visited.has(name) || !procMap.has(name)) return;
-    visited.add(name);
-    for (const cal of callsOf.get(name) || []) {
-      if (isNonCyclic(cal)) visitTopo(cal);
-    }
-    topo.push(name);
-  };
-  for (const p of mod.procs || []) if (isNonCyclic(p.name)) visitTopo(p.name);
-  for (const p of mod.procs || []) if (!visited.has(p.name)) topo.push(p.name);
+  // Topological order of non-cyclic procs (callees before callers), then the others
+  const topo = calleesFirst(calls, (name) => nonCyclic.has(name));
+  topo.push(...[...calls.keys()].filter((name) => !nonCyclic.has(name)));
 
   let inlinedCalls = 0;
 
@@ -581,7 +446,7 @@ function inlineSmallAcyclicProcs(
 
   const canInline = (calleeName) => {
     if (calleeName === mod.entry || noInline.has(calleeName)) return false;
-    if (!isNonCyclic(calleeName)) return false;
+    if (!nonCyclic.has(calleeName)) return false;
     const callee = updatedProcs.get(calleeName);
     if (!callee || hasSpecialOps(callee.body, { allowExec })) return false;
     if (!allowSpecCallee && hasSpecOp(callee.body)) return false;
@@ -591,54 +456,24 @@ function inlineSmallAcyclicProcs(
     return false;
   };
 
-  const inlineInBlock = (stmts, budgetBox, insideSpec = false) => {
-    const out = [];
-    for (const s of stmts || []) {
-      if (
-        s.op === "spawn" &&
-        !s.after &&
-        !s.token &&
-        (!onlyInSpec || insideSpec) &&
-        canInline(s.target)
-      ) {
-        const callee = updatedProcs.get(s.target);
-        const calleeSz = countStmts(callee.body);
-        if (budgetBox.cur + calleeSz <= maxProcStmts) {
-          const seq = seqBox.seq++;
-          const { chanSet, barSet, tokSet } = collectLocalDeclsDeep(callee.body);
-          const chanMap = new Map();
-          const barMap = new Map();
-          const tokMap = new Map();
-          for (let i = 0; i < callee.inputs.length; i++) chanMap.set(callee.inputs[i].name, s.inputs[i]);
-          for (let i = 0; i < callee.outputs.length; i++) chanMap.set(callee.outputs[i].name, s.outputs[i]);
-          let idx = 0;
-          for (const c of chanSet) chanMap.set(c, `%il${seq}_${idx++}`);
-          for (const b of barSet) barMap.set(b, `%ilb${seq}_${idx++}`);
-          for (const t of tokSet) tokMap.set(t, `%ilt${seq}_${idx++}`);
-          const body = renameStmtRefs(cloneAst(callee.body), chanMap, barMap, tokMap);
-          out.push(...body);
-          budgetBox.cur += calleeSz - 1;
-          inlinedCalls += 1;
-          continue;
-        }
-      }
-      if (s.op === "switch") {
-        out.push({
-          ...s,
-          arms: s.arms.map((a) => ({ ...a, body: inlineInBlock(a.body, budgetBox, insideSpec) })),
-          defaultBody: s.defaultBody ? inlineInBlock(s.defaultBody, budgetBox, insideSpec) : null
-        });
-      } else if (s.op === "spec") {
-        out.push({
-          ...s,
-          branches: s.branches.map((b) => ({ ...b, body: inlineInBlock(b.body, budgetBox, true) }))
-        });
-      } else {
-        out.push(s);
+  const inlineInBlock = (stmts, budgetBox, insideSpec = false) => (stmts || []).flatMap((s) => {
+    if (
+      s.op === "spawn" &&
+      !s.after &&
+      !s.token &&
+      (!onlyInSpec || insideSpec) &&
+      canInline(s.target)
+    ) {
+      const callee = updatedProcs.get(s.target);
+      const calleeSz = countStmts(callee.body);
+      if (budgetBox.cur + calleeSz <= maxProcStmts) {
+        budgetBox.cur += calleeSz - 1;
+        inlinedCalls += 1;
+        return instantiateCall(callee, s, "il", seqBox);
       }
     }
-    return out;
-  };
+    return mapChildBodies(s, (body) => inlineInBlock(body, budgetBox, insideSpec || s.op === "spec"));
+  });
 
   for (const name of topo) {
     const proc = updatedProcs.get(name);
@@ -725,49 +560,15 @@ function deforestModule(mod, resolvePlist, totalProcs, freshBox = { seq: 0 }, ta
       // Compute producer & consumer statement indices in this block
       const prodAt = new Map();
       const consAt = new Map();
-      const setProd = (v, i) => { prodAt.set(v, i); };
-      const setCons = (v, i) => { consAt.set(v, i); };
-
       for (let i = 0; i < cur.length; i++) {
         const s = cur[i];
-        switch (s.op) {
-          case "drain": setCons(s.src, i); break;
-          case "gate":
-          case "splice":
-          case "coerce":
-          case "wrap":
-          case "match":
-            setCons(s.src, i); setProd(s.dst, i); break;
-          case "const_unit":
-            setProd(s.dst, i); break;
-          case "tee":
-            setCons(s.src, i);
-            for (const d of s.dsts) setProd(d, i);
-            break;
-          case "demux":
-            setCons(s.src, i);
-            for (const f of s.fields) setProd(f.name, i);
-            break;
-          case "mux":
-            for (const f of s.fields) setCons(f.name, i);
-            setProd(s.dst, i);
-            break;
-          case "spawn":
-          case "exec":
-            for (const v of s.inputs) setCons(v, i);
-            for (const v of s.outputs) setProd(v, i);
-            break;
-          case "switch": {
-            const first = s.arms.length > 0 ? s.arms[0].body : (s.defaultBody || []);
-            const { cons, prod } = collectBlockIO(first, types);
-            for (const v of cons) setCons(v, i);
-            for (const v of prod) setProd(v, i);
-            break;
-          }
-          case "spec":
-            for (const v of s.inputs) setCons(v, i);
-            for (const v of s.outputs) setProd(v, i);
-            break;
+        if (s.op === "switch") {
+          const { cons, prod } = collectSwitchOuterIO(childBodies(s)[0], types);
+          for (const v of cons) consAt.set(v, i);
+          for (const v of prod) prodAt.set(v, i);
+        } else {
+          forEachRead(s, (v) => consAt.set(v, i));
+          forEachWrite(s, (v) => prodAt.set(v, i));
         }
       }
 
@@ -849,13 +650,10 @@ function deforestModule(mod, resolvePlist, totalProcs, freshBox = { seq: 0 }, ta
 
       // Collect all channel names declared inside nested blocks so we never cause shadowing during renames
       const nestedLocalChans = new Set();
-      for (const s of cur) {
-        if (s.op === "switch") {
-          for (const a of s.arms) collectLocalDeclsDeep(a.body, nestedLocalChans);
-          if (s.defaultBody) collectLocalDeclsDeep(s.defaultBody, nestedLocalChans);
-        } else if (s.op === "spec") {
-          for (const b of s.branches) collectLocalDeclsDeep(b.body, nestedLocalChans);
-        }
+      for (const body of cur.flatMap(childBodies)) {
+        walkStmts(body, (s) => {
+          if (s.op === "chan") nestedLocalChans.add(s.name);
+        });
       }
 
       // --- Rule 1: `splice %a -> %b` elimination ---
@@ -1042,10 +840,13 @@ function deforestModule(mod, resolvePlist, totalProcs, freshBox = { seq: 0 }, ta
 
       // Remove empty local barriers & convert their `gate`s to `splice`s
       if (localBarriers.size > 0) {
-        const drainCounts = collectBarrierDrainsDeep(cur);
+        const drainedBars = new Set();
+        walkStmts(cur, (s) => {
+          if (s.op === "drain") drainedBars.add(s.barrier);
+        });
         const deadBars = new Set();
         for (const [bName] of localBarriers.entries()) {
-          if (!drainCounts.has(bName)) deadBars.add(bName);
+          if (!drainedBars.has(bName)) deadBars.add(bName);
         }
         if (deadBars.size > 0) {
           const next = cur.filter((s) => !(s.op === "barrier" && deadBars.has(s.name)));
@@ -1734,7 +1535,7 @@ function deforestModule(mod, resolvePlist, totalProcs, freshBox = { seq: 0 }, ta
     return cur.map((s) => {
       if (s.op === "switch") {
         const first = s.arms.length > 0 ? s.arms[0].body : (s.defaultBody || []);
-        const { cons: swCons, prod: swProd } = collectBlockIO(first, types);
+        const { cons: swCons, prod: swProd } = collectSwitchOuterIO(first, types);
         const newArms = s.arms.map((arm) => {
           const armKnown = new Map(knownHere);
           for (let j = 0; j < arm.patterns.length; j++) {
@@ -2180,57 +1981,23 @@ function analyzeBlockReq(stmts, postReq, outerTypes, procGuards, resolvePlist, s
   let maxIter = 1;
   if ((stmts || []).length >= 2 && localChans.size > 0) {
     const producedSoFar = new Set();
-    const markProd = (c) => {
-      if (localChans.has(c)) producedSoFar.add(c);
-    };
-    const checkCons = (c) => localChans.has(c) && !producedSoFar.has(c);
+    const isEarly = (c) => localChans.has(c) && !producedSoFar.has(c);
     for (const s of stmts) {
-      let ooo = false;
-      switch (s.op) {
-        case "drain":
-          ooo = checkCons(s.src);
-          break;
-        case "gate":
-        case "splice":
-        case "coerce":
-        case "wrap":
-        case "match":
-          ooo = checkCons(s.src);
-          markProd(s.dst);
-          break;
-        case "const_unit":
-          markProd(s.dst);
-          break;
-        case "tee":
-          ooo = checkCons(s.src);
-          for (const d of s.dsts) markProd(d);
-          break;
-        case "demux":
-          ooo = checkCons(s.src);
-          for (const f of s.fields) markProd(f.name);
-          break;
-        case "mux":
-          ooo = s.fields.some((f) => checkCons(f.name));
-          markProd(s.dst);
-          break;
-        case "spawn":
-        case "exec":
-        case "spec":
-          ooo = (s.inputs || []).some(checkCons);
-          for (const o of s.outputs || []) markProd(o);
-          break;
-        case "switch": {
-          const io = collectBlockIO(s.arms.length > 0 ? s.arms[0].body : s.defaultBody || [], localChans);
-          for (const c of s.inputs) if (checkCons(c)) ooo = true;
-          for (const c of io.cons) if (checkCons(c)) ooo = true;
-          for (const p of io.prod) markProd(p);
-          break;
-        }
+      const cons = [];
+      const prod = [];
+      if (s.op === "switch") {
+        const io = collectSwitchOuterIO(childBodies(s)[0], localChans);
+        cons.push(...s.inputs, ...io.cons);
+        prod.push(...io.prod);
+      } else {
+        forEachRead(s, (c) => cons.push(c));
+        forEachWrite(s, (c) => prod.push(c));
       }
-      if (ooo) {
+      if (cons.some(isEarly)) {
         maxIter = 3;
         break;
       }
+      for (const c of prod) producedSoFar.add(c);
     }
   }
 
@@ -2485,7 +2252,7 @@ function analyzeBlockReq(stmts, postReq, outerTypes, procGuards, resolvePlist, s
         if (req.size > 0) {
           const reqKeySet = new Set(req.keys());
           const firstArmBody = s.arms.length > 0 ? s.arms[0].body : s.defaultBody || [];
-          const swIo = collectBlockIO(firstArmBody, reqKeySet);
+          const swIo = collectSwitchOuterIO(firstArmBody, reqKeySet);
           for (const k of swIo.prod) {
             if (req.has(k)) swPost.set(k, req.get(k));
           }
@@ -2777,12 +2544,7 @@ function hasUngatedDrainOf(stmts, chanName) {
   for (const s of stmts || []) {
     if ((s.op === "gate" || s.op === "splice") && aliases.has(s.src)) aliases.add(s.dst);
     else if (s.op === "drain" && aliases.has(s.src) && !s.barrier) return true;
-    else if (s.op === "switch") {
-      for (const a of s.arms) if (hasUngatedDrainOf(a.body, chanName)) return true;
-      if (s.defaultBody && hasUngatedDrainOf(s.defaultBody, chanName)) return true;
-    } else if (s.op === "spec") {
-      for (const b of s.branches) if (hasUngatedDrainOf(b.body, chanName)) return true;
-    }
+    else if (childBodies(s).some((body) => hasUngatedDrainOf(body, chanName))) return true;
   }
   return false;
 }
@@ -2800,17 +2562,7 @@ function compileSpecsToSwitches(
   let converted = 0;
   const nextFresh = (prefix) => `%${prefix}_${freshBox.seq++}`;
 
-  function freshenBodyLocals(stmts) {
-    const { chanSet, barSet, tokSet } = collectLocalDeclsDeep(stmts);
-    if (chanSet.size === 0 && barSet.size === 0 && tokSet.size === 0) return cloneAst(stmts);
-    const chanMap = new Map();
-    const barMap = new Map();
-    const tokMap = new Map();
-    for (const c of chanSet) chanMap.set(c, nextFresh("sp"));
-    for (const b of barSet) barMap.set(b, nextFresh("spb"));
-    for (const t of tokSet) tokMap.set(t, nextFresh("spt"));
-    return renameStmtRefs(cloneAst(stmts), chanMap, barMap, tokMap);
-  }
+  const freshenBodyLocals = (stmts) => renameLocals(stmts, (kind) => nextFresh(`sp${kind}`));
 
   function specializeBranchForTag(body, chanName, tag) {
     // Also track simple `tee`/`gate`/`splice` aliases of `chanName` inside `body`
@@ -2869,11 +2621,7 @@ function compileSpecsToSwitches(
                 });
                 continue;
               }
-              out.push({
-                ...s,
-                arms: matchingArms.map((a) => ({ ...a, body: freshenBodyLocals(a.body) })),
-                defaultBody: s.defaultBody ? freshenBodyLocals(s.defaultBody) : null
-              });
+              out.push(mapChildBodies({ ...s, arms: matchingArms }, freshenBodyLocals));
               continue;
             }
           }
@@ -3636,16 +3384,8 @@ function compileSpecsToSwitches(
 
     const out = [];
     for (const s of stmts || []) {
-      if (s.op === "switch") {
-        out.push({
-          ...s,
-          arms: s.arms.map((a) => ({ ...a, body: rewriteBlock(a.body, types, exprs) })),
-          defaultBody: s.defaultBody ? rewriteBlock(s.defaultBody, types, exprs) : null
-        });
-        continue;
-      }
       if (s.op !== "spec") {
-        out.push(s);
+        out.push(mapChildBodies(s, (body) => rewriteBlock(body, types, exprs)));
         continue;
       }
 
@@ -3656,8 +3396,7 @@ function compileSpecsToSwitches(
         specTypes.set(v, types.get(v));
         specExprs.set(v, exprs.get(v));
       }
-      const branches = s.branches.map((b) => ({ ...b, body: rewriteBlock(b.body, specTypes, specExprs) }));
-      const specStmt = { ...s, branches };
+      const specStmt = mapChildBodies(s, (body) => rewriteBlock(body, specTypes, specExprs));
 
       const compiled = compileSpecToStmts(specStmt, specTypes, specExprs, 0, 0);
       if (compiled) {
@@ -3862,36 +3601,8 @@ function compileSpecsToSwitches(
   // interprocedural entry guards for its callers in a single pass!
   const allProcs = mod.procs || [];
   const procByName = new Map(allProcs.map((p) => [p.name, p]));
-  const callAdj = new Map();
-  const collectSpawns = (stmts, out) => {
-    for (const s of stmts || []) {
-      if (s.op === "spawn") out.add(s.target);
-      else if (s.op === "switch") {
-        for (const a of s.arms) collectSpawns(a.body, out);
-        if (s.defaultBody) collectSpawns(s.defaultBody, out);
-      } else if (s.op === "spec") {
-        for (const b of s.branches) collectSpawns(b.body, out);
-      }
-    }
-  };
-  for (const p of allProcs) {
-    const set = new Set();
-    collectSpawns(p.body, set);
-    callAdj.set(p.name, set);
-  }
-
-  const visited = new Set();
-  const postOrder = [];
-  const dfsPost = (name) => {
-    if (visited.has(name) || !procByName.has(name)) return;
-    visited.add(name);
-    for (const callee of callAdj.get(name) || []) dfsPost(callee);
-    postOrder.push(name);
-  };
-  for (const p of allProcs) dfsPost(p.name);
-
   const rewrittenByName = new Map();
-  for (const name of postOrder) {
+  for (const name of calleesFirst(callGraph(allProcs))) {
     const proc = procByName.get(name);
     const outerTypes = new Map();
     const outerExprs = new Map();
@@ -3926,67 +3637,29 @@ function compileSpecsToSwitches(
  * `synthesizeTables` can turn the hot loop into a verified `chunk_table` kernel!
  */
 function extractLoopKernels(mod, resolvePlist) {
-  const procMap = new Map((mod.procs || []).map((p) => [p.name, p]));
   const existingNames = new Set((mod.procs || []).map((p) => p.name));
+  const calls = callGraph(mod.procs);
 
-  // Compute acyclic procs (to distinguish acyclic helpers from external recursive calls)
-  const callsOf = new Map();
-  const walkCalls = (stmts, set) => {
-    for (const s of stmts || []) {
-      if (s.op === "spawn") set.add(s.target);
-      else if (s.op === "switch") {
-        for (const a of s.arms) walkCalls(a.body, set);
-        if (s.defaultBody) walkCalls(s.defaultBody, set);
-      } else if (s.op === "spec") {
-        for (const b of s.branches) walkCalls(b.body, set);
-      }
-    }
-  };
-  for (const p of mod.procs || []) {
-    const s = new Set();
-    walkCalls(p.body, s);
-    callsOf.set(p.name, s);
-  }
-  const acyclicCache = new Map();
-  const isAcyclic = (name, visiting = new Set()) => {
-    if (acyclicCache.has(name)) return acyclicCache.get(name);
-    if (visiting.has(name) || !procMap.has(name)) return false;
-    visiting.add(name);
-    let ok = true;
-    for (const c of callsOf.get(name) || []) {
-      if (!isAcyclic(c, visiting)) { ok = false; break; }
-    }
-    visiting.delete(name);
-    acyclicCache.set(name, ok);
-    return ok;
-  };
+  // Distinguishes acyclic helpers from external recursive calls
+  const isAcyclic = (name) => [...reachableProcs(calls, [name])].every((p) => isNonCyclicProc(calls, p));
 
   function analyzeBranch(stmts, selfName, outChan) {
     let selfCalls = 0;
     let strictTailSelf = false;
     let hasSpec = false;
     let hasExternalRec = false;
-    const walk = (list) => {
-      for (const s of list || []) {
-        if (s.op === "spec") {
-          hasSpec = true;
-          for (const b of s.branches) walk(b.body);
-        } else if (s.op === "switch") {
-          for (const a of s.arms) walk(a.body);
-          if (s.defaultBody) walk(s.defaultBody);
-        } else if (s.op === "spawn") {
-          if (s.target === selfName) {
-            selfCalls += 1;
-            if (!s.after && !s.token && s.outputs.length === 1 && s.outputs[0] === outChan) {
-              strictTailSelf = true;
-            }
-          } else if (!isAcyclic(s.target)) {
-            hasExternalRec = true;
-          }
+    walkStmts(stmts, (s) => {
+      if (s.op === "spec") hasSpec = true;
+      if (s.op !== "spawn") return;
+      if (s.target === selfName) {
+        selfCalls += 1;
+        if (!s.after && !s.token && s.outputs.length === 1 && s.outputs[0] === outChan) {
+          strictTailSelf = true;
         }
+      } else if (!isAcyclic(s.target)) {
+        hasExternalRec = true;
       }
-    };
-    walk(stmts);
+    });
     return { selfCalls, strictTailSelf, hasSpec, hasExternalRec };
   }
 
@@ -3999,20 +3672,7 @@ function extractLoopKernels(mod, resolvePlist) {
           outputs: s.outputs.map((o) => (o === oldOut ? newOut : o))
         };
       }
-      if (s.op === "switch") {
-        return {
-          ...s,
-          arms: s.arms.map((a) => ({ ...a, body: replaceSelfSpawn(a.body, oldName, newName, oldOut, newOut) })),
-          defaultBody: s.defaultBody ? replaceSelfSpawn(s.defaultBody, oldName, newName, oldOut, newOut) : null
-        };
-      }
-      if (s.op === "spec") {
-        return {
-          ...s,
-          branches: s.branches.map((b) => ({ ...b, body: replaceSelfSpawn(b.body, oldName, newName, oldOut, newOut) }))
-        };
-      }
-      return s;
+      return mapChildBodies(s, (body) => replaceSelfSpawn(body, oldName, newName, oldOut, newOut));
     });
   }
 
@@ -4028,28 +3688,22 @@ function extractLoopKernels(mod, resolvePlist) {
     let wrappedVar = null;
     let spawnNextIn = null;
     const muxMap = new Map();
-    const walk = (list) => {
-      for (const s of list || []) {
-        if (s.op === "match" && s.src === fieldVar) peeked = true;
-        if (s.op === "switch") {
-          if (s.inputs.includes(fieldVar)) peeked = true;
-          for (const a of s.arms) walk(a.body);
-          if (s.defaultBody) walk(s.defaultBody);
-        } else if (s.op === "spec") {
-          peeked = true;
-        } else if (s.op === "drain" && s.src === fieldVar) {
-          peeked = true;
-        } else if (s.op === "wrap" && s.src === fieldVar) {
-          wrapTag = s.tag;
-          wrappedVar = s.dst;
-        } else if (s.op === "mux") {
-          muxMap.set(s.dst, s.fields);
-        } else if (s.op === "spawn" && s.target === selfName) {
-          spawnNextIn = s.inputs[0];
-        }
+    walkStmts(loopBody, (s) => {
+      if (
+        s.op === "spec" ||
+        ((s.op === "match" || s.op === "drain") && s.src === fieldVar) ||
+        (s.op === "switch" && s.inputs.includes(fieldVar))
+      ) {
+        peeked = true;
+      } else if (s.op === "wrap" && s.src === fieldVar) {
+        wrapTag = s.tag;
+        wrappedVar = s.dst;
+      } else if (s.op === "mux") {
+        muxMap.set(s.dst, s.fields);
+      } else if (s.op === "spawn" && s.target === selfName) {
+        spawnNextIn = s.inputs[0];
       }
-    };
-    walk(loopBody);
+    });
     if (peeked || !wrapTag || wrapTag === forbiddenTag || !spawnNextIn) return false;
     const fields = muxMap.get(spawnNextIn);
     if (!fields) return false;
@@ -4063,7 +3717,7 @@ function extractLoopKernels(mod, resolvePlist) {
 
   for (const proc of mod.procs || []) {
     // Only single-input, single-output self-recursive procs with `[chan*, demux?, switch]` body
-    if (proc.inputs.length !== 1 || proc.outputs.length !== 1 || !(callsOf.get(proc.name)?.has(proc.name))) {
+    if (proc.inputs.length !== 1 || proc.outputs.length !== 1 || !calls.get(proc.name).has(proc.name)) {
       outProcs.push(proc);
       continue;
     }
@@ -4285,47 +3939,12 @@ function extractLoopKernels(mod, resolvePlist) {
 
 function eliminateDeadProcs(mod) {
   if (!mod.entry) return { module: mod, removed: 0 };
-  const procMap = new Map((mod.procs || []).map((p) => [p.name, p]));
-  const kernelMap = new Map((mod.kernels || []).map((k) => [k.name, k]));
-  const live = new Set();
-  const liveKernels = new Set();
-  const stack = [mod.entry];
-  const walk = (stmts) => {
-    for (const s of stmts || []) {
-      if (s.op === "spawn" && !live.has(s.target)) stack.push(s.target);
-      else if (s.op === "exec" && !liveKernels.has(s.target)) {
-        liveKernels.add(s.target);
-        const k = kernelMap.get(s.target);
-        if (k) {
-          for (const b of k.blocks || []) {
-            if (b.term?.op === "handoff" && b.term.target && !live.has(b.term.target)) {
-              stack.push(b.term.target);
-            }
-          }
-        }
-      } else if (s.op === "switch") {
-        for (const a of s.arms) walk(a.body);
-        if (s.defaultBody) walk(s.defaultBody);
-      } else if (s.op === "spec") {
-        for (const b of s.branches) walk(b.body);
-      }
-    }
-  };
-  // Also preserve any handoff targets of all retained kernels
-  for (const k of mod.kernels || []) {
-    for (const b of k.blocks || []) {
-      if (b.term?.op === "handoff" && b.term.target && !live.has(b.term.target)) {
-        stack.push(b.term.target);
-      }
-    }
-  }
-  while (stack.length > 0) {
-    const name = stack.pop();
-    if (live.has(name)) continue;
-    live.add(name);
-    const p = procMap.get(name);
-    if (p) walk(p.body);
-  }
+  // Every kernel is retained, and so are the procs it hands off to
+  const handoffs = (mod.kernels || [])
+    .flatMap((k) => k.blocks || [])
+    .filter((b) => b.term?.op === "handoff")
+    .map((b) => b.term.target);
+  const live = reachableProcs(callGraph(mod.procs), [mod.entry, ...handoffs]);
   const kept = (mod.procs || []).filter((p) => live.has(p.name));
   return {
     module: createModule({
@@ -4369,78 +3988,40 @@ function isProcInspectingInput(procName, inIdx, procMap, trackedFields = null, v
   if (!proc || inIdx < 0 || inIdx >= proc.inputs.length) return false;
 
   // Map chanName -> null (whole channel tracked) | Set<label> (specific product fields tracked)
-  const tracked = new Map();
-  tracked.set(proc.inputs[inIdx].name, trackedFields ? new Set(trackedFields) : null);
+  const tracked = new Map([[proc.inputs[inIdx].name, trackedFields]]);
+  const isWholeTracked = (c) => tracked.get(c) === null;
 
-  const walk = (stmts) => {
-    for (const s of stmts || []) {
-      switch (s.op) {
-        case "splice":
-        case "gate":
-        case "coerce":
-          if (tracked.has(s.src)) {
-            const v = tracked.get(s.src);
-            tracked.set(s.dst, v ? new Set(v) : null);
-          }
-          break;
-        case "tee":
-          if (tracked.has(s.src)) {
-            const v = tracked.get(s.src);
-            for (const d of s.dsts) tracked.set(d, v ? new Set(v) : null);
-          }
-          break;
-        case "mux": {
-          const hitLabels = new Set();
-          for (const f of s.fields) {
-            if (tracked.has(f.name)) hitLabels.add(f.label);
-          }
-          if (hitLabels.size > 0) tracked.set(s.dst, hitLabels);
-          break;
-        }
-        case "demux": {
-          if (!tracked.has(s.src)) break;
-          const v = tracked.get(s.src);
-          if (v === null) {
-            for (const f of s.fields) tracked.set(f.name, null);
-          } else {
-            for (const f of s.fields) {
-              if (v.has(f.label)) tracked.set(f.name, null);
-            }
-          }
-          break;
-        }
-        case "match":
-          if (tracked.has(s.src) && tracked.get(s.src) === null) return true;
-          break;
-        case "exec":
-          if (s.inputs.some((c) => tracked.has(c) && tracked.get(c) === null)) return true;
-          break;
-        case "switch":
-          if (s.inputs.some((c) => tracked.has(c) && tracked.get(c) === null)) return true;
-          for (const a of s.arms) if (walk(a.body)) return true;
-          if (s.defaultBody && walk(s.defaultBody)) return true;
-          break;
-        case "spec":
-          for (const b of s.branches) if (walk(b.body)) return true;
-          break;
-        case "spawn": {
-          for (let i = 0; i < s.inputs.length; i++) {
-            if (tracked.has(s.inputs[i])) {
-              if (isProcInspectingInput(s.target, i, procMap, tracked.get(s.inputs[i]), visited)) {
-                return true;
-              }
-            }
-          }
-          break;
-        }
-        default:
-          break;
+  return someStmt(proc.body, (s) => {
+    switch (s.op) {
+      case "splice":
+      case "gate":
+      case "coerce":
+      case "tee":
+        if (tracked.has(s.src)) forEachWrite(s, (d) => tracked.set(d, tracked.get(s.src)));
+        return false;
+      case "mux": {
+        const hitLabels = s.fields.filter((f) => tracked.has(f.name)).map((f) => f.label);
+        if (hitLabels.length > 0) tracked.set(s.dst, new Set(hitLabels));
+        return false;
       }
+      case "demux":
+        for (const f of s.fields) {
+          if (isWholeTracked(s.src) || tracked.get(s.src)?.has(f.label)) tracked.set(f.name, null);
+        }
+        return false;
+      case "match":
+        return isWholeTracked(s.src);
+      case "exec":
+      case "switch":
+        return s.inputs.some(isWholeTracked);
+      case "spawn":
+        return s.inputs.some((c, i) =>
+          tracked.has(c) && isProcInspectingInput(s.target, i, procMap, tracked.get(c), visited)
+        );
+      default:
+        return false;
     }
-    return false;
-  };
-
-  return walk(proc.body);
+  });
 }
 
 /**
@@ -4449,90 +4030,39 @@ function isProcInspectingInput(procName, inIdx, procMap, trackedFields = null, v
  * (structural termination on finite closed k-wire streams).
  */
 function isSafeStrictHelper(rootProc, procMap) {
-  const reachable = new Set();
-  const stack = [rootProc];
-  while (stack.length > 0) {
-    const nm = stack.pop();
-    if (reachable.has(nm)) continue;
-    const p = procMap.get(nm);
-    if (!p) continue;
-    reachable.add(nm);
-    let hasSpec = false;
-    const walk = (stmts) => {
-      for (const s of stmts || []) {
-        if (s.op === "spec") { hasSpec = true; return; }
-        if (s.op === "spawn") stack.push(s.target);
-        else if (s.op === "switch") {
-          for (const a of s.arms) walk(a.body);
-          if (s.defaultBody) walk(s.defaultBody);
-        }
-      }
-    };
-    walk(p.body);
-    if (hasSpec) return false;
-  }
+  const reachable = [...reachableProcs(callGraph([...procMap.values()]), [rootProc])].filter((nm) => procMap.has(nm));
+  if (reachable.some((nm) => hasSpecOp(procMap.get(nm).body))) return false;
 
   // Compute procs in `reachable` that consume at least one union tag (`match` / `exec`)
   const consumingProcs = new Set();
-  let cChanged = true;
-  while (cChanged) {
-    cChanged = false;
+  const consumes = (s, self) =>
+    s.op === "match" || s.op === "exec" ||
+    (s.op === "spawn" && s.target !== self && consumingProcs.has(s.target));
+  let before;
+  do {
+    before = consumingProcs.size;
     for (const nm of reachable) {
-      if (consumingProcs.has(nm)) continue;
-      const p = procMap.get(nm);
-      let consumes = false;
-      const scan = (stmts) => {
-        for (const s of stmts || []) {
-          if (s.op === "match" || s.op === "exec" || (s.op === "spawn" && s.target !== nm && consumingProcs.has(s.target))) {
-            consumes = true;
-            return;
-          }
-          if (s.op === "switch") {
-            for (const a of s.arms) scan(a.body);
-            if (s.defaultBody) scan(s.defaultBody);
-          }
-        }
-      };
-      scan(p.body);
-      if (consumes) {
-        consumingProcs.add(nm);
-        cChanged = true;
-      }
+      if (someStmt(procMap.get(nm).body, (s) => consumes(s, nm))) consumingProcs.add(nm);
     }
-  }
+  } while (consumingProcs.size > before);
 
   // Check every recursive proc in the reachable subgraph structurally consumes input
   // (`match`, `exec`, consuming helper, or an exhaustive inner `switch` whose arms all consume)
   // in every arm that recurses.
-  for (const nm of reachable) {
-    const p = procMap.get(nm);
-    const blockAlwaysConsumes = (stmts) => {
-      for (const s of stmts || []) {
-        if (s.op === "match" || s.op === "exec" || (s.op === "spawn" && s.target !== nm && consumingProcs.has(s.target))) {
-          return true;
-        }
-        if (s.op === "switch") {
-          const bodies = [...s.arms.map((a) => a.body), ...(s.defaultBody ? [s.defaultBody] : [])];
-          if (bodies.length > 0 && bodies.every((b) => blockAlwaysConsumes(b))) return true;
-        }
-      }
-      return false;
-    };
+  return reachable.every((nm) => {
+    const blockAlwaysConsumes = (stmts) => (stmts || []).some((s) => {
+      const bodies = childBodies(s);
+      return consumes(s, nm) || (bodies.length > 0 && bodies.every(blockAlwaysConsumes));
+    });
     const checkBlock = (stmts, ancestorConsumed) => {
-      const localConsumed = ancestorConsumed || blockAlwaysConsumes(stmts);
-      for (const s of stmts || []) {
-        if (s.op === "spawn" && s.target === nm) {
-          if (!localConsumed) return false;
-        } else if (s.op === "switch") {
-          for (const a of s.arms) if (!checkBlock(a.body, localConsumed)) return false;
-          if (s.defaultBody && !checkBlock(s.defaultBody, localConsumed)) return false;
-        }
-      }
-      return true;
+      const consumed = ancestorConsumed || blockAlwaysConsumes(stmts);
+      return (stmts || []).every((s) => {
+        if (s.op === "spawn" && s.target === nm) return consumed;
+        return childBodies(s).every((body) => checkBlock(body, consumed));
+      });
     };
-    if (!checkBlock(p.body, false)) return false;
-  }
-  return true;
+    return checkBlock(procMap.get(nm).body, false);
+  });
 }
 
 function forceStrictLoopAccumulators(mod, totalProcs, freshBox) {
@@ -4570,12 +4100,7 @@ function forceStrictLoopAccumulators(mod, totalProcs, freshBox) {
     if (!mode || uninspectedSlots.length === 0) continue;
 
     const procOutNames = proc.outputs.map((o) => o.name);
-    const armBodies = [
-      ...sw.arms.map((a) => a.body),
-      ...(sw.defaultBody ? [sw.defaultBody] : [])
-    ];
-
-    for (const body of armBodies) {
+    for (const body of childBodies(sw)) {
       if (!body || body.length < 2) continue;
       const tailIdx = body.length - 1;
       const tailSpawn = body[tailIdx];
@@ -4872,10 +4397,6 @@ export function inlinePostFusionWrappers(
 // Pass 6: Min-Bit-Consumption Bounded Recursion Unfolding
 // ---------------------------------------------------------------------------
 
-function choiceWidth(numTags) {
-  return numTags <= 1 ? 0 : Math.ceil(Math.log2(numTags));
-}
-
 function unionTagWidth(pl) {
   if (!pl || !pl[0] || pl[0][0] !== "closed-union") return 0;
   return choiceWidth((pl[0][1] || []).length);
@@ -4906,102 +4427,26 @@ export function computeProcMinBitConsumption(proc, resolvePlist) {
   const walk = (stmts, chanBits, barBits, types) => {
     let seqCalls = 0;
     for (const s of stmts || []) {
-      switch (s.op) {
-        case "chan":
-          types.set(s.name, resolvePlist(s.schema));
-          break;
-        case "const_unit":
-          chanBits.set(s.dst, 0);
-          break;
-        case "splice":
-        case "coerce":
-        case "wrap":
-          chanBits.set(s.dst, chanBits.get(s.src) || 0);
-          break;
-        case "gate":
-          chanBits.set(
-            s.dst,
-            Math.max(chanBits.get(s.src) || 0, barBits.get(s.barrier) || 0)
-          );
-          break;
-        case "tee": {
-          const b = chanBits.get(s.src) || 0;
-          for (const d of s.dsts) chanBits.set(d, b);
-          break;
-        }
-        case "demux": {
-          const b = chanBits.get(s.src) || 0;
-          for (const f of s.fields) chanBits.set(f.name, b);
-          break;
-        }
-        case "mux": {
-          let b = 0;
-          for (const f of s.fields) b = Math.max(b, chanBits.get(f.name) || 0);
-          chanBits.set(s.dst, b);
-          break;
-        }
-        case "match": {
-          const w = unionTagWidth(types.get(s.src));
-          chanBits.set(s.dst, (chanBits.get(s.src) || 0) + w);
-          break;
-        }
-        case "drain":
-          if (s.barrier) {
-            barBits.set(
-              s.barrier,
-              Math.max(barBits.get(s.barrier) || 0, chanBits.get(s.src) || 0)
-            );
-          }
-          break;
-        case "exec": {
-          let b = 0;
-          for (const inp of s.inputs) b = Math.max(b, chanBits.get(inp) || 0);
-          for (const out of s.outputs) chanBits.set(out, b);
-          break;
-        }
-        case "spawn": {
-          let inMax = 0;
-          for (const inp of s.inputs) inMax = Math.max(inMax, chanBits.get(inp) || 0);
-          if (s.target === proc.name) {
-            totalSelfCalls += 1;
-            seqCalls += 1;
-            if (!s.after && !s.token) unfoldableSelfCalls += 1;
-            selfCallBits.push(inMax);
-          }
-          for (const out of s.outputs) chanBits.set(out, inMax);
-          break;
-        }
-        case "switch": {
-          let maxArm = 0;
-          for (const a of s.arms) {
-            maxArm = Math.max(
-              maxArm,
-              walk(a.body, new Map(chanBits), new Map(barBits), new Map(types))
-            );
-          }
-          if (s.defaultBody) {
-            maxArm = Math.max(
-              maxArm,
-              walk(s.defaultBody, new Map(chanBits), new Map(barBits), new Map(types))
-            );
-          }
-          seqCalls += maxArm;
-          break;
-        }
-        case "spec": {
-          let maxBr = 0;
-          for (const br of s.branches) {
-            maxBr = Math.max(
-              maxBr,
-              walk(br.body, new Map(chanBits), new Map(barBits), new Map(types))
-            );
-          }
-          seqCalls += maxBr;
-          break;
-        }
-        default:
-          break;
+      if (s.op === "chan") types.set(s.name, resolvePlist(s.schema));
+      if (s.op === "switch" || s.op === "spec") {
+        const perPath = childBodies(s).map((body) => walk(body, new Map(chanBits), new Map(barBits), new Map(types)));
+        seqCalls += Math.max(0, ...perPath);
+        continue;
       }
+      let bits = 0;
+      forEachRead(s, (c) => { bits = Math.max(bits, chanBits.get(c) || 0); });
+      if (s.op === "match") bits += unionTagWidth(types.get(s.src));
+      if (s.op === "gate") bits = Math.max(bits, barBits.get(s.barrier) || 0);
+      if (s.op === "drain" && s.barrier) {
+        barBits.set(s.barrier, Math.max(barBits.get(s.barrier) || 0, bits));
+      }
+      if (s.op === "spawn" && s.target === proc.name) {
+        totalSelfCalls += 1;
+        seqCalls += 1;
+        if (!s.after && !s.token) unfoldableSelfCalls += 1;
+        selfCallBits.push(bits);
+      }
+      forEachWrite(s, (c) => chanBits.set(c, bits));
     }
     return seqCalls;
   };
@@ -5061,72 +4506,12 @@ export function unfoldShortBitRecProcs(
     for (const k of Object.keys(deforestStats)) deforestStats[k] += s[k] || 0;
   };
 
-  const countUnfoldableSelfCalls = (stmts, target) => {
-    let n = 0;
-    for (const s of stmts || []) {
-      if (s.op === "spawn" && s.target === target && !s.after && !s.token) {
-        n += 1;
-      } else if (s.op === "switch") {
-        for (const a of s.arms) n += countUnfoldableSelfCalls(a.body, target);
-        if (s.defaultBody) n += countUnfoldableSelfCalls(s.defaultBody, target);
-      } else if (s.op === "spec") {
-        for (const br of s.branches) n += countUnfoldableSelfCalls(br.body, target);
-      }
-    }
-    return n;
-  };
+  const isUnfoldable = (s, target) => s.op === "spawn" && s.target === target && !s.after && !s.token;
 
-  const substituteSelfCalls = (stmts, origProc) => {
-    const out = [];
-    let count = 0;
-    for (const s of stmts || []) {
-      if (s.op === "spawn" && s.target === origProc.name && !s.after && !s.token) {
-        const seq = seqBox.seq++;
-        const { chanSet, barSet, tokSet } = collectLocalDeclsDeep(origProc.body);
-        const chanMap = new Map();
-        const barMap = new Map();
-        const tokMap = new Map();
-        for (let i = 0; i < origProc.inputs.length; i++) {
-          chanMap.set(origProc.inputs[i].name, s.inputs[i]);
-        }
-        for (let i = 0; i < origProc.outputs.length; i++) {
-          chanMap.set(origProc.outputs[i].name, s.outputs[i]);
-        }
-        let idx = 0;
-        for (const c of chanSet) chanMap.set(c, `%uf${seq}_${idx++}`);
-        for (const b of barSet) barMap.set(b, `%ufb${seq}_${idx++}`);
-        for (const t of tokSet) tokMap.set(t, `%uft${seq}_${idx++}`);
-        const inlined = renameStmtRefs(cloneAst(origProc.body), chanMap, barMap, tokMap);
-        out.push(...inlined);
-        count += 1;
-        continue;
-      }
-      if (s.op === "switch") {
-        const arms = s.arms.map((a) => {
-          const r = substituteSelfCalls(a.body, origProc);
-          count += r.count;
-          return { ...a, body: r.stmts };
-        });
-        let defaultBody = null;
-        if (s.defaultBody) {
-          const r = substituteSelfCalls(s.defaultBody, origProc);
-          count += r.count;
-          defaultBody = r.stmts;
-        }
-        out.push({ ...s, arms, defaultBody });
-      } else if (s.op === "spec") {
-        const branches = s.branches.map((br) => {
-          const r = substituteSelfCalls(br.body, origProc);
-          count += r.count;
-          return { ...br, body: r.stmts };
-        });
-        out.push({ ...s, branches });
-      } else {
-        out.push(s);
-      }
-    }
-    return { stmts: out, count };
-  };
+  const substituteSelfCalls = (stmts, origProc) => stmts.flatMap((s) => {
+    if (isUnfoldable(s, origProc.name)) return instantiateCall(origProc, s, "uf", seqBox);
+    return mapChildBodies(s, (body) => substituteSelfCalls(body, origProc));
+  });
 
   for (let pIdx = 0; pIdx < (cur.procs || []).length; pIdx++) {
     const proc = cur.procs[pIdx];
@@ -5147,14 +4532,12 @@ export function unfoldShortBitRecProcs(
     let roundsDone = 0;
 
     for (let round = 0; round < targetRounds; round++) {
-      const uCalls = countUnfoldableSelfCalls(curProc.body, origProc.name);
+      const uCalls = countStmts(curProc.body, (s) => isUnfoldable(s, origProc.name));
       if (uCalls === 0 || uCalls > maxUnfoldCallsPerRound) break;
       const curStmts = countStmts(curProc.body);
       if (curStmts + uCalls * (baseStmts - 1) > maxProcStmts) break;
 
-      const sub = substituteSelfCalls(curProc.body, origProc);
-      if (sub.count === 0) break;
-      curProc = { ...curProc, body: sub.stmts };
+      curProc = { ...curProc, body: substituteSelfCalls(curProc.body, origProc) };
       cur.procs[pIdx] = curProc;
 
       // Immediately deforest this proc so exposed mux->demux / known-tag switches collapse
@@ -5165,7 +4548,7 @@ export function unfoldShortBitRecProcs(
 
       roundsDone += 1;
       unfoldRounds += 1;
-      unfoldedCalls += sub.count;
+      unfoldedCalls += uCalls;
     }
 
     if (roundsDone > 0) {
