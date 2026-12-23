@@ -48,13 +48,13 @@ export function substituteSchemaExpr(expr, env) {
       return S.ref(expr.name, (expr.args || []).map((a) => substituteSchemaExpr(a, env)));
     }
     case "product":
-      return S.product(expr.fields.map((f) => ({ label: f.label, schema: substituteSchemaExpr(f.schema, env) })));
     case "open_product":
-      return S.openProduct(expr.fields.map((f) => ({ label: f.label, schema: substituteSchemaExpr(f.schema, env) })));
     case "union":
-      return S.union(expr.fields.map((f) => ({ label: f.label, schema: substituteSchemaExpr(f.schema, env) })));
     case "open_union":
-      return S.openUnion(expr.fields.map((f) => ({ label: f.label, schema: substituteSchemaExpr(f.schema, env) })));
+      return {
+        kind: expr.kind,
+        fields: expr.fields.map((f) => ({ label: f.label, schema: substituteSchemaExpr(f.schema, env) }))
+      };
     default:
       throw new Error(`Unknown schema expr kind: ${expr.kind}`);
   }
@@ -72,7 +72,7 @@ function exprStructuralKey(expr) {
     case "open_product":
     case "union":
     case "open_union": {
-      const sorted = [...expr.fields].sort((a, b) => compareLabels(a.label, b.label));
+      const sorted = [...expr.fields].sort(byLabel);
       return `${expr.kind}(${sorted.map((f) => `${JSON.stringify(f.label)}:${exprStructuralKey(f.schema)}`).join(",")})`;
     }
     default:
@@ -80,64 +80,56 @@ function exprStructuralKey(expr) {
   }
 }
 
+const byLabel = (a, b) => compareLabels(a.label, b.label);
+
+const toDeclMap = (schemaDecls) =>
+  (schemaDecls instanceof Map ? schemaDecls : new Map((schemaDecls || []).map((d) => [d.name, d])));
+
+/** Bindings of the parameters of `decl` for the arguments of the reference `ref`. */
+function bindSchemaArgs(decl, ref) {
+  const params = decl.params || [];
+  const args = ref.args || [];
+  if (args.length !== params.length) {
+    throw new KTVMSchemaError(`Schema '${ref.name}' expects ${params.length} args, got ${args.length}`);
+  }
+  return new Map(params.map((param, i) => [param, args[i]]));
+}
+
 /**
  * Compile a closed (or open, if allowOpen=true) kTVM schema expression against
  * a map of schema declarations into a canonical k-wire property-list graph.
  */
 export function compileSchemaExprToPlist(expr, schemaDecls, { paramBindings = new Map(), allowOpen = false } = {}) {
-  const declMap = schemaDecls instanceof Map
-    ? schemaDecls
-    : new Map((schemaDecls || []).map((d) => [d.name, d]));
-
+  const declMap = toDeclMap(schemaDecls);
   const nodes = [];
   const memo = new Map();
 
   function visit(curExpr, env, expandingRefs = new Set()) {
     const resolved = substituteSchemaExpr(curExpr, env);
-    if (resolved.kind === "ref") {
-      const decl = declMap.get(resolved.name);
-      if (!decl) {
-        if (allowOpen) {
-          const id = nodes.length;
-          nodes.push(["any", []]);
-          return id;
-        }
-        throw new KTVMSchemaError(`Unresolved schema reference '${resolved.name}'`);
-      }
-      const args = resolved.args || [];
-      if (args.length !== (decl.params || []).length) {
-        throw new KTVMSchemaError(
-          `Schema '${resolved.name}' expects ${(decl.params || []).length} args, got ${args.length}`
-        );
-      }
-      const key = `${resolved.name}[${args.map(exprStructuralKey).join(",")}]`;
-      if (memo.has(key)) return memo.get(key);
-      if (expandingRefs.has(key)) {
-        throw new KTVMSchemaError(`Unguarded direct schema cycle on '${resolved.name}'`);
-      }
-      const nextEnv = new Map();
-      for (let i = 0; i < args.length; i++) {
-        nextEnv.set(decl.params[i], args[i]);
-      }
-      const nextExpanding = new Set(expandingRefs);
-      nextExpanding.add(key);
-
-      // Peek body kind; reserve node slot BEFORE descending into edges to tie recursive knots.
-      const body = substituteSchemaExpr(decl.expr, nextEnv);
-      if (body.kind === "ref") {
-        const id = visit(body, nextEnv, nextExpanding);
-        memo.set(key, id);
-        return id;
-      }
-      const id = nodes.length;
-      memo.set(key, id);
-      nodes.push(null);
-      nodes[id] = buildComposite(body, nextEnv);
-      return id;
+    if (resolved.kind !== "ref") return addNode(resolved, env);
+    const decl = declMap.get(resolved.name);
+    if (!decl) {
+      if (allowOpen) return nodes.push(["any", []]) - 1;
+      throw new KTVMSchemaError(`Unresolved schema reference '${resolved.name}'`);
+    }
+    const nextEnv = bindSchemaArgs(decl, resolved);
+    const key = `${resolved.name}[${(resolved.args || []).map(exprStructuralKey).join(",")}]`;
+    if (memo.has(key)) return memo.get(key);
+    if (expandingRefs.has(key)) {
+      throw new KTVMSchemaError(`Unguarded direct schema cycle on '${resolved.name}'`);
     }
 
-    const id = nodes.length;
-    nodes.push(null);
+    const body = substituteSchemaExpr(decl.expr, nextEnv);
+    if (body.kind !== "ref") return addNode(body, nextEnv, key);
+    const id = visit(body, nextEnv, new Set([...expandingRefs, key]));
+    memo.set(key, id);
+    return id;
+  }
+
+  /** Reserve the node BEFORE descending into its edges, to tie recursive knots. */
+  function addNode(resolved, env, key = null) {
+    const id = nodes.push(null) - 1;
+    if (key !== null) memo.set(key, id);
     nodes[id] = buildComposite(resolved, env);
     return id;
   }
@@ -149,22 +141,16 @@ export function compileSchemaExprToPlist(expr, schemaDecls, { paramBindings = ne
       case "any":
         if (!allowOpen) throw new KTVMSchemaError("Schema 'any' is not allowed in concrete mono kTVM");
         return ["any", []];
-      case "product":
-      case "union": {
-        const kind = resolved.kind === "product" ? "closed-product" : "closed-union";
-        const sorted = [...resolved.fields].sort((a, b) => compareLabels(a.label, b.label));
-        const edges = sorted.map((f) => [f.label, visit(f.schema, env)]);
-        return [kind, edges];
-      }
       case "open_product":
-      case "open_union": {
+      case "open_union":
         if (!allowOpen) {
           throw new KTVMSchemaError(`Open schema '${resolved.kind}' is not allowed in concrete mono kTVM`);
         }
-        const kind = resolved.kind === "open_product" ? "open-product" : "open-union";
-        const sorted = [...resolved.fields].sort((a, b) => compareLabels(a.label, b.label));
-        const edges = sorted.map((f) => [f.label, visit(f.schema, env)]);
-        return [kind, edges];
+      // falls through
+      case "product":
+      case "union": {
+        const kind = resolved.kind.startsWith("open_") ? resolved.kind.replace("_", "-") : `closed-${resolved.kind}`;
+        return [kind, [...resolved.fields].sort(byLabel).map((f) => [f.label, visit(f.schema, env)])];
       }
       default:
         throw new KTVMSchemaError(`Unsupported schema kind '${resolved.kind}'`);
@@ -206,6 +192,41 @@ export function subPlist(plist, rootId = 0) {
   return canonicalizePlistOrder(plist, rootId);
 }
 
+/** Number the items `0..n-1` by signature, in the order in which the signatures first occur. */
+function classify(n, signatureOf) {
+  const classOf = new Map();
+  const cls = new Int32Array(n);
+  for (let i = 0; i < n; i++) {
+    const signature = signatureOf(i);
+    let known = classOf.get(signature);
+    if (known === undefined) {
+      known = classOf.size;
+      classOf.set(signature, known);
+    }
+    cls[i] = known;
+  }
+  return { cls, count: classOf.size };
+}
+
+/**
+ * Split the items `0..n-1` into classes by `initialSignature(i)`, then by `signature(i, cls)` until
+ * nothing changes. Returns the class of each item and the first item of each class.
+ */
+function refineClasses(n, initialSignature, signature) {
+  let current = classify(n, initialSignature);
+  let count;
+  do {
+    const { cls } = current;
+    count = current.count;
+    current = classify(n, (i) => `${cls[i]}:${signature(i, cls)}`);
+  } while (current.count !== count);
+  const firstOf = [];
+  current.cls.forEach((c, i) => {
+    firstOf[c] ??= i;
+  });
+  return { cls: current.cls, firstOf };
+}
+
 /**
  * Compute the Moore minimal bisimulation quotient of a property-list graph
  * rooted at `rootId`, returning both the minimized plist and a unique canonical
@@ -213,53 +234,13 @@ export function subPlist(plist, rootId = 0) {
  */
 export function mooreMinimize(plist, rootId = 0) {
   const sub = canonicalizePlistOrder(plist, rootId);
-  const n = sub.length;
-
-  // Initial partition by (kind, ordered label list)
-  let cls = new Int32Array(n);
-  const initSigs = new Map();
-  let numClasses = 0;
-  for (let i = 0; i < n; i++) {
-    const [kind, edges] = sub[i];
-    const sig = `${kind}|${edges.map(([l]) => JSON.stringify(l)).join(",")}`;
-    let c = initSigs.get(sig);
-    if (c === undefined) {
-      c = numClasses++;
-      initSigs.set(sig, c);
-    }
-    cls[i] = c;
-  }
-
-  // Refine partition to fixed point
-  while (true) {
-    const nextCls = new Int32Array(n);
-    const sigMap = new Map();
-    let nextNum = 0;
-    for (let i = 0; i < n; i++) {
-      const edges = sub[i][1];
-      const sig = `${cls[i]}:${edges.map(([, t]) => cls[t]).join(",")}`;
-      let c = sigMap.get(sig);
-      if (c === undefined) {
-        c = nextNum++;
-        sigMap.set(sig, c);
-      }
-      nextCls[i] = c;
-    }
-    cls = nextCls;
-    if (nextNum === numClasses) break;
-    numClasses = nextNum;
-  }
-
+  const { cls, firstOf } = refineClasses(
+    sub.length,
+    (i) => `${sub[i][0]}|${sub[i][1].map(([l]) => JSON.stringify(l)).join(",")}`,
+    (i, classes) => sub[i][1].reduce((text, [, t]) => `${text},${classes[t]}`, "")
+  );
   // Build representative graph over classes and re-order canonically from root's class
-  const repOfClass = new Int32Array(numClasses).fill(-1);
-  for (let i = 0; i < n; i++) {
-    if (repOfClass[cls[i]] === -1) repOfClass[cls[i]] = i;
-  }
-  const quotient = [];
-  for (let c = 0; c < numClasses; c++) {
-    const [kind, edges] = sub[repOfClass[c]];
-    quotient.push([kind, edges.map(([l, t]) => [l, cls[t]])]);
-  }
+  const quotient = firstOf.map((i) => [sub[i][0], sub[i][1].map(([l, t]) => [l, cls[t]])]);
   const canonical = canonicalizePlistOrder(quotient, cls[0]);
   return { plist: canonical, key: JSON.stringify(canonical) };
 }
@@ -373,25 +354,26 @@ export function nodeListComplete(plist, nodes = [0]) {
   return normalizeNodeList(plist, nodes).length === 0;
 }
 
+/** Normalize `nodes` and look up the edges of the `closed-union` at its head, or the `reason` it has none. */
+function headUnion(plist, nodes) {
+  const norm = normalizeNodeList(plist, nodes);
+  if (norm.length === 0) return { reason: "node list is already complete (empty)" };
+  const headNodeId = norm[0];
+  const node = plist[headNodeId];
+  if (!node || node[0] !== "closed-union") {
+    return { reason: `expected closed-union at node ${headNodeId}, got '${node ? node[0] : "missing"}'` };
+  }
+  return { norm, headNodeId, edges: node[1] };
+}
+
 /**
  * Advance a residual node list across one union tag ordinal `ordinal`.
  * Normalizes leading products/units before checking the head `closed-union`,
  * and normalizes the resulting suffix node list.
  */
 export function stepNodeListTag(plist, nodes, ordinal) {
-  const norm = normalizeNodeList(plist, nodes);
-  if (norm.length === 0) {
-    return { ok: false, reason: "node list is already complete (empty)" };
-  }
-  const headNodeId = norm[0];
-  const node = plist[headNodeId];
-  if (!node || node[0] !== "closed-union") {
-    return {
-      ok: false,
-      reason: `expected closed-union at node ${headNodeId}, got '${node ? node[0] : "missing"}'`
-    };
-  }
-  const edges = node[1];
+  const { reason, norm, headNodeId, edges } = headUnion(plist, nodes);
+  if (reason) return { ok: false, reason };
   if (edges.length === 0) {
     return { ok: false, reason: `empty closed-union at node ${headNodeId}` };
   }
@@ -419,19 +401,9 @@ export function stepNodeListTag(plist, nodes, ordinal) {
  * Advance a residual node list across one union tag identified by its `label`.
  */
 export function stepNodeListLabel(plist, nodes, label) {
-  const norm = normalizeNodeList(plist, nodes);
-  if (norm.length === 0) {
-    return { ok: false, reason: "node list is already complete (empty)" };
-  }
-  const headNodeId = norm[0];
-  const node = plist[headNodeId];
-  if (!node || node[0] !== "closed-union") {
-    return {
-      ok: false,
-      reason: `expected closed-union at node ${headNodeId}, got '${node ? node[0] : "missing"}'`
-    };
-  }
-  const ordinal = node[1].findIndex(([l]) => l === label);
+  const { reason, norm, headNodeId, edges } = headUnion(plist, nodes);
+  if (reason) return { ok: false, reason };
+  const ordinal = edges.findIndex(([l]) => l === label);
   if (ordinal < 0) {
     return { ok: false, reason: `unknown union tag '${label}' at node ${headNodeId}` };
   }
@@ -444,26 +416,10 @@ const WIRE_LANG_KEY_CACHE = new WeakMap();
 const MAX_GNF_FLAT_LEN = 65536;
 const MAX_GNF_FACTOR_ITERS = 1024;
 
-function substGnfSeq(seq, targetId, replacement) {
-  if (seq === null) return null;
-  let found = false;
-  for (let i = 0; i < seq.length; i++) {
-    if (seq[i] === targetId) {
-      found = true;
-      break;
-    }
-  }
-  if (!found) return seq;
-  const out = [];
-  for (let i = 0; i < seq.length; i++) {
-    if (seq[i] === targetId) {
-      for (let j = 0; j < replacement.length; j++) out.push(replacement[j]);
-    } else {
-      out.push(seq[i]);
-    }
-  }
-  return out;
-}
+// A grammar is `{ root, nodes }`: `root` is a sequence of node ids, and each node `{ b0, b1 }` holds the
+// sequences that follow a 0 and a 1 bit, or null for a bit that cannot come.
+
+const mapNode = ({ b0, b1 }, mapSeq) => ({ b0: b0 && mapSeq(b0), b1: b1 && mapSeq(b1) });
 
 function canonicalizeGnfDfs(rootSeq, nodes) {
   const idMap = new Map();
@@ -473,73 +429,61 @@ function canonicalizeGnfDfs(rootSeq, nodes) {
     if (idMap.has(oldId)) return idMap.get(oldId);
     const newId = outNodes.length;
     idMap.set(oldId, newId);
-    const slot = { b0: null, b1: null };
-    outNodes.push(slot);
-    const cur = nodes[oldId];
-    slot.b0 = cur.b0 === null ? null : cur.b0.map(visit);
-    slot.b1 = cur.b1 === null ? null : cur.b1.map(visit);
+    outNodes.push(null);
+    outNodes[newId] = mapNode(nodes[oldId], (seq) => seq.map(visit));
     return newId;
   }
 
-  const outRoot = rootSeq.map(visit);
-  return { root: outRoot, nodes: outNodes };
+  return { root: rootSeq.map(visit), nodes: outNodes };
 }
 
 function gcAndMinimizeGnf(rootSeq, nodes) {
   const reach = canonicalizeGnfDfs(rootSeq, nodes);
-  const rNodes = reach.nodes;
-  const n = rNodes.length;
-  if (n === 0) return reach;
+  const signature = (i, seqKey) => {
+    const { b0, b1 } = reach.nodes[i];
+    return `${b0 === null ? "X" : seqKey(b0)}|${b1 === null ? "X" : seqKey(b1)}`;
+  };
+  const { cls, firstOf } = refineClasses(
+    reach.nodes.length,
+    (i) => signature(i, (seq) => seq.length),
+    (i, classes) => signature(i, (seq) => seq.map((t) => classes[t]).join(","))
+  );
+  const toClasses = (seq) => seq.map((t) => cls[t]);
+  return canonicalizeGnfDfs(toClasses(reach.root), firstOf.map((i) => mapNode(reach.nodes[i], toClasses)));
+}
 
-  let cls = new Int32Array(n);
-  const initSigs = new Map();
-  let numClasses = 0;
-  for (let i = 0; i < n; i++) {
-    const { b0, b1 } = rNodes[i];
-    const sig = `${b0 === null ? "X" : b0.length}|${b1 === null ? "X" : b1.length}`;
-    let c = initSigs.get(sig);
-    if (c === undefined) {
-      c = numClasses++;
-      initSigs.set(sig, c);
-    }
-    cls[i] = c;
-  }
+/**
+ * Factor node `id` of a grammar with one of the prime right-suffix rules. Returns a new node, which gets
+ * the id `newId`, and the sequence that replaces every use of `id`, or null when no rule applies.
+ */
+function factorGnfNode({ nodes }, id) {
+  const { b0, b1 } = nodes[id];
+  const newId = nodes.length;
 
-  while (true) {
-    const nextCls = new Int32Array(n);
-    const sigMap = new Map();
-    let nextNum = 0;
-    for (let i = 0; i < n; i++) {
-      const { b0, b1 } = rNodes[i];
-      const s0 = b0 === null ? "X" : b0.map((t) => cls[t]).join(",");
-      const s1 = b1 === null ? "X" : b1.map((t) => cls[t]).join(",");
-      const sig = `${cls[i]}|${s0}|${s1}`;
-      let c = sigMap.get(sig);
-      if (c === undefined) {
-        c = nextNum++;
-        sigMap.set(sig, c);
-      }
-      nextCls[i] = c;
-    }
-    cls = nextCls;
-    if (nextNum === numClasses) break;
-    numClasses = nextNum;
+  // R1: Single-branch peel (0·α => P_0·α, 1·α => P_1·α)
+  if (b0 === null || b1 === null) {
+    const rest = b0 ?? b1;
+    return rest?.length > 0 ? { node: { b0: b0 && [], b1: b1 && [] }, replacement: [newId, ...rest] } : null;
   }
+  if (b0.length === 0 || b1.length === 0) return null;
 
-  const repOfClass = new Int32Array(numClasses).fill(-1);
-  for (let i = 0; i < n; i++) {
-    if (repOfClass[cls[i]] === -1) repOfClass[cls[i]] = i;
-  }
-  const quotient = [];
-  for (let c = 0; c < numClasses; c++) {
-    const { b0, b1 } = rNodes[repOfClass[c]];
-    quotient.push({
-      b0: b0 === null ? null : b0.map((t) => cls[t]),
-      b1: b1 === null ? null : b1.map((t) => cls[t])
-    });
-  }
-  const mappedRoot = reach.root.map((t) => cls[t]);
-  return canonicalizeGnfDfs(mappedRoot, quotient);
+  // R2: Common right suffix (0·β0·S ∪ 1·β1·S => A'·S)
+  // R3: Self-recursive common right suffix (0·β0·A ∪ 1·β1·S => A'·S)
+  const last0 = b0.at(-1);
+  const last1 = b1.at(-1);
+  const suffixId = last0 === id ? last1 : last0;
+  if (suffixId === id || (last0 !== last1 && last0 !== id && last1 !== id)) return null;
+  const replacement = [newId, suffixId];
+  const dropSuffix = (seq) => {
+    const head = substGnfSeq(seq.slice(0, -1), id, replacement);
+    return seq.at(-1) === id ? [...head, newId] : head;
+  };
+  return { node: mapNode(nodes[id], dropSuffix), replacement };
+}
+
+function substGnfSeq(seq, targetId, replacement) {
+  if (!seq.includes(targetId)) return seq;
+  return seq.flatMap((t) => (t === targetId ? replacement : t));
 }
 
 /**
@@ -558,11 +502,9 @@ export function wireLanguageKey(plist, nodes = [0]) {
   if (!isClosedPlist(plist)) {
     throw new KTVMSchemaError("wireLanguageKey requires a closed property-list schema");
   }
-  const isSingleId = typeof nodes === "number";
-  if (isSingleId) {
-    let byRoot = WIRE_LANG_KEY_CACHE.get(plist);
-    if (byRoot && byRoot.has(nodes)) return byRoot.get(nodes);
-  }
+  if (!WIRE_LANG_KEY_CACHE.has(plist)) WIRE_LANG_KEY_CACHE.set(plist, new Map());
+  const keyByRoot = WIRE_LANG_KEY_CACHE.get(plist);
+  if (keyByRoot.has(nodes)) return keyByRoot.get(nodes);
 
   const initList = coerceNodeList(nodes);
   for (const id of initList) {
@@ -572,14 +514,7 @@ export function wireLanguageKey(plist, nodes = [0]) {
   }
 
   const key = computeWireLanguageKey(plist, initList);
-  if (isSingleId) {
-    let byRoot = WIRE_LANG_KEY_CACHE.get(plist);
-    if (!byRoot) {
-      byRoot = new Map();
-      WIRE_LANG_KEY_CACHE.set(plist, byRoot);
-    }
-    byRoot.set(nodes, key);
-  }
+  if (typeof nodes === "number") keyByRoot.set(nodes, key);
   return key;
 }
 
@@ -628,226 +563,80 @@ function computeWireLanguageKey(plist, initList) {
     }
   }
 
-  const totalRaw = raw.length;
-
-  // 2. Least fixed point for productive nodes (L(v) ≠ ∅).
-  const productive = new Uint8Array(totalRaw);
-  let changed = true;
-  while (changed) {
-    changed = false;
-    for (let i = 0; i < totalRaw; i++) {
-      if (productive[i]) continue;
-      const node = raw[i];
-      if (node.kind === "PROD") {
-        let allProd = true;
-        for (const c of node.children) {
-          if (!productive[c]) {
-            allProd = false;
-            break;
-          }
-        }
-        if (allProd) {
-          productive[i] = 1;
-          changed = true;
-        }
-      } else if (node.kind === "BIN") {
-        if (productive[node.left] || productive[node.right]) {
-          productive[i] = 1;
-          changed = true;
-        }
+  /** Least set of nodes that `holds(node, set)` accepts, as a mask. */
+  const leastFixpoint = (holds) => {
+    const set = new Uint8Array(raw.length);
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (let i = 0; i < raw.length; i++) {
+        if (set[i] || !holds(raw[i], set)) continue;
+        set[i] = 1;
+        changed = true;
       }
     }
-  }
+    return set;
+  };
 
-  for (const id of initList) {
-    if (!productive[id]) return "EMPTY";
-  }
+  // 2. Least fixed point for productive nodes (L(v) ≠ ∅).
+  const productive = leastFixpoint((node, set) =>
+    (node.kind === "PROD" ? node.children.every((c) => set[c]) : node.kind === "BIN" && (set[node.left] || set[node.right]))
+  );
+  if (!initList.every((id) => productive[id])) return "EMPTY";
 
   // 3. Least fixed point for unit-only nodes (L(v) = {ε}).
   //    Because closed k-wire languages are prefix-free, ε ∈ L(v) <=> L(v) = {ε}.
-  const isEps = new Uint8Array(totalRaw);
-  changed = true;
-  while (changed) {
-    changed = false;
-    for (let i = 0; i < totalRaw; i++) {
-      if (isEps[i]) continue;
-      const node = raw[i];
-      if (node.kind === "PROD") {
-        let allEps = true;
-        for (const c of node.children) {
-          if (!isEps[c]) {
-            allEps = false;
-            break;
-          }
-        }
-        if (allEps) {
-          isEps[i] = 1;
-          changed = true;
-        }
-      }
-    }
-  }
+  const isEps = leastFixpoint((node, set) => node.kind === "PROD" && node.children.every((c) => set[c]));
 
   // 4. Flatten productive PROD nodes into Greibach Normal Form (GNF) lists of
   //    BIN nonterminals. Every productive PROD has strictly decreasing
   //    productivity rank to its children, so flattening is acyclic.
-  const rawToBin = new Map();
-  const binRawIds = [];
+  const binIds = new Map(); // raw id of each BIN nonterminal in use -> its index in `binNodes`
   const flatMemo = new Map();
 
-  function getBinId(rawId) {
-    let bid = rawToBin.get(rawId);
-    if (bid === undefined) {
-      bid = binRawIds.length;
-      rawToBin.set(rawId, bid);
-      binRawIds.push(rawId);
-    }
-    return bid;
-  }
-
+  /** The BIN nonterminals that `rawId` stands for, or null when it is not productive. */
   function flattenToBins(rawId) {
     if (!productive[rawId]) return null;
     if (isEps[rawId]) return [];
     if (flatMemo.has(rawId)) return flatMemo.get(rawId);
     const node = raw[rawId];
+    let out = [];
     if (node.kind === "BIN") {
-      const res = [getBinId(rawId)];
-      flatMemo.set(rawId, res);
-      return res;
-    }
-    // Productive non-eps PROD
-    const out = [];
-    for (const c of node.children) {
-      const part = flattenToBins(c);
-      if (part === null) {
-        flatMemo.set(rawId, null);
-        return null;
+      if (!binIds.has(rawId)) binIds.set(rawId, binIds.size);
+      out = [binIds.get(rawId)];
+    } else {
+      for (const child of node.children) {
+        const part = flattenToBins(child);
+        if (out.length + part.length > MAX_GNF_FLAT_LEN) {
+          throw new KTVMSchemaError("Schema product expansion exceeded wireLanguageKey limit");
+        }
+        for (const bin of part) out.push(bin);
       }
-      if (out.length + part.length > MAX_GNF_FLAT_LEN) {
-        throw new KTVMSchemaError("Schema product expansion exceeded wireLanguageKey limit");
-      }
-      for (let i = 0; i < part.length; i++) out.push(part[i]);
     }
     flatMemo.set(rawId, out);
     return out;
   }
 
-  const rootSeq = [];
-  for (const id of initList) {
-    const part = flattenToBins(id);
-    if (part === null) return "EMPTY";
-    for (let i = 0; i < part.length; i++) rootSeq.push(part[i]);
-  }
+  const rootSeq = initList.flatMap((id) => flattenToBins(id));
   if (rootSeq.length === 0) return "EPS";
 
   const binNodes = [];
-  for (let bid = 0; bid < binRawIds.length; bid++) {
-    const node = raw[binRawIds[bid]];
-    const b0 = flattenToBins(node.left);
-    const b1 = flattenToBins(node.right);
-    binNodes.push({ b0, b1 });
+  // `binIds` grows while the children are flattened
+  for (const rawId of binIds.keys()) {
+    binNodes.push({ b0: flattenToBins(raw[rawId].left), b1: flattenToBins(raw[rawId].right) });
   }
 
   // 5. Iterate Moore minimization + sound prime right-suffix factoring (R1/R2/R3).
   //    Each rewrite strictly decreases the norm multiset of active nonterminals.
   let gnf = gcAndMinimizeGnf(rootSeq, binNodes);
   for (let iter = 0; iter < MAX_GNF_FACTOR_ITERS; iter++) {
-    let rewrote = false;
-    const count = gnf.nodes.length;
-    for (let id = 0; id < count; id++) {
-      const { b0, b1 } = gnf.nodes[id];
-
-      // R1: Single-branch peel (0·α => P_0·α, 1·α => P_1·α)
-      if (b0 !== null && b0.length > 0 && b1 === null) {
-        const p0Id = gnf.nodes.length;
-        gnf.nodes.push({ b0: [], b1: null });
-        const rep = [p0Id, ...b0];
-        gnf.root = substGnfSeq(gnf.root, id, rep);
-        for (let j = 0; j < p0Id; j++) {
-          if (j === id) continue;
-          gnf.nodes[j].b0 = substGnfSeq(gnf.nodes[j].b0, id, rep);
-          gnf.nodes[j].b1 = substGnfSeq(gnf.nodes[j].b1, id, rep);
-        }
-        gnf = gcAndMinimizeGnf(gnf.root, gnf.nodes);
-        rewrote = true;
-        break;
-      }
-      if (b1 !== null && b1.length > 0 && b0 === null) {
-        const p1Id = gnf.nodes.length;
-        gnf.nodes.push({ b0: null, b1: [] });
-        const rep = [p1Id, ...b1];
-        gnf.root = substGnfSeq(gnf.root, id, rep);
-        for (let j = 0; j < p1Id; j++) {
-          if (j === id) continue;
-          gnf.nodes[j].b0 = substGnfSeq(gnf.nodes[j].b0, id, rep);
-          gnf.nodes[j].b1 = substGnfSeq(gnf.nodes[j].b1, id, rep);
-        }
-        gnf = gcAndMinimizeGnf(gnf.root, gnf.nodes);
-        rewrote = true;
-        break;
-      }
-
-      if (b0 !== null && b1 !== null && b0.length > 0 && b1.length > 0) {
-        const last0 = b0[b0.length - 1];
-        const last1 = b1[b1.length - 1];
-
-        // R2: Common right suffix (0·β0·S ∪ 1·β1·S => A'·S)
-        if (last0 === last1 && last0 !== id) {
-          const suffixId = last0;
-          const newId = gnf.nodes.length;
-          const rep = [newId, suffixId];
-          const newB0 = substGnfSeq(b0.slice(0, -1), id, rep);
-          const newB1 = substGnfSeq(b1.slice(0, -1), id, rep);
-          gnf.nodes.push({ b0: newB0, b1: newB1 });
-          gnf.root = substGnfSeq(gnf.root, id, rep);
-          for (let j = 0; j < newId; j++) {
-            if (j === id) continue;
-            gnf.nodes[j].b0 = substGnfSeq(gnf.nodes[j].b0, id, rep);
-            gnf.nodes[j].b1 = substGnfSeq(gnf.nodes[j].b1, id, rep);
-          }
-          gnf = gcAndMinimizeGnf(gnf.root, gnf.nodes);
-          rewrote = true;
-          break;
-        }
-
-        // R3: Self-recursive common right suffix (0·β0·A ∪ 1·β1·S => A'·S)
-        if (last0 === id && last1 !== id) {
-          const suffixId = last1;
-          const newId = gnf.nodes.length;
-          const rep = [newId, suffixId];
-          const newB0 = [...substGnfSeq(b0.slice(0, -1), id, rep), newId];
-          const newB1 = substGnfSeq(b1.slice(0, -1), id, rep);
-          gnf.nodes.push({ b0: newB0, b1: newB1 });
-          gnf.root = substGnfSeq(gnf.root, id, rep);
-          for (let j = 0; j < newId; j++) {
-            if (j === id) continue;
-            gnf.nodes[j].b0 = substGnfSeq(gnf.nodes[j].b0, id, rep);
-            gnf.nodes[j].b1 = substGnfSeq(gnf.nodes[j].b1, id, rep);
-          }
-          gnf = gcAndMinimizeGnf(gnf.root, gnf.nodes);
-          rewrote = true;
-          break;
-        }
-        if (last1 === id && last0 !== id) {
-          const suffixId = last0;
-          const newId = gnf.nodes.length;
-          const rep = [newId, suffixId];
-          const newB0 = substGnfSeq(b0.slice(0, -1), id, rep);
-          const newB1 = [...substGnfSeq(b1.slice(0, -1), id, rep), newId];
-          gnf.nodes.push({ b0: newB0, b1: newB1 });
-          gnf.root = substGnfSeq(gnf.root, id, rep);
-          for (let j = 0; j < newId; j++) {
-            if (j === id) continue;
-            gnf.nodes[j].b0 = substGnfSeq(gnf.nodes[j].b0, id, rep);
-            gnf.nodes[j].b1 = substGnfSeq(gnf.nodes[j].b1, id, rep);
-          }
-          gnf = gcAndMinimizeGnf(gnf.root, gnf.nodes);
-          rewrote = true;
-          break;
-        }
-      }
-    }
-    if (!rewrote) break;
+    let factored = null;
+    let id = -1;
+    while (!factored && ++id < gnf.nodes.length) factored = factorGnfNode(gnf, id);
+    if (!factored) break;
+    const replaceUses = (seq) => substGnfSeq(seq, id, factored.replacement);
+    const nodes = gnf.nodes.map((node, j) => (j === id ? node : mapNode(node, replaceUses)));
+    gnf = gcAndMinimizeGnf(replaceUses(gnf.root), [...nodes, factored.node]);
   }
 
   return JSON.stringify({
@@ -882,31 +671,23 @@ export function isUnitSchema(plist, nodeId = 0) {
   return node[0] === "closed-product" && node[1].length === 0;
 }
 
-export function unionTagInfo(plist, nodeId, label) {
+function unionEdges(plist, nodeId) {
   const node = plist[nodeId];
-  if (!node || (node[0] !== "closed-union" && node[0] !== "open-union")) return null;
-  const edges = node[1];
+  return node && (node[0] === "closed-union" || node[0] === "open-union") ? node[1] : [];
+}
+
+export function unionTagInfo(plist, nodeId, label) {
+  const edges = unionEdges(plist, nodeId);
   const ordinal = edges.findIndex(([l]) => l === label);
   if (ordinal < 0) return null;
-  return {
-    ordinal,
-    width: choiceWidth(edges.length),
-    targetId: edges[ordinal][1],
-    tagCount: edges.length
-  };
+  return { ordinal, width: choiceWidth(edges.length), targetId: edges[ordinal][1], tagCount: edges.length };
 }
 
 export function unionOrdinalInfo(plist, nodeId, ordinal) {
-  const node = plist[nodeId];
-  if (!node || (node[0] !== "closed-union" && node[0] !== "open-union")) return null;
-  const edges = node[1];
+  const edges = unionEdges(plist, nodeId);
   if (ordinal < 0 || ordinal >= edges.length) return null;
-  return {
-    label: edges[ordinal][0],
-    targetId: edges[ordinal][1],
-    width: choiceWidth(edges.length),
-    tagCount: edges.length
-  };
+  const [label, targetId] = edges[ordinal];
+  return { label, targetId, width: choiceWidth(edges.length), tagCount: edges.length };
 }
 
 export function productFields(plist, nodeId = 0) {
@@ -916,11 +697,20 @@ export function productFields(plist, nodeId = 0) {
 }
 
 export function productFieldInfo(plist, nodeId, label) {
-  const fields = productFields(plist, nodeId);
-  if (!fields) return null;
-  const idx = fields.findIndex((f) => f.label === label);
-  if (idx < 0) return null;
-  return { index: idx, label, targetId: fields[idx].targetId, fields };
+  const fields = productFields(plist, nodeId) || [];
+  const index = fields.findIndex((f) => f.label === label);
+  return index < 0 ? null : { index, label, targetId: fields[index].targetId, fields };
+}
+
+/** Schema expression for a property-list node of `kind`. */
+export function schemaExprOfKind(kind, fields) {
+  switch (kind) {
+    case "closed-product": return fields.length === 0 ? S.unit() : S.product(fields);
+    case "open-product": return S.openProduct(fields);
+    case "closed-union": return S.union(fields);
+    case "open-union": return S.openUnion(fields);
+    default: return S.any();
+  }
 }
 
 /**
@@ -945,35 +735,22 @@ export function plistToSchemaAst(plist, namePrefix = "$S") {
   }
   mark(0);
 
-  const decls = [];
   const nameOf = new Map();
-  let seq = 0;
   for (let i = 0; i < min.length; i++) {
-    const [kind, edges] = min[i];
-    if (kind === "closed-product" && edges.length === 0) continue; // inline `unit`
+    if (isUnitSchema(min, i)) continue; // inline `unit`
     if (isCycleTarget[i] || inDegree[i] > 1 || i === 0) {
-      nameOf.set(i, seq === 0 ? namePrefix : `${namePrefix}_${seq}`);
-      seq++;
+      nameOf.set(i, nameOf.size === 0 ? namePrefix : `${namePrefix}_${nameOf.size}`);
     }
   }
 
-  function buildExpr(i, inlineSelf) {
-    const [kind, edges] = min[i];
-    if (kind === "closed-product" && edges.length === 0) return S.unit();
+  function buildExpr(i, inlineSelf = false) {
     if (!inlineSelf && nameOf.has(i)) return S.ref(nameOf.get(i));
-    const fields = edges.map(([label, t]) => ({ label, schema: buildExpr(t, false) }));
-    if (kind === "closed-product") return S.product(fields);
-    if (kind === "closed-union") return S.union(fields);
-    if (kind === "open-product") return S.openProduct(fields);
-    if (kind === "open-union") return S.openUnion(fields);
-    return S.any();
+    const [kind, edges] = min[i];
+    return schemaExprOfKind(kind, edges.map(([label, t]) => ({ label, schema: buildExpr(t) })));
   }
 
-  for (const [nodeId, name] of nameOf.entries()) {
-    decls.push({ name, params: [], expr: buildExpr(nodeId, true) });
-  }
-  const rootExpr = nameOf.has(0) ? S.ref(nameOf.get(0)) : buildExpr(0, true);
-  return { decls, rootExpr, plist: min };
+  const decls = [...nameOf].map(([nodeId, name]) => ({ name, params: [], expr: buildExpr(nodeId, true) }));
+  return { decls, rootExpr: buildExpr(0), plist: min };
 }
 
 /**
@@ -987,9 +764,7 @@ export function unifyContractWithConcrete(contractExpr, schemaDecls, paramNames,
   if (!isClosedPlist(concretePlist)) {
     throw new KTVMSchemaError("Input envelope schema must be a closed concrete k-wire pattern graph");
   }
-  const declMap = schemaDecls instanceof Map
-    ? schemaDecls
-    : new Map((schemaDecls || []).map((d) => [d.name, d]));
+  const declMap = toDeclMap(schemaDecls);
   const paramSet = new Set(paramNames || []);
   const bindings = new Map(); // $X -> minimized concrete subPlist
   const visited = new Set();
@@ -1008,13 +783,8 @@ export function unifyContractWithConcrete(contractExpr, schemaDecls, paramNames,
         // Verify compatibility via K's pattern intersection and Moore equivalence
         try {
           const inter = intersectPropertyListPatterns(prev, candidate);
-          const mPrev = mooreKey(prev, 0);
-          const mCand = mooreKey(candidate, 0);
-          const mInter = mooreKey(inter, 0);
-          if (mPrev !== mCand || mInter !== mPrev) {
-            throw new KTVMSchemaError(
-              `Conflicting bindings for schema parameter '${resolved.name}'`
-            );
+          if (!schemasEquivalent(prev, 0, candidate, 0) || !schemasEquivalent(inter, 0, prev, 0)) {
+            throw new KTVMSchemaError(`Conflicting bindings for schema parameter '${resolved.name}'`);
           }
         } catch (err) {
           if (err instanceof KTVMSchemaError) throw err;
@@ -1045,20 +815,10 @@ export function unifyContractWithConcrete(contractExpr, schemaDecls, paramNames,
       if (!decl) {
         throw new KTVMSchemaError(`Unknown schema '${resolved.name}'`);
       }
-      const args = resolved.args || [];
-      if (args.length !== (decl.params || []).length) {
-        throw new KTVMSchemaError(
-          `Schema '${resolved.name}' expects ${(decl.params || []).length} args, got ${args.length}`
-        );
-      }
+      const nextEnv = bindSchemaArgs(decl, resolved);
       const visitKey = `${exprStructuralKey(resolved)}@${nodeId}`;
       if (visited.has(visitKey)) return;
       visited.add(visitKey);
-
-      const nextEnv = new Map();
-      for (let i = 0; i < args.length; i++) {
-        nextEnv.set(decl.params[i], args[i]);
-      }
       unify(decl.expr, nextEnv, nodeId);
       return;
     }
@@ -1089,7 +849,6 @@ export function unifyContractWithConcrete(contractExpr, schemaDecls, paramNames,
       if (cKind !== "closed-union") {
         throw new KTVMSchemaError(`Expected union schema, got '${cKind}'`);
       }
-      const cMap = new Map(cEdges);
       const contractMap = new Map((resolved.fields || []).map((f) => [f.label, f.schema]));
       if (resolved.kind === "union") {
         // Every tag in input must be accepted by closed union contract; for exact closed-union
@@ -1104,10 +863,8 @@ export function unifyContractWithConcrete(contractExpr, schemaDecls, paramNames,
             `Closed union tag set mismatch: contract expects [${[...contractMap.keys()].join(", ")}], input has [${cEdges.map(([l]) => l).join(", ")}]`
           );
         }
-      } else {
-        // open_union: contract tags present in input must unify; intersection must be non-empty
-        // if contract has tags, at least compatible kinds.
       }
+      // open_union: contract tags present in input must unify; the others are ignored
       for (const [label, targetId] of cEdges) {
         if (contractMap.has(label)) {
           unify(contractMap.get(label), localEnv, targetId);
