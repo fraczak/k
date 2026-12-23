@@ -7,6 +7,7 @@ import { isProduct, isVariant } from "@fraczak/k/Value.mjs";
 import { exportPatternGraph } from "@fraczak/k/codecs/runtime/codec.mjs";
 import { patternToPropertyList } from "@fraczak/k/codecs/runtime/pattern-json.mjs";
 import { specializeKVM } from "@fraczak/k/kvm.mjs";
+import { compileProgramInputToObject } from "./cli.mjs";
 import { compileObjectToLLVM } from "./llvm.mjs";
 import { compileKVMModuleToLLVM } from "./kvm2llvm.mjs";
 
@@ -51,42 +52,39 @@ const patternKindConstants = {
 function emitPattern(name, pattern) {
   if (!Array.isArray(pattern)) throw new Error(`${name} pattern must be a property-list array`);
   const lines = [];
-  for (let nodeIndex = 0; nodeIndex < pattern.length; nodeIndex++) {
-    const node = pattern[nodeIndex];
+  pattern.forEach((node, nodeIndex) => {
     if (!Array.isArray(node) || node.length !== 2) {
       throw new Error(`${name} pattern node ${nodeIndex} is invalid`);
     }
     const [, edges] = node;
     if (!Array.isArray(edges)) throw new Error(`${name} pattern node ${nodeIndex} edges are invalid`);
-    for (let edgeIndex = 0; edgeIndex < edges.length; edgeIndex++) {
-      const edge = edges[edgeIndex];
+    const rows = edges.map((edge, edgeIndex) => {
       if (!Array.isArray(edge) || edge.length !== 2) {
         throw new Error(`${name} pattern node ${nodeIndex} edge is invalid`);
       }
-      const [label] = edge;
-      lines.push(`static const unsigned char ${name}_label_${nodeIndex}_${edgeIndex}[] = ${cByteArray(label)};`);
-    }
-    if (edges.length === 0) continue;
-    lines.push(`static k_pattern_edge ${name}_edges_${nodeIndex}[] = {`);
-    for (let edgeIndex = 0; edgeIndex < edges.length; edgeIndex++) {
-      const edge = edges[edgeIndex];
       const [label, target] = edge;
-      const labelLength = Buffer.byteLength(String(label), "utf8");
       const labelRef = `${name}_label_${nodeIndex}_${edgeIndex}`;
-      lines.push(`  {(const char *)${labelRef}, ${labelLength}, ${Number(target)}}${edgeIndex === edges.length - 1 ? "" : ","}`);
+      lines.push(`static const unsigned char ${labelRef}[] = ${cByteArray(label)};`);
+      return `{(const char *)${labelRef}, ${Buffer.byteLength(String(label), "utf8")}, ${Number(target)}}`;
+    });
+    if (edges.length > 0) {
+      lines.push(`static k_pattern_edge ${name}_edges_${nodeIndex}[] = {`, cRows(rows), "};");
     }
-    lines.push("};");
-  }
-  lines.push(`static k_pattern_node ${name}_nodes[] = {`);
-  pattern.forEach(([kind, edges], index) => {
+  });
+  const nodes = pattern.map(([kind, edges], index) => {
     const constant = patternKindConstants[kind];
     if (constant == null) throw new Error(`${name} pattern node ${index} has unsupported kind '${kind}'`);
     const edgeRef = edges.length === 0 ? "NULL" : `${name}_edges_${index}`;
-    lines.push(`  {${constant}, ${edges.length}, ${edgeRef}}${index === pattern.length - 1 ? "" : ","}`);
+    return `{${constant}, ${edges.length}, ${edgeRef}}`;
   });
-  lines.push("};");
-  lines.push(`static k_pattern ${name} = {${pattern.length}, ${name}_nodes};`);
+  lines.push(`static k_pattern_node ${name}_nodes[] = {`);
+  if (nodes.length > 0) lines.push(cRows(nodes));
+  lines.push("};", `static k_pattern ${name} = {${pattern.length}, ${name}_nodes};`);
   return lines.join("\n");
+}
+
+function cRows(rows) {
+  return rows.map((row) => `  ${row}`).join(",\n");
 }
 
 function emitValueBuilder(value, ctx) {
@@ -174,21 +172,8 @@ export function runCommand(command, args, options = {}) {
 export function compileAndRunLLVM(llvm, { input, expected = null, tmpPrefix = "k-llvm-run-" }) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), tmpPrefix));
   try {
-    const llPath = path.join(tmpDir, "program.ll");
-    const driverPath = path.join(tmpDir, "driver.c");
     const exePath = path.join(tmpDir, "program");
-    fs.writeFileSync(llPath, llvm);
-    fs.writeFileSync(driverPath, driverSource({ input, expected }));
-    runCommand("clang", [
-      "-O3",
-      "-Wno-override-module",
-      "-Iruntime",
-      "runtime/krt.c",
-      driverPath,
-      llPath,
-      "-o",
-      exePath
-    ]);
+    compileLLVMToExecutable(llvm, exePath, { driver: driverSource({ input, expected }), tmpPrefix });
     return runCommand(exePath, []);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -636,6 +621,21 @@ export function compileKVMToExecutable(kvmInput, outputPath, {
     }),
     clangOpt
   });
+}
+
+/** Builds the program argument of a command: a `.kvm` file, an object file or K source. */
+export async function compileInputToExecutable(
+  input,
+  outputPath,
+  { libraries, useSpecs, stdin, relation, entry, ...options }
+) {
+  if (input.kind === "kvm") {
+    const kvm = JSON.parse(fs.readFileSync(input.path, "utf8"));
+    compileKVMToExecutable(kvm, outputPath, { entry, ...options });
+    return;
+  }
+  const object = await compileProgramInputToObject(input, { libraries, useSpecs, stdin });
+  compileObjectToExecutable(object, outputPath, { relation: relation || object.main, ...options });
 }
 
 export function compileObjectAndRun(

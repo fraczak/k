@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
-import { Value, isProduct, isVariant, withPattern, patternFromFilter, runCodecCLI } from "./runtime/codec-sdk.mjs";
+import { Value, withPattern, patternFromFilter, runCodecCLI } from "./runtime/codec-sdk.mjs";
+import { BIT0, BIT1, UNIT, requireProduct, requireVariant } from "./runtime/unicode-string.mjs";
 
 export const doc = `
 IEEE 754 64-bit float codec (wire-aligned MSB-first schema).
@@ -28,16 +29,8 @@ const FLOAT64_PATTERN = patternFromFilter(`
 }
 `);
 
-const UNIT = Value.product({});
-const BIT0 = Value.variant("0", UNIT);
-const BIT1 = Value.variant("1", UNIT);
-
 function pad2(i) {
   return String(i).padStart(2, "0");
-}
-
-function bitValue(bit) {
-  return bit === 0 ? BIT0 : BIT1;
 }
 
 function bitsProduct(width, value) {
@@ -45,7 +38,7 @@ function bitsProduct(width, value) {
   const product = {};
   for (let i = 0; i < width; i++) {
     const shift = BigInt(width - 1 - i);
-    product[pad2(i)] = bitValue(Number((big >> shift) & 1n));
+    product[pad2(i)] = (big >> shift) & 1n ? BIT1 : BIT0;
   }
   return Value.product(product);
 }
@@ -70,20 +63,6 @@ export function encodeFloat64Bits(bits) {
     "1_exp11": bitsProduct(11, exponent),
     "2_fraction": bitsProduct(52, fraction)
   });
-}
-
-function requireProduct(value, where) {
-  if (!isProduct(value)) {
-    throw new Error(`${where}: expected Product`);
-  }
-  return value.product;
-}
-
-function requireVariant(value, where) {
-  if (!isVariant(value)) {
-    throw new Error(`${where}: expected Variant`);
-  }
-  return value;
 }
 
 function parseBitsProduct(value, width, where) {

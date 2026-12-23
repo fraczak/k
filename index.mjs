@@ -6,6 +6,13 @@ import {
   expandPatternsInRels,
   validatePatternDefinitions
 } from "./named-patterns.mjs";
+import {
+  addCanonicalPatterns,
+  libraryHash,
+  libraryPatterns,
+  libraryRels,
+  parseUseSpecs
+} from "./libraries.mjs";
 import run from "./run.mjs";
 import codes from "./codes.mjs";
 
@@ -35,81 +42,63 @@ function runScriptOnData(script, data, options = {}) {
 runScriptOnData.doc = "Run 'script' (string) on 'data': (script,data) -> data";
 
 
-function resolveUseImports(useSpecs, libraries) {
-  const importedPatterns = new Map();
-  const importedRels = new Map();
-  if (!libraries || useSpecs.length === 0) {
-    return { importedPatterns, importedRels };
+const IMPORT_KINDS = {
+  rel: {
+    title: (name) => `Relation '${name}'`,
+    definitions: libraryRels,
+    aliases: (lib) => lib.relAlias,
+    defaultHash: (name) => name
+  },
+  pattern: {
+    title: (name) => `Pattern '${name}[]'`,
+    definitions: libraryPatterns,
+    aliases: (lib) => lib.patternAlias,
+    defaultHash: (name, pattern) => pattern._canonical || null
   }
+};
 
-  for (const spec of useSpecs) {
-    const parts = spec.trim().split(/[\s,]+/);
-    for (const item of parts) {
-      if (!item) continue;
-      const [rawLib, rawLocal] = item.includes(":") ? item.split(":", 2) : [item, item];
-      const hasExplicitBrackets =
-        /\[.*\]$/.test(rawLib.trim()) || /\[.*\]$/.test(rawLocal.trim());
-      const libName = rawLib.replace(/\[.*\]$/, "").trim();
-      const localName = rawLocal.replace(/\[.*\]$/, "").trim();
+function warnRedefined(kind, name, where = "") {
+  console.warn(
+    `WARNING: ${IMPORT_KINDS[kind].title(name)} declared by --use is redefined${where}; later definition wins.`
+  );
+}
 
-      let matchedRel = null;
-      if (!hasExplicitBrackets && libName !== "__main__" && localName !== "__main__") {
-        for (const lib of libraries) {
-          const libRels = lib.rels || lib.defs?.rels || {};
-          const relHash = lib.relAlias?.[libName] || (libName.startsWith("@") ? libName : null);
-          const rel = (relHash && libRels[relHash]) || libRels[libName];
-          if (!rel) continue;
-          const resolvedHash = relHash || libName;
-          if (matchedRel && matchedRel.hash && resolvedHash && matchedRel.hash !== resolvedHash) {
-            console.warn(
-              `WARNING: Relation '${localName}' declared by --use is redefined; later definition wins.`
-            );
-          }
-          matchedRel = { hash: resolvedHash, rel };
-        }
-      }
+function findImport(kind, { libraryName, localName }, libraries) {
+  const { definitions, aliases, defaultHash } = IMPORT_KINDS[kind];
+  let found = null;
+  for (const lib of libraries) {
+    const table = definitions(lib);
+    const alias = libraryHash(aliases(lib), libraryName);
+    const def = (alias && table[alias]) || table[libraryName];
+    if (!def) continue;
+    const hash = alias || defaultHash(libraryName, def);
+    if (
+      found &&
+      ((found.hash && hash && found.hash !== hash) || (!found.hash && found.def !== def))
+    ) {
+      warnRedefined(kind, localName);
+    }
+    found = { hash, def };
+  }
+  return found;
+}
 
-      if (matchedRel) {
-        if (importedRels.has(localName)) {
-          console.warn(
-            `WARNING: Relation '${localName}' declared by --use is redefined; later definition wins.`
-          );
-        }
-        importedRels.set(localName, matchedRel);
-        continue;
-      }
-
-      let matchedPat = null;
-      for (const lib of libraries) {
-        const libPatterns = lib.patterns || lib.defs?.patterns || lib.sourceDefs?.patterns || {};
-        const patHash = lib.patternAlias?.[libName] || (libName.startsWith("@") ? libName : null);
-        const pat = (patHash && libPatterns[patHash]) || libPatterns[libName];
-        if (!pat) continue;
-        const resolvedHash = patHash || pat._canonical || null;
-        if (
-          matchedPat &&
-          ((matchedPat.hash && resolvedHash && matchedPat.hash !== resolvedHash) ||
-            (!matchedPat.hash && matchedPat.pat !== pat))
-        ) {
-          console.warn(
-            `WARNING: Pattern '${localName}[]' declared by --use is redefined; later definition wins.`
-          );
-        }
-        matchedPat = { hash: resolvedHash, pat };
-      }
-
-      if (matchedPat) {
-        if (importedPatterns.has(localName)) {
-          console.warn(
-            `WARNING: Pattern '${localName}[]' declared by --use is redefined; later definition wins.`
-          );
-        }
-        importedPatterns.set(localName, matchedPat);
-      }
+function resolveUseImports(useSpecs, libraries) {
+  const imports = { rel: new Map(), pattern: new Map() };
+  for (const spec of libraries ? parseUseSpecs(useSpecs) : []) {
+    const { libraryName, localName, isPattern } = spec;
+    const kinds = isPattern || libraryName === "__main__" || localName === "__main__"
+      ? ["pattern"]
+      : ["rel", "pattern"];
+    for (const kind of kinds) {
+      const found = findImport(kind, spec, libraries);
+      if (!found) continue;
+      if (imports[kind].has(localName)) warnRedefined(kind, localName);
+      imports[kind].set(localName, found);
+      break;
     }
   }
-
-  return { importedPatterns, importedRels };
+  return { importedPatterns: imports.pattern, importedRels: imports.rel };
 }
 
 function annotate(script, options = {}) {
@@ -118,38 +107,21 @@ function annotate(script, options = {}) {
   const representatives = codes.register(defs.codes);
   const localPatterns = { ...(defs.patterns || {}) };
   const localRels = { ...(defs.rels || {}) };
-  const useSpecs = [...(options.useSpecs || options.use || [])];
   const { importedPatterns, importedRels } = resolveUseImports(
-    useSpecs,
+    options.useSpecs || options.use || [],
     options.libraries
   );
 
   // 1. Inject library @hash patterns; friendly names only come from --use or local definitions.
-  defs.patterns = {};
-  if (options.libraries) {
-    for (const lib of options.libraries) {
-      const libPatterns =
-        lib.patterns ||
-        lib.defs?.patterns ||
-        lib.sourceDefs?.patterns ||
-        {};
-      for (const [name, pat] of Object.entries(libPatterns)) {
-        if (name.startsWith("@") && !(name in defs.patterns)) {
-          defs.patterns[name] = pat;
-        }
-      }
-    }
-  }
+  defs.patterns = addCanonicalPatterns({}, options.libraries);
 
   // 2. Apply --use pattern aliases, then local pattern definitions (later wins with warning on collision).
-  for (const [localName, { pat }] of importedPatterns.entries()) {
-    defs.patterns[localName] = pat;
+  for (const [localName, { def }] of importedPatterns.entries()) {
+    defs.patterns[localName] = def;
   }
   for (const [name, pat] of Object.entries(localPatterns)) {
     if (!name.startsWith("@") && importedPatterns.has(name)) {
-      console.warn(
-        `WARNING: Pattern '${name}[]' declared by --use is redefined by local definition; later definition wins.`
-      );
+      warnRedefined("pattern", name, " by local definition");
     }
     defs.patterns[name] = pat;
   }
@@ -158,27 +130,22 @@ function annotate(script, options = {}) {
 
   // 3. Inject library @hash relations, then --use relation aliases, then local relations.
   const rels = {};
-  if (options.libraries) {
-    for (const lib of options.libraries) {
-      const libRels = lib.rels || lib.defs?.rels || {};
-      for (const [name, rel] of Object.entries(libRels)) {
-        if (name.startsWith("@") && !(name in rels)) {
-          rels[name] = { ...rel, _library: true };
-        }
+  for (const lib of options.libraries || []) {
+    for (const [name, rel] of Object.entries(libraryRels(lib))) {
+      if (name.startsWith("@") && !(name in rels)) {
+        rels[name] = { ...rel, _library: true };
       }
     }
   }
 
   const useRelHashes = {};
-  for (const [localName, { hash, rel }] of importedRels.entries()) {
-    rels[localName] = { ...rel, _library: true };
+  for (const [localName, { hash, def }] of importedRels.entries()) {
+    rels[localName] = { ...def, _library: true };
     if (hash) useRelHashes[localName] = hash;
   }
   for (const [name, rel] of Object.entries(localRels)) {
     if (!name.startsWith("@") && importedRels.has(name)) {
-      console.warn(
-        `WARNING: Relation '${name}' declared by --use is redefined by local definition; later definition wins.`
-      );
+      warnRedefined("rel", name, " by local definition");
       delete useRelHashes[name];
     }
     rels[name] = rel;

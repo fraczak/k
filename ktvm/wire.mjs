@@ -11,20 +11,15 @@ import {
   encodeToWire,
   decodeWire,
   choiceWidth,
-  propertyListToPattern,
-  patternToPropertyList,
+  patternToKValue,
   CORE_PATTERN_PROPERTY_LIST
 } from "../codecs/runtime/prefix-codec.mjs";
-import {
-  textToStringValue,
-  stringValueToText
-} from "../codecs/runtime/unicode-string.mjs";
+import { stringValueToText } from "../codecs/runtime/unicode-string.mjs";
 import { BitDeque } from "./bit-deque.mjs";
 import {
   compareLabels,
   fixedSchemaBitWidth,
   normalizeNodeList,
-  nodeListComplete,
   stepNodeListTag
 } from "./schema.mjs";
 
@@ -83,15 +78,9 @@ export function decodeDequeToValue(deque, plist, rootId = 0, { exact = true } = 
   while (frames.length > 0) {
     const frame = frames.pop();
     if (frame.kind === "build_product") {
-      const n = frame.labels.length;
-      const vals = new Array(n);
-      for (let i = n - 1; i >= 0; i--) {
-        vals[i] = results.pop();
-      }
+      const vals = results.splice(results.length - frame.labels.length);
       const fields = {};
-      for (let i = 0; i < n; i++) {
-        setOwnField(fields, frame.labels[i], vals[i]);
-      }
+      frame.labels.forEach((label, i) => setOwnField(fields, label, vals[i]));
       results.push(Value.product(fields));
       continue;
     }
@@ -147,13 +136,9 @@ export function decodeDequeToValue(deque, plist, rootId = 0, { exact = true } = 
 export function writeBytesToDeque(bytes, deque, totalBits = bytes.length * 8) {
   let rem = totalBits;
   for (let i = 0; i < bytes.length && rem > 0; i++) {
-    if (rem >= 8) {
-      deque.pushBits(bytes[i], 8);
-      rem -= 8;
-    } else {
-      deque.pushBits(bytes[i] >>> (8 - rem), rem);
-      rem = 0;
-    }
+    const width = Math.min(rem, 8);
+    deque.pushBits(bytes[i] >>> (8 - width), width);
+    rem -= width;
   }
 }
 
@@ -161,19 +146,25 @@ export function writeBytesToDeque(bytes, deque, totalBits = bytes.length * 8) {
  * Drain a BitDeque into a zero-padded Uint8Array (exact k-wire byte framing).
  */
 export function dequeToPaddedBytes(deque) {
-  const totalBits = deque.length;
-  const byteLen = Math.ceil(totalBits / 8);
-  const out = Buffer.alloc(byteLen);
-  let byteIdx = 0;
-  let rem = totalBits;
-  while (rem >= 8) {
-    out[byteIdx++] = deque.shiftBits(8);
-    rem -= 8;
-  }
-  if (rem > 0) {
-    out[byteIdx++] = (deque.shiftBits(rem) << (8 - rem)) & 0xff;
+  const out = Buffer.alloc(Math.ceil(deque.length / 8));
+  for (let i = 0; i < out.length; i++) {
+    const width = Math.min(deque.length, 8);
+    out[i] = deque.shiftBits(width) << (8 - width);
   }
   return out;
+}
+
+/**
+ * Shift the pattern header off `deque`, using K's CORE_PATTERN_PROPERTY_LIST.
+ *
+ * Concrete k-wire headers may tag value-derived variants/products as `open-union` /
+ * `open-product`, whose wire encoding is identical to `closed-union` / `closed-product`
+ * over their listed edges, so `plist` has the closed kinds.
+ */
+function shiftWireHeader(deque) {
+  const patternValue = decodeDequeToValue(deque, CORE_PATTERN_PROPERTY_LIST, 0, { exact: false });
+  const rawPlist = patternValueToPropertyList(patternValue);
+  return { rawPlist, plist: rawPlist.map(([kind, edges]) => [kind.replace("open-", "closed-"), edges]) };
 }
 
 /**
@@ -187,24 +178,13 @@ export function splitWireHeaderOnly(buffer, { quota = null } = {}) {
   const totalBits = bytes.length * 8;
   writeBytesToDeque(bytes, full, totalBits);
 
-  const patternValue = decodeDequeToValue(full, CORE_PATTERN_PROPERTY_LIST, 0, { exact: false });
+  const { rawPlist, plist } = shiftWireHeader(full);
   const headerBitLen = totalBits - full.length;
   full.release();
 
-  const rawPlist = patternValueToPropertyList(patternValue);
-  let canonicalOrder = true;
-  const plist = rawPlist.map(([kind, edges]) => {
-    for (let i = 1; i < edges.length; i++) {
-      if (compareLabels(edges[i - 1][0], edges[i][0]) >= 0) {
-        canonicalOrder = false;
-        break;
-      }
-    }
-    if (kind === "open-union") return ["closed-union", edges];
-    if (kind === "open-product") return ["closed-product", edges];
-    return [kind, edges];
-  });
-
+  const canonicalOrder = rawPlist.every(([, edges]) =>
+    edges.every(([label], i) => i === 0 || compareLabels(edges[i - 1][0], label) < 0)
+  );
   return { plist, rawPlist, headerBitLen, canonicalOrder };
 }
 
@@ -220,62 +200,31 @@ export function splitEnvelopedWire(buffer, { quota = null, trusted = false } = {
   const full = new BitDeque(-1, { quota });
   writeBytesToDeque(bytes, full, bytes.length * 8);
 
-  // Decode the pattern header using K's CORE_PATTERN_PROPERTY_LIST
-  const patternValue = decodeDequeToValue(full, CORE_PATTERN_PROPERTY_LIST, 0, { exact: false });
-  const rawPlist = patternValueToPropertyList(patternValue);
-  // Concrete k-wire headers may tag value-derived variants/products as `open-union` /
-  // `open-product`, whose wire
-  // encoding is identical to `closed-union` / `closed-product` over their listed edges.
-  const plist = rawPlist.map(([kind, edges]) => {
-    if (kind === "open-union") return ["closed-union", edges];
-    if (kind === "open-product") return ["closed-product", edges];
-    return [kind, edges];
-  });
+  const { plist } = shiftWireHeader(full);
 
   const payloadDeque = new BitDeque(-2, { prodSchema: plist, consSchema: plist, quota });
-  if (trusted) {
-    const fixed = fixedSchemaBitWidth(plist, 0);
-    if (fixed >= 0) {
-      if (full.length < fixed) {
-        full.release();
-        payloadDeque.release();
-        throw new Error("Malformed k-wire envelope payload (truncated)");
-      }
-      let rem = fixed;
-      while (rem > 0) {
-        const chunk = rem > 32 ? 32 : rem;
-        payloadDeque.pushBits(full.shiftBits(chunk), chunk);
-        rem -= chunk;
-      }
-      full.release();
-      payloadDeque.close();
-      return { plist, payloadDeque };
-    }
-  }
-
-  // Validate and extract exact payload bits by running DPDA copy into payloadDeque,
-  // then (unless trusted) verify all remaining bits (< 8) are zero trailing byte padding.
-  const copyState = createDpdaCopy(plist, 0);
-  const res = stepDpdaCopy(full, payloadDeque, copyState);
-  if (res !== DPDA_RESULT.DONE) {
+  const reject = (reason) => {
     full.release();
     payloadDeque.release();
-    throw new Error("Malformed k-wire envelope payload (truncated or invalid union ordinal)");
-  }
-  if (!trusted) {
-    if (full.length >= 8) {
-      const extra = full.length;
-      full.release();
-      payloadDeque.release();
-      throw new Error(`Malformed k-wire envelope: ${extra} trailing bits after payload`);
+    throw new Error(`Malformed k-wire envelope${reason}`);
+  };
+  const fixed = trusted ? fixedSchemaBitWidth(plist, 0) : -1;
+  if (fixed >= 0) {
+    if (full.length < fixed) reject(" payload (truncated)");
+    for (let rem = fixed; rem > 0; rem -= 32) {
+      const chunk = Math.min(rem, 32);
+      payloadDeque.pushBits(full.shiftBits(chunk), chunk);
     }
-    if (full.length > 0) {
+  } else {
+    // Validate and extract exact payload bits by running DPDA copy into payloadDeque,
+    // then (unless trusted) verify all remaining bits (< 8) are zero trailing byte padding.
+    if (stepDpdaCopy(full, payloadDeque, createDpdaCopy(plist, 0)) !== DPDA_RESULT.DONE) {
+      reject(" payload (truncated or invalid union ordinal)");
+    }
+    if (!trusted) {
+      if (full.length >= 8) reject(`: ${full.length} trailing bits after payload`);
       const pad = full.shiftBits(full.length);
-      if (pad !== 0) {
-        full.release();
-        payloadDeque.release();
-        throw new Error(`Malformed k-wire envelope: nonzero trailing padding bits (0b${pad.toString(2)})`);
-      }
+      if (pad !== 0) reject(`: nonzero trailing padding bits (0b${pad.toString(2)})`);
     }
   }
   full.release();
@@ -288,9 +237,8 @@ export function splitEnvelopedWire(buffer, { quota = null, trusted = false } = {
  * `Uint8Array`, 100% bit-exact with `encodeToWire` in `codecs/runtime/prefix-codec.mjs`.
  */
 export function frameEnvelopedWire(plist, payloadDeque) {
-  const headerVal = propertyListToPatternValue(plist);
   const out = new BitDeque(-3);
-  encodePayloadToDeque(headerVal, CORE_PATTERN_PROPERTY_LIST, out, 0);
+  encodePayloadToDeque(patternToKValue(plist), CORE_PATTERN_PROPERTY_LIST, out, 0);
   out.pushFromDeque(payloadDeque);
   const bytes = dequeToPaddedBytes(out);
   out.release();
@@ -309,94 +257,35 @@ export function decodeEnvelopedWireToValue(bytes) {
   return decodeWire(Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes));
 }
 
-// --- Pattern Value <-> Property List helpers (using K's canonical pattern codec) ---
+// --- Pattern Value -> Property List ---
 
-function patternValueToPropertyList(patternValue) {
-  // Reuse K's canonical decoder by encoding only header? Better: convert directly!
-  // Pattern value matches CORE_PATTERN_PROPERTY_LIST (list of node variants).
-  const nodes = [];
-  let cur = patternValue;
-  while (isVariant(cur) && cur.tag === "cons") {
-    const nodeVal = cur.value.product.car;
-    const kind = nodeVal.tag;
-    const edges = [];
-    if (kind !== "any") {
-      let ecur = nodeVal.value;
-      while (isVariant(ecur) && ecur.tag === "cons") {
-        const edgeProd = ecur.value.product.car.product;
-        const label = decodeKStringValue(edgeProd.label);
-        const target = decodeKBitsUint(edgeProd.target);
-        edges.push([label, target]);
-        ecur = ecur.value.product.cdr;
-      }
-    }
-    nodes.push([kind, edges]);
-    cur = cur.value.product.cdr;
+function listItems(listValue) {
+  const items = [];
+  for (let cur = listValue; cur.tag === "cons"; cur = cur.value.product.cdr) {
+    items.push(cur.value.product.car);
   }
-  return nodes;
+  return items;
 }
 
-function propertyListToPatternValue(plist) {
-  // Use K's own `encodeToWire` header or direct conversion via `patternToPropertyList`.
-  // Build canonical pattern[] Value directly matching CORE_PATTERN_PROPERTY_LIST!
-  let listVal = Value.variant("nil", Value.product({}));
-  for (let i = plist.length - 1; i >= 0; i--) {
-    const [kind, edges] = plist[i];
-    let nodeVal;
-    if (kind === "any") {
-      nodeVal = Value.variant("any", Value.product({}));
-    } else {
-      let edgeList = Value.variant("nil", Value.product({}));
-      for (let j = edges.length - 1; j >= 0; j--) {
-        const [label, target] = edges[j];
-        const edgeProd = Value.product({
-          label: encodeKStringValue(label),
-          target: encodeKBitsUint(target)
-        });
-        edgeList = Value.variant("cons", Value.product({ car: edgeProd, cdr: edgeList }));
-      }
-      nodeVal = Value.variant(kind, edgeList);
-    }
-    listVal = Value.variant("cons", Value.product({ car: nodeVal, cdr: listVal }));
-  }
-  return listVal;
+/** Property list of a value that conforms to CORE_PATTERN_PROPERTY_LIST (a list of node variants). */
+function patternValueToPropertyList(patternValue) {
+  return listItems(patternValue).map(({ tag, value }) => [
+    tag,
+    tag === "any"
+      ? []
+      : listItems(value).map(({ product }) => [stringValueToText(product.label), decodeKBitsUint(product.target)])
+  ]);
 }
 
 function decodeKBitsUint(bitsVal) {
   // `bits[]` target indices in WIRE_FORMAT.md / prefix-codec.mjs are LSB-first (`01_` = 2)
   let acc = 0;
   let place = 1;
-  let cur = bitsVal;
-  while (isVariant(cur) && cur.tag !== "_") {
+  for (let cur = bitsVal; cur.tag !== "_"; cur = cur.value) {
     if (cur.tag === "1") acc += place;
     place *= 2;
-    cur = cur.value;
   }
   return acc;
-}
-
-function encodeKBitsUint(n) {
-  const unit = Value.product({});
-  if (n === 0) return Value.variant("_", unit);
-  const bits = [];
-  let v = n;
-  while (v > 0) {
-    bits.push(v & 1 ? "1" : "0");
-    v = Math.floor(v / 2);
-  }
-  let cur = Value.variant("_", unit);
-  for (let i = bits.length - 1; i >= 0; i--) {
-    cur = Value.variant(bits[i], cur);
-  }
-  return cur;
-}
-
-function decodeKStringValue(strVal) {
-  return stringValueToText(strVal);
-}
-
-function encodeKStringValue(str) {
-  return textToStringValue(str);
 }
 
 // --- Strictly Iterative, Resumable 1-State Pushdown Steppers & Schema Cursor ---
@@ -408,24 +297,28 @@ function encodeKStringValue(str) {
  * Internally stores `stack` in LIFO order (head `v_1` at `stack[stack.length - 1]`).
  */
 export function createSchemaCursor(plist, nodes = [0]) {
-  const list = typeof nodes === "number" ? [nodes] : [...nodes];
-  const stack = new Array(list.length);
-  for (let i = 0; i < list.length; i++) {
-    stack[i] = list[list.length - 1 - i];
-  }
-  return { plist, stack };
+  return { plist, stack: (typeof nodes === "number" ? [nodes] : [...nodes]).reverse() };
 }
 
 /**
  * Return the cursor's current residual node list in front-to-back order `[v_1, ..., v_k]`.
  */
 export function cursorNodeList(cursor) {
-  const { stack } = cursor;
-  const out = new Array(stack.length);
-  for (let i = 0; i < stack.length; i++) {
-    out[i] = stack[stack.length - 1 - i];
-  }
-  return out;
+  return [...cursor.stack].reverse();
+}
+
+/** Shift the ordinal of a union with `count` tags, or return -1 when its bits are not there. */
+function shiftOrdinal(srcDeque, count) {
+  const width = choiceWidth(count);
+  if (width === 0) return 0;
+  if (!srcDeque.hasBits(width)) return -1;
+  const ordinal = srcDeque.shiftBits(width);
+  srcDeque.aligned = false;
+  return ordinal;
+}
+
+function resultWithoutBits(srcDeque) {
+  return srcDeque.isOpen ? DPDA_RESULT.NEED_BITS : DPDA_RESULT.FAILED;
 }
 
 /**
@@ -449,17 +342,10 @@ export function stepSchemaCursor(srcDeque, cursor, dstDeque = null) {
       }
     } else if (kind === "closed-union") {
       if (edges.length === 0) return DPDA_RESULT.FAILED;
-      const w = choiceWidth(edges.length);
-      let ord = 0;
-      if (w > 0) {
-        if (!srcDeque.hasBits(w)) {
-          return srcDeque.isOpen ? DPDA_RESULT.NEED_BITS : DPDA_RESULT.FAILED;
-        }
-        ord = srcDeque.shiftBits(w);
-        srcDeque.aligned = false;
-      }
+      const ord = shiftOrdinal(srcDeque, edges.length);
+      if (ord < 0) return resultWithoutBits(srcDeque);
       if (ord >= edges.length) return DPDA_RESULT.FAILED;
-      if (dstDeque && w > 0) dstDeque.pushBits(ord, w);
+      if (dstDeque) dstDeque.pushBits(ord, choiceWidth(edges.length));
       stack.pop();
       stack.push(edges[ord][1]);
     } else {
@@ -497,6 +383,17 @@ function readBitsFromBuffer(bytes, bitOffset, width, limitBits) {
   return val;
 }
 
+const refuse = (reason) => ({ ok: false, reason });
+
+/** `normalizeNodeList`, with a refusal in place of the exception. */
+function tryNormalize(plist, nodes) {
+  try {
+    return normalizeNodeList(plist, nodes);
+  } catch (err) {
+    return refuse(err.message);
+  }
+}
+
 /**
  * Scan an immutable packed `k-wire` byte buffer starting at any aligned bit
  * offset `(startBitOffset, nodes)` represented as a residual node list
@@ -521,140 +418,91 @@ export function scanBufferAlignedOffset(
   const buf = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
   const limitBits = totalBits === null ? buf.length * 8 : totalBits;
   if (!Number.isInteger(startBitOffset) || startBitOffset < 0 || startBitOffset > limitBits) {
-    return {
-      ok: false,
-      reason: `startBitOffset ${startBitOffset} out of bounds [0..${limitBits}]`
-    };
+    return refuse(`startBitOffset ${startBitOffset} out of bounds [0..${limitBits}]`);
   }
   const list = typeof nodes === "number" ? [nodes] : [...nodes];
+  if (mode === "tag") return scanTag(buf, startBitOffset, plist, list, limitBits);
+  if (mode === "value") return scanValue(buf, startBitOffset, plist, list, limitBits, normalize);
+  return refuse(`unknown scan mode '${mode}'`);
+}
 
-  if (mode === "tag") {
-    let norm;
-    try {
-      norm = normalizeNodeList(plist, list);
-    } catch (err) {
-      return { ok: false, reason: err.message };
-    }
-    if (norm.length === 0) {
-      return { ok: false, reason: "aligned offset is already at end of value" };
-    }
-    const headId = norm[0];
-    const headNode = plist[headId];
-    if (!headNode || headNode[0] !== "closed-union") {
-      return {
-        ok: false,
-        reason: `expected closed-union at node ${headId}, got '${headNode ? headNode[0] : "missing"}'`
-      };
-    }
-    const edges = headNode[1];
-    if (edges.length === 0) {
-      return { ok: false, reason: `empty closed-union at node ${headId}` };
-    }
-    const w = choiceWidth(edges.length);
-    const ord = w > 0 ? readBitsFromBuffer(buf, startBitOffset, w, limitBits) : 0;
-    if (ord < 0) {
-      return {
-        ok: false,
-        reason: `truncated k-wire buffer: needed ${w} bits at bit offset ${startBitOffset}`
-      };
-    }
-    const step = stepNodeListTag(plist, norm, ord);
-    if (!step.ok) return step;
-    return {
-      ok: true,
-      bitOffset: startBitOffset + w,
-      headNodeId: step.headNodeId,
-      label: step.label,
-      ordinal: step.ordinal,
-      width: step.width,
-      targetId: step.targetId,
-      nodes: step.nextNodes,
-      complete: step.nextNodes.length === 0
-    };
+const truncated = (width, bitOffset) =>
+  refuse(`truncated k-wire buffer: needed ${width} bits at bit offset ${bitOffset}`);
+
+function scanTag(buf, startBitOffset, plist, list, limitBits) {
+  const norm = tryNormalize(plist, list);
+  if (norm.reason) return norm;
+  if (norm.length === 0) return refuse("aligned offset is already at end of value");
+  const headId = norm[0];
+  const edges = plist[headId][1]; // a normalized list starts with a closed union
+  if (edges.length === 0) return refuse(`empty closed-union at node ${headId}`);
+  const w = choiceWidth(edges.length);
+  const ord = readBitsFromBuffer(buf, startBitOffset, w, limitBits);
+  if (ord < 0) return truncated(w, startBitOffset);
+  const step = stepNodeListTag(plist, norm, ord);
+  if (!step.ok) return step;
+  return {
+    ok: true,
+    bitOffset: startBitOffset + w,
+    headNodeId: step.headNodeId,
+    label: step.label,
+    ordinal: step.ordinal,
+    width: step.width,
+    targetId: step.targetId,
+    nodes: step.nextNodes,
+    complete: step.nextNodes.length === 0
+  };
+}
+
+function scanValue(buf, startBitOffset, plist, list, limitBits, normalize) {
+  if (list.length === 0) {
+    return { ok: true, bitOffset: startBitOffset, headNodeId: null, nodes: [], complete: true };
   }
+  const [headNodeId, ...rest] = list;
+  const stack = [headNodeId];
+  let bitOffset = startBitOffset;
+  const zeroBitUnionSeen = new Set();
 
-  if (mode === "value") {
-    if (list.length === 0) {
-      return { ok: true, bitOffset: startBitOffset, headNodeId: null, nodes: [], complete: true };
-    }
-    const headNodeId = list[0];
-    const rest = list.slice(1);
-    const stack = [headNodeId];
-    let bitOffset = startBitOffset;
-    const zeroBitUnionSeen = new Set();
-
-    while (stack.length > 0) {
-      const nodeId = stack[stack.length - 1];
-      const node = plist[nodeId];
-      if (!node) {
-        return { ok: false, reason: `invalid schema node ${nodeId}` };
-      }
-      const [kind, edges] = node;
-      if (kind === "closed-product") {
-        // Normalize leading products with cycle protection
-        let normHead;
-        try {
-          normHead = normalizeNodeList(plist, [nodeId]);
-        } catch (err) {
-          return { ok: false, reason: err.message };
-        }
-        stack.pop();
-        for (let i = normHead.length - 1; i >= 0; i--) {
-          stack.push(normHead[i]);
-        }
-      } else if (kind === "closed-union") {
-        if (edges.length === 0) {
-          return { ok: false, reason: `empty closed-union at node ${nodeId}` };
-        }
-        const w = choiceWidth(edges.length);
-        let ord = 0;
-        if (w > 0) {
-          ord = readBitsFromBuffer(buf, bitOffset, w, limitBits);
-          if (ord < 0) {
-            return {
-              ok: false,
-              reason: `truncated k-wire buffer: needed ${w} bits at bit offset ${bitOffset}`
-            };
-          }
-          bitOffset += w;
-          zeroBitUnionSeen.clear();
-        } else {
-          if (zeroBitUnionSeen.has(nodeId)) {
-            return { ok: false, reason: `unguarded 0-bit union cycle at node ${nodeId}` };
-          }
-          zeroBitUnionSeen.add(nodeId);
-        }
-        if (ord >= edges.length) {
-          return {
-            ok: false,
-            reason: `invalid union ordinal ${ord} (expected < ${edges.length}) at node ${nodeId}`
-          };
-        }
-        stack.pop();
-        stack.push(edges[ord][1]);
+  while (stack.length > 0) {
+    const nodeId = stack.pop();
+    const node = plist[nodeId];
+    if (!node) return refuse(`invalid schema node ${nodeId}`);
+    const [kind, edges] = node;
+    if (kind === "closed-product") {
+      // Normalize leading products with cycle protection
+      const normHead = tryNormalize(plist, [nodeId]);
+      if (normHead.reason) return normHead;
+      stack.push(...normHead.reverse());
+    } else if (kind === "closed-union") {
+      if (edges.length === 0) return refuse(`empty closed-union at node ${nodeId}`);
+      const w = choiceWidth(edges.length);
+      const ord = readBitsFromBuffer(buf, bitOffset, w, limitBits);
+      if (ord < 0) return truncated(w, bitOffset);
+      if (w > 0) {
+        bitOffset += w;
+        zeroBitUnionSeen.clear();
       } else {
-        return { ok: false, reason: `cannot scan non-closed schema kind '${kind}'` };
+        if (zeroBitUnionSeen.has(nodeId)) return refuse(`unguarded 0-bit union cycle at node ${nodeId}`);
+        zeroBitUnionSeen.add(nodeId);
       }
+      if (ord >= edges.length) {
+        return refuse(`invalid union ordinal ${ord} (expected < ${edges.length}) at node ${nodeId}`);
+      }
+      stack.push(edges[ord][1]);
+    } else {
+      return refuse(`cannot scan non-closed schema kind '${kind}'`);
     }
-
-    let outNodes;
-    let complete;
-    try {
-      outNodes = normalize ? normalizeNodeList(plist, rest) : rest;
-      complete = nodeListComplete(plist, outNodes);
-    } catch (err) {
-      return { ok: false, reason: err.message };
-    }
-    return {
-      ok: true,
-      bitOffset,
-      headNodeId,
-      nodes: outNodes,
-      complete
-    };
   }
 
-  return { ok: false, reason: `unknown scan mode '${mode}'` };
+  const restNorm = tryNormalize(plist, rest);
+  if (restNorm.reason) return restNorm;
+  return {
+    ok: true,
+    bitOffset,
+    headNodeId,
+    nodes: normalize ? restNorm : rest,
+    complete: restNorm.length === 0
+  };
 }
 
 export function createDpdaCoerce(srcPlist, srcRoot, dstPlist, dstRoot) {
@@ -677,21 +525,13 @@ export function stepDpdaCoerce(srcDeque, dstDeque, state) {
       }
     } else if (sKind === "closed-union" && dKind === "closed-union") {
       if (sEdges.length === 0 || dEdges.length === 0) return DPDA_RESULT.FAILED;
-      const sw = choiceWidth(sEdges.length);
-      let sOrd = 0;
-      if (sw > 0) {
-        if (!srcDeque.hasBits(sw)) {
-          return srcDeque.isOpen ? DPDA_RESULT.NEED_BITS : DPDA_RESULT.FAILED;
-        }
-        sOrd = srcDeque.shiftBits(sw);
-        srcDeque.aligned = false;
-      }
+      const sOrd = shiftOrdinal(srcDeque, sEdges.length);
+      if (sOrd < 0) return resultWithoutBits(srcDeque);
       if (sOrd >= sEdges.length) return DPDA_RESULT.FAILED;
       const [label, sNext] = sEdges[sOrd];
       const dOrd = dEdges.findIndex(([l]) => l === label);
       if (dOrd < 0) return DPDA_RESULT.FAILED;
-      const dw = choiceWidth(dEdges.length);
-      if (dw > 0) dstDeque.pushBits(dOrd, dw);
+      dstDeque.pushBits(dOrd, choiceWidth(dEdges.length));
       stack.pop();
       stack.push({ s: sNext, d: dEdges[dOrd][1] });
     } else {

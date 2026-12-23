@@ -7,7 +7,14 @@ import { STRING_PATTERN_PROPERTY_LIST } from "./core-pattern.mjs";
 import { TypePatternGraph } from "../../TypePatternGraph.mjs";
 import { getCompressed } from "../../typing.mjs";
 import { finalize as finalizeCodes } from "../../codes.mjs";
-import { patternToPropertyList, propertyListToPattern } from "./pattern-json.mjs";
+import {
+  NAME_TO_NODE_KIND,
+  PATTERN_KIND,
+  compareLabels,
+  isClosedPlist,
+  patternToPropertyList,
+  propertyListToPattern
+} from "./pattern-json.mjs";
 
 const NODE_KIND = Object.freeze({
   ANY: 0,
@@ -28,6 +35,25 @@ function getNodeKindFromType(typeInfo) {
     default:
       throw new Error(`Unsupported type code: ${typeInfo.code}`);
   }
+}
+
+function isProductKind(kind) {
+  return kind === NODE_KIND.CLOSED_PRODUCT || kind === NODE_KIND.OPEN_PRODUCT;
+}
+
+// The pattern with these nodes. Its symbols are the labels of all edges, in wire order.
+function patternOfNodes(nodes) {
+  const dictionary = [...new Set(nodes.flatMap(({ edges }) => edges.map(({ label }) => label)))].sort(compareLabels);
+  const symbolIds = new Map(dictionary.map((label, index) => [label, index]));
+  return {
+    dictionary,
+    nodes: nodes.map(({ kind, edges }) => ({
+      kind,
+      edges: edges
+        .map(({ label, target }) => ({ label, symbolId: symbolIds.get(label), target }))
+        .sort((a, b) => a.symbolId - b.symbolId)
+    }))
+  };
 }
 
 function resolveConcreteType(typeInfo, resolveType) {
@@ -63,61 +89,53 @@ function deriveClosedPattern(rootTypeName, rootTypeInfo, resolveType) {
     for (const label of Object.keys(edgeMap).sort()) {
       const refName = edgeMap[label];
       const targetInfo = resolveConcreteType(refName, resolveType);
-      const targetId = visit(refName, targetInfo);
-      node.edges.push({ label, target: targetId });
+      node.edges.push({ label, target: visit(refName, targetInfo) });
     }
 
     return nodeId;
   }
 
   visit(rootTypeName, rootTypeInfo);
-
-  const dictionary = [...new Set(nodes.flatMap((node) => node.edges.map((edge) => edge.label)))].sort();
-  const symbolIds = new Map(dictionary.map((label, index) => [label, index]));
-
-  return collapseClosedNodes({
-    dictionary,
-    nodes: nodes.map((node) => ({
-      kind: node.kind,
-      edges: node.edges.map((edge) => ({
-        symbolId: symbolIds.get(edge.label),
-        label: edge.label,
-        target: edge.target
-      }))
-    }))
-  });
+  return collapseClosedNodes(patternOfNodes(nodes));
 }
 
 function exportPatternGraph(typePatternGraph, rootPatternId, outputPatternId = null) {
   const tpg = typePatternGraph;
-  const cache = new Map();
+  const nodes = [];
+  const exported = new Map();
+
+  function addNode(key, kind, labels, exportTarget) {
+    const id = nodes.length;
+    exported.set(key, id);
+    const node = { kind, edges: [] };
+    nodes.push(node);
+    for (const label of labels.sort()) {
+      node.edges.push({ label, target: exportTarget(label) });
+    }
+    return id;
+  }
 
   function exportFromType(typeName) {
     const key = `type:${typeName}`;
-    if (cache.has(key)) return cache.get(key);
+    if (exported.has(key)) return exported.get(key);
 
     const typeInfo = tpg.findCode(typeName);
     if (!typeInfo || !typeInfo.code) {
       throw new Error(`Unknown type while exporting pattern graph: ${typeName}`);
     }
 
-    const node = {
-      kind: typeInfo.code === "product" ? NODE_KIND.CLOSED_PRODUCT : NODE_KIND.CLOSED_UNION,
-      edges: []
-    };
-    cache.set(key, node);
-
+    const kind = typeInfo.code === "product" ? NODE_KIND.CLOSED_PRODUCT : NODE_KIND.CLOSED_UNION;
     const edgeMap = typeInfo[typeInfo.code] || {};
-    for (const label of Object.keys(edgeMap).sort()) {
-      node.edges.push({ label, target: exportAny(edgeMap[label]) });
-    }
-    return node;
+    return addNode(key, kind, Object.keys(edgeMap), (label) => {
+      const target = edgeMap[label];
+      return typeof target === "string" ? exportFromType(target) : exportFromPattern(target);
+    });
   }
 
   function exportFromPattern(patternId) {
     const repId = tpg.find(patternId);
     const key = `pattern:${repId}`;
-    if (cache.has(key)) return cache.get(key);
+    if (exported.has(key)) return exported.get(key);
 
     const pattern = tpg.get_pattern(repId);
     if (!pattern) {
@@ -131,81 +149,29 @@ function exportPatternGraph(typePatternGraph, rootPatternId, outputPatternId = n
       throw new Error("Pattern node '()' is not supported by the binary format");
     }
 
-    const kind = (() => {
-      switch (pattern.pattern) {
-        case "(...)": return NODE_KIND.ANY;
-        case "{...}": return NODE_KIND.OPEN_PRODUCT;
-        case "<...>": return NODE_KIND.OPEN_UNION;
-        case "{}": return NODE_KIND.CLOSED_PRODUCT;
-        case "<>": return NODE_KIND.CLOSED_UNION;
-        default:
-          throw new Error(`Unsupported pattern node kind '${pattern.pattern}'`);
-      }
-    })();
-
-    const node = { kind, edges: [] };
-    cache.set(key, node);
+    const kind = NAME_TO_NODE_KIND[PATTERN_KIND[pattern.pattern]];
+    if (kind === undefined) {
+      throw new Error(`Unsupported pattern node kind '${pattern.pattern}'`);
+    }
 
     const edgeMap = tpg.edges[repId] || {};
-    for (const label of Object.keys(edgeMap).sort()) {
+    return addNode(key, kind, Object.keys(edgeMap), (label) => {
       const dests = Array.from(new Set((edgeMap[label] || []).map((dst) => tpg.find(dst))));
       if (dests.length !== 1) {
         throw new Error(`Pattern edge '${label}' from node ${repId} must have exactly one destination`);
       }
-      node.edges.push({ label, target: exportFromPattern(dests[0]) });
-    }
-    return node;
+      return exportFromPattern(dests[0]);
+    });
   }
 
-  function exportAny(ref) {
-    if (typeof ref === "string") {
-      return exportFromType(ref);
-    }
-    return exportFromPattern(ref);
+  if (outputPatternId == null) {
+    exportFromPattern(rootPatternId);
+  } else {
+    // A joint root keeps shared input/output representatives in one property list.
+    const roots = { input: rootPatternId, output: outputPatternId };
+    addNode("root", NODE_KIND.CLOSED_PRODUCT, Object.keys(roots), (label) => exportFromPattern(roots[label]));
   }
-
-  const input = exportFromPattern(rootPatternId);
-  // A joint root keeps shared input/output representatives in one property list.
-  const rootNode = outputPatternId == null ? input : {
-    kind: NODE_KIND.CLOSED_PRODUCT,
-    edges: [
-      { label: "input", target: input },
-      { label: "output", target: exportFromPattern(outputPatternId) }
-    ]
-  };
-
-  const discovered = [];
-  const assigned = new Map();
-  function assign(node) {
-    if (assigned.has(node)) return;
-    const id = discovered.length;
-    assigned.set(node, id);
-    discovered.push(node);
-    const edges = [...node.edges].sort((a, b) => Buffer.compare(Buffer.from(a.label, "utf8"), Buffer.from(b.label, "utf8")));
-    for (const edge of edges) {
-      assign(edge.target);
-    }
-  }
-  assign(rootNode);
-
-  const dictionary = [...new Set(discovered.flatMap((node) => node.edges.map((edge) => edge.label)))].sort((a, b) =>
-    Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"))
-  );
-  const symbolIds = new Map(dictionary.map((label, index) => [label, index]));
-
-  return collapseClosedNodes({
-    dictionary,
-    nodes: discovered.map((node) => ({
-      kind: node.kind,
-      edges: [...node.edges]
-        .sort((a, b) => symbolIds.get(a.label) - symbolIds.get(b.label))
-        .map((edge) => ({
-          label: edge.label,
-          symbolId: symbolIds.get(edge.label),
-          target: assigned.get(edge.target)
-        }))
-    }))
-  });
+  return collapseClosedNodes(patternOfNodes(nodes));
 }
 
 function normalizePattern(pattern) {
@@ -241,57 +207,39 @@ function normalizePattern(pattern) {
 }
 
 function collapseClosedNodes(pattern) {
-  const base = normalizePattern(pattern);
-  const { nodes } = base;
+  const { nodes } = normalizePattern(pattern);
   const representative = nodes.map((_, index) => index);
-  const state = new Array(nodes.length).fill("unseen");
-  const cyclic = new Array(nodes.length).fill(false);
-  const stack = [];
-  const stackIndex = new Map();
+  const done = new Set();
+  const active = new Set();
+  const cyclic = new Set();
   const canonicalClosed = new Map();
 
   // Collapse finite closed subtrees from the leaves up. Open nodes keep identity,
   // and recursive closed nodes are preserved because they are not value-tree leaves.
-  function closedKey(node) {
-    return JSON.stringify([
-      node.kind,
-      node.edges.map((edge) => [edge.label, representative[edge.target]])
-    ]);
-  }
-
   function visit(nodeId) {
-    if (state[nodeId] === "done") return representative[nodeId];
-    if (state[nodeId] === "visiting") {
-      const cycleStart = stackIndex.get(nodeId);
-      if (cycleStart != null) {
-        for (let i = cycleStart; i < stack.length; i++) {
-          cyclic[stack[i]] = true;
-        }
-      }
-      return nodeId;
+    if (done.has(nodeId)) return;
+    if (active.has(nodeId)) {
+      const path = [...active];
+      for (const id of path.slice(path.indexOf(nodeId))) cyclic.add(id);
+      return;
     }
 
-    state[nodeId] = "visiting";
-    stackIndex.set(nodeId, stack.length);
-    stack.push(nodeId);
-    const node = nodes[nodeId];
-    for (const edge of node.edges) {
+    active.add(nodeId);
+    const { kind, edges } = nodes[nodeId];
+    for (const edge of edges) {
       visit(edge.target);
     }
-    stack.pop();
-    stackIndex.delete(nodeId);
+    active.delete(nodeId);
 
-    if ((node.kind === NODE_KIND.CLOSED_PRODUCT || node.kind === NODE_KIND.CLOSED_UNION) && !cyclic[nodeId]) {
-      const key = closedKey(node);
+    if ((kind === NODE_KIND.CLOSED_PRODUCT || kind === NODE_KIND.CLOSED_UNION) && !cyclic.has(nodeId)) {
+      const key = JSON.stringify([kind, edges.map((edge) => [edge.label, representative[edge.target]])]);
       if (canonicalClosed.has(key)) {
         representative[nodeId] = canonicalClosed.get(key);
       } else {
         canonicalClosed.set(key, nodeId);
       }
     }
-
-    state[nodeId] = "done";
-    return representative[nodeId];
+    done.add(nodeId);
   }
 
   visit(0);
@@ -305,36 +253,15 @@ function collapseClosedNodes(pattern) {
 
     const newNodeId = discovered.length;
     assigned.set(repId, newNodeId);
-    const node = nodes[repId];
-    const newNode = { kind: node.kind, edges: [] };
+    const { kind, edges } = nodes[repId];
+    const newNode = { kind };
     discovered.push(newNode);
-    newNode.edges = node.edges.map((edge) => ({
-      label: edge.label,
-      target: assign(edge.target)
-    }));
+    newNode.edges = edges.map(({ label, target }) => ({ label, target: assign(target) }));
     return newNodeId;
   }
 
   assign(0);
-
-  const dictionary = [...new Set(discovered.flatMap((node) => node.edges.map((edge) => edge.label)))].sort((a, b) =>
-    Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"))
-  );
-  const symbolIds = new Map(dictionary.map((label, index) => [label, index]));
-
-  return {
-    dictionary,
-    nodes: discovered.map((node) => ({
-      kind: node.kind,
-      edges: node.edges
-        .map((edge) => ({
-          label: edge.label,
-          symbolId: symbolIds.get(edge.label),
-          target: edge.target
-        }))
-        .sort((a, b) => a.symbolId - b.symbolId)
-    }))
-  };
+  return patternOfNodes(discovered);
 }
 
 function createLocalCodeRepository() {
@@ -353,16 +280,18 @@ function createLocalCodeRepository() {
   return { registerCodeDef, findCode };
 }
 
-function addPropertyListToPatternGraph(graph, propertyList) {
-  const kindToPattern = {
-    any: "(...)",
-    "open-product": "{...}",
-    "open-union": "<...>",
-    "closed-product": "{}",
-    "closed-union": "<>"
-  };
+function newPatternGraph() {
+  const { registerCodeDef, findCode } = createLocalCodeRepository();
+  return new TypePatternGraph(registerCodeDef, findCode);
+}
+
+const KIND_PATTERN = Object.fromEntries(
+  Object.entries(PATTERN_KIND).map(([pattern, kind]) => [kind, pattern])
+);
+
+export function addPropertyListToPatternGraph(graph, propertyList) {
   const nodes = propertyList.map(([kind]) =>
-    graph.addNewNode({ pattern: kindToPattern[kind] })
+    graph.addNewNode({ pattern: KIND_PATTERN[kind] })
   );
 
   propertyList.forEach(([, edges], nodeIndex) => {
@@ -374,76 +303,35 @@ function addPropertyListToPatternGraph(graph, propertyList) {
   return nodes[0];
 }
 
-function patternGraphFromPropertyList(propertyList) {
-  const { registerCodeDef, findCode } = createLocalCodeRepository();
-  const graph = new TypePatternGraph(registerCodeDef, findCode);
-  addPropertyListToPatternGraph(graph, propertyList);
-  return graph;
-}
-
-function compressPatternGraph(pattern) {
-  const propertyList = patternToPropertyList(normalizePattern(pattern));
-  return getCompressed(patternGraphFromPropertyList(propertyList));
+function compressedPropertyList(graph, root) {
+  const { typePatternGraph, remapping } = getCompressed(graph);
+  return patternToPropertyList(exportPatternGraph(typePatternGraph, remapping[root]));
 }
 
 function canonicalizePattern(pattern) {
-  const collapsed = collapseClosedNodes(pattern);
-  const compressed = compressPatternGraph(collapsed);
-  return propertyListToPattern(patternToPropertyList(exportPatternGraph(compressed.typePatternGraph, compressed.remapping[0])));
-}
-
-function isSingletonPropertyList(propertyList) {
-  return propertyList.every(([kind]) => kind === "closed-product" || kind === "closed-union");
+  const graph = newPatternGraph();
+  const collapsed = normalizePattern(collapseClosedNodes(pattern));
+  const root = addPropertyListToPatternGraph(graph, patternToPropertyList(collapsed));
+  return propertyListToPattern(compressedPropertyList(graph, root));
 }
 
 function singletonMatchesPattern(singleton, pattern) {
   const mapped = new Map();
-  const visiting = new Set();
 
   function visit(patternNodeId, singletonNodeId) {
-    const mappedSingletonId = mapped.get(patternNodeId);
-    if (mappedSingletonId != null) return mappedSingletonId === singletonNodeId;
+    if (mapped.has(patternNodeId)) return mapped.get(patternNodeId) === singletonNodeId;
     mapped.set(patternNodeId, singletonNodeId);
-
-    const key = `${patternNodeId}|${singletonNodeId}`;
-    if (visiting.has(key)) return true;
-    visiting.add(key);
 
     const [patternKind, patternEdges] = pattern[patternNodeId];
     const [singletonKind, singletonEdges] = singleton[singletonNodeId];
-    const singletonIsProduct = singletonKind === "closed-product";
-    const singletonIsUnion = singletonKind === "closed-union";
+    if (patternKind === "any") return true;
+    if (patternKind.replace("open-", "closed-") !== singletonKind) return false;
+    if (patternKind === singletonKind && patternEdges.length !== singletonEdges.length) return false;
 
-    if (patternKind === "any") {
-      visiting.delete(key);
-      return true;
-    }
-
-    const patternIsProduct = patternKind === "open-product" || patternKind === "closed-product";
-    const patternIsUnion = patternKind === "open-union" || patternKind === "closed-union";
-    if ((patternIsProduct && !singletonIsProduct) || (patternIsUnion && !singletonIsUnion)) {
-      visiting.delete(key);
-      return false;
-    }
-
-    const singletonTargets = new Map(singletonEdges.map(([label, target]) => [label, target]));
-    if (patternKind === "closed-product" || patternKind === "closed-union") {
-      if (patternEdges.length !== singletonEdges.length) {
-        visiting.delete(key);
-        return false;
-      }
-    }
-
-    for (const [label, patternTarget] of patternEdges) {
-      const singletonTarget = singletonTargets.get(label);
-      if (singletonTarget == null || !visit(patternTarget, singletonTarget)) {
-        visiting.delete(key);
-        return false;
-      }
-    }
-
-    visiting.delete(key);
-    return true;
+    const singletonTargets = new Map(singletonEdges);
+    return patternEdges.every(([label, target]) =>
+      singletonTargets.has(label) && visit(target, singletonTargets.get(label))
+    );
   }
 
   return visit(0, 0);
@@ -456,19 +344,16 @@ function intersectPropertyListPatterns(left, right) {
   if (right[0]?.[0] === "any") return left;
   if (left === right) return left;
 
-  if (isSingletonPropertyList(left) && singletonMatchesPattern(left, right)) return left;
-  if (isSingletonPropertyList(right) && singletonMatchesPattern(right, left)) return right;
+  if (isClosedPlist(left) && singletonMatchesPattern(left, right)) return left;
+  if (isClosedPlist(right) && singletonMatchesPattern(right, left)) return right;
   if (JSON.stringify(left) === JSON.stringify(right)) return left;
 
-  const { registerCodeDef, findCode } = createLocalCodeRepository();
-  const graph = new TypePatternGraph(registerCodeDef, findCode);
+  const graph = newPatternGraph();
   const leftRoot = addPropertyListToPatternGraph(graph, patternToPropertyList(propertyListToPattern(left)));
   const rightRoot = addPropertyListToPatternGraph(graph, patternToPropertyList(propertyListToPattern(right)));
 
   graph.unify("pattern-intersection", leftRoot, rightRoot);
-  const root = graph.find(leftRoot);
-  const compressed = getCompressed(graph);
-  return patternToPropertyList(exportPatternGraph(compressed.typePatternGraph, compressed.remapping[root]));
+  return compressedPropertyList(graph, graph.find(leftRoot));
 }
 
 // Keep the recursive string schema at literal positions, including empty
@@ -478,373 +363,190 @@ for (const node of stringNodes) {
   for (const edge of node.edges) edge.target = stringNodes[edge.target];
 }
 
+// The pattern of a graph of nodes whose edges refer to the target nodes themselves.
+function patternOfNodeGraph(root) {
+  const ids = new Map([[root, 0]]);
+  const nodes = [];
+  for (const { kind, edges } of ids.keys()) {
+    nodes.push({
+      kind,
+      edges: edges.map(({ label, target }) => {
+        if (!ids.has(target)) ids.set(target, ids.size);
+        return { label, target: ids.get(target) };
+      })
+    });
+  }
+  return patternOfNodes(nodes);
+}
+
+function sameLabels(labels, expected) {
+  return labels.length === expected.length && labels.every((label, index) => label === expected[index]);
+}
+
+// The labels of products that all have the same fields.
+function commonLabels(values) {
+  const [expected, ...others] = values.map((value) => Object.keys(value.product).sort());
+  if (!others.every((labels) => sameLabels(labels, expected))) {
+    throw new Error("Cannot refine shared product pattern: observed incompatible shapes");
+  }
+  return expected;
+}
+
+function synthesizeClosed(values) {
+  if (values.length === 0) {
+    return { kind: NODE_KIND.ANY, edges: [] };
+  }
+
+  if (values.every(value => value.pattern === STRING_PATTERN_PROPERTY_LIST)) {
+    return stringNodes[0];
+  }
+
+  if (values.every(isProduct)) {
+    return {
+      kind: NODE_KIND.CLOSED_PRODUCT,
+      edges: commonLabels(values).map((label) => ({ label, target: synthesizeClosed(fieldValues(values, label)) }))
+    };
+  }
+  if (!values.every(isVariant)) {
+    throw new Error("Cannot refine pattern from mixed product/union values");
+  }
+  const tags = [...new Set(values.map((value) => value.tag))].sort(compareLabels);
+  return {
+    kind: NODE_KIND.OPEN_UNION,
+    edges: tags.map((label) => ({ label, target: synthesizeClosed(fieldValues(values, label)) }))
+  };
+}
+
+// The values below `label` in products, or in variants, that have it.
+function fieldValues(values, label) {
+  return isProduct(values[0])
+    ? values.map((value) => value.product[label])
+    : values.filter((value) => value.tag === label).map((value) => value.value);
+}
+
+function nodeOfPattern(pattern, nodeId) {
+  const node = pattern.nodes[nodeId];
+  if (!node) {
+    throw new Error(`Unknown pattern node ${nodeId}`);
+  }
+  return node;
+}
+
+// The values that `value` has at each node of `pattern`.
+function collectOccurrences(pattern, value) {
+  const occurrences = pattern.nodes.map(() => []);
+  const stack = [[0, value]];
+
+  while (stack.length > 0) {
+    const [nodeId, current] = stack.pop();
+    const { kind, edges } = nodeOfPattern(pattern, nodeId);
+    occurrences[nodeId].push(current);
+
+    if (isProductKind(kind)) {
+      if (!isProduct(current)) {
+        throw new Error(`Expected Product for pattern node ${nodeId}`);
+      }
+      const { product } = current;
+      if (kind === NODE_KIND.CLOSED_PRODUCT) {
+        const labels = Object.keys(product).sort();
+        if (!sameLabels(labels, edges.map(({ label }) => label))) {
+          throw new Error(`Closed product pattern does not match value fields [${labels.join(", ")}]`);
+        }
+      }
+      for (const { label } of edges) {
+        if (!Object.hasOwn(product, label)) {
+          throw new Error(`Open product pattern is missing required field '${label}'`);
+        }
+      }
+      for (const { label, target } of [...edges].reverse()) {
+        stack.push([target, product[label]]);
+      }
+    } else if (kind !== NODE_KIND.ANY) {
+      if (!isVariant(current)) {
+        throw new Error(`Expected Variant for pattern node ${nodeId}`);
+      }
+      const edge = edges.find(({ label }) => label === current.tag);
+      if (edge) {
+        stack.push([edge.target, current.value]);
+      } else if (kind === NODE_KIND.CLOSED_UNION) {
+        throw new Error(`Unexpected variant tag '${current.tag}' for closed union pattern`);
+      }
+    }
+  }
+  return occurrences;
+}
+
 function refinePatternForValue(pattern, value, { preserveOpenProducts = false } = {}) {
   const base = normalizePattern(pattern);
-  const occurrences = new Map();
-  const extraEdges = new Map();
+  const occurrences = collectOccurrences(base, value);
+  const refined = new Map();
 
-  function pushOccurrence(patternNodeId, currentValue) {
-    if (!occurrences.has(patternNodeId)) occurrences.set(patternNodeId, []);
-    occurrences.get(patternNodeId).push(currentValue);
-  }
-
-  function pushExtra(patternNodeId, label, currentValue) {
-    if (!extraEdges.has(patternNodeId)) extraEdges.set(patternNodeId, new Map());
-    const labelMap = extraEdges.get(patternNodeId);
-    if (!labelMap.has(label)) labelMap.set(label, []);
-    labelMap.get(label).push(currentValue);
-  }
-
-  function collect(patternNodeId, currentValue) {
-    const stack = [{ patternNodeId, currentValue }];
-
-    while (stack.length > 0) {
-      const frame = stack.pop();
-      if (frame.extra) {
-        pushExtra(frame.patternNodeId, frame.label, frame.currentValue);
-        continue;
-      }
-
-      const patternNode = base.nodes[frame.patternNodeId];
-      if (!patternNode) {
-        throw new Error(`Unknown pattern node ${frame.patternNodeId}`);
-      }
-      pushOccurrence(frame.patternNodeId, frame.currentValue);
-
-      switch (patternNode.kind) {
-        case NODE_KIND.ANY:
-          break;
-
-        case NODE_KIND.CLOSED_PRODUCT:
-        case NODE_KIND.OPEN_PRODUCT: {
-          if (!isProduct(frame.currentValue)) {
-            throw new Error(`Expected Product for pattern node ${frame.patternNodeId}`);
-          }
-          const actualLabels = Object.keys(frame.currentValue.product).sort();
-          const explicit = patternNode.edges.map((edge) => edge.label);
-          if (patternNode.kind === NODE_KIND.CLOSED_PRODUCT) {
-            if (actualLabels.length !== explicit.length || actualLabels.some((label, idx) => label !== explicit[idx])) {
-              throw new Error(`Closed product pattern does not match value fields [${actualLabels.join(", ")}]`);
-            }
-          } else {
-            for (const label of explicit) {
-              if (!(label in frame.currentValue.product)) {
-                throw new Error(`Open product pattern is missing required field '${label}'`);
-              }
-            }
-          }
-
-          const explicitTargets = new Map(patternNode.edges.map((edge) => [edge.label, edge.target]));
-          for (let i = actualLabels.length - 1; i >= 0; i--) {
-            const label = actualLabels[i];
-            if (explicitTargets.has(label)) {
-              stack.push({
-                patternNodeId: explicitTargets.get(label),
-                currentValue: frame.currentValue.product[label]
-              });
-            } else if (patternNode.kind === NODE_KIND.OPEN_PRODUCT) {
-              stack.push({
-                extra: true,
-                patternNodeId: frame.patternNodeId,
-                label,
-                currentValue: frame.currentValue.product[label]
-              });
-            } else {
-              throw new Error(`Unexpected extra field '${label}' for closed product pattern`);
-            }
-          }
-          break;
-        }
-
-        case NODE_KIND.CLOSED_UNION:
-        case NODE_KIND.OPEN_UNION: {
-          if (!isVariant(frame.currentValue)) {
-            throw new Error(`Expected Variant for pattern node ${frame.patternNodeId}`);
-          }
-          const explicitTargets = new Map(patternNode.edges.map((edge) => [edge.label, edge.target]));
-          if (explicitTargets.has(frame.currentValue.tag)) {
-            stack.push({
-              patternNodeId: explicitTargets.get(frame.currentValue.tag),
-              currentValue: frame.currentValue.value
-            });
-            break;
-          }
-          if (patternNode.kind === NODE_KIND.OPEN_UNION) {
-            pushExtra(frame.patternNodeId, frame.currentValue.tag, frame.currentValue.value);
-            break;
-          }
-          throw new Error(`Unexpected variant tag '${frame.currentValue.tag}' for closed union pattern`);
-        }
-
-        default:
-          throw new Error(`Unknown pattern node kind: ${patternNode.kind}`);
-      }
-    }
-  }
-
-  function sameSortedKeys(values, kindName, getter) {
-    if (values.length === 0) return [];
-    const expected = getter(values[0]).sort();
-    for (let i = 1; i < values.length; i++) {
-      const actual = getter(values[i]).sort();
-      if (actual.length !== expected.length || actual.some((label, idx) => label !== expected[idx])) {
-        throw new Error(`Cannot refine shared ${kindName}: observed incompatible shapes`);
-      }
-    }
-    return expected;
-  }
-
-  function synthesizeClosed(values) {
-    if (values.length === 0) {
-      return { kind: NODE_KIND.ANY, edges: [] };
-    }
-
-    if (values.every(value => value.pattern === STRING_PATTERN_PROPERTY_LIST)) {
-      return stringNodes[0];
-    }
-
-    const allProducts = values.every(isProduct);
-    const allVariants = values.every(isVariant);
-    if (!allProducts && !allVariants) {
-      throw new Error("Cannot refine pattern from mixed product/union values");
-    }
-
-    if (allProducts) {
-      const labels = sameSortedKeys(values, "product pattern", (node) => Object.keys(node.product));
-      const node = { kind: NODE_KIND.CLOSED_PRODUCT, edges: [] };
-      for (const label of labels) {
-        node.edges.push({
-          label,
-          target: synthesizeClosed(values.map((v) => v.product[label]))
-        });
-      }
-      return node;
-    }
-
-    const tagSet = [...new Set(values.map((node) => node.tag))].sort((a, b) =>
-      Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"))
-    );
-    const node = { kind: NODE_KIND.OPEN_UNION, edges: [] };
-    for (const tag of tagSet) {
-      node.edges.push({
-        label: tag,
-        target: synthesizeClosed(values.filter((v) => v.tag === tag).map((v) => v.value))
-      });
-    }
-    return node;
-  }
-
-  collect(0, value);
-
-  const memo = new Map();
-
-  function refineExisting(patternNodeId) {
-    if (memo.has(patternNodeId)) return memo.get(patternNodeId);
-    const baseNode = base.nodes[patternNodeId];
-    const result = { kind: baseNode.kind, edges: [] };
-    memo.set(patternNodeId, result);
-
-    if (baseNode.kind === NODE_KIND.ANY) {
-      const values = occurrences.get(patternNodeId) || [];
-      if (values.length === 0) {
-        return result;
-      }
+  function refine(nodeId) {
+    if (refined.has(nodeId)) return refined.get(nodeId);
+    const { kind, edges } = base.nodes[nodeId];
+    const values = occurrences[nodeId];
+    if (kind === NODE_KIND.ANY) {
       const synthesized = synthesizeClosed(values);
-      memo.set(patternNodeId, synthesized);
+      refined.set(nodeId, synthesized);
       return synthesized;
     }
 
-    if (baseNode.kind === NODE_KIND.CLOSED_PRODUCT || baseNode.kind === NODE_KIND.OPEN_PRODUCT) {
+    const result = { kind, edges: [] };
+    refined.set(nodeId, result);
+    const targets = new Map(edges.map(({ label, target }) => [label, target]));
+    let labels = [...targets.keys()];
+    if (isProductKind(kind)) {
       if (!preserveOpenProducts) result.kind = NODE_KIND.CLOSED_PRODUCT;
-      const values = occurrences.get(patternNodeId) || [];
-      const explicit = new Map(baseNode.edges.map((edge) => [edge.label, edge.target]));
-      let labels = [...explicit.keys()].sort();
-      if (values.length > 0) {
-        const actual = sameSortedKeys(values, "product pattern", (node) => {
-          if (!isProduct(node)) throw new Error("Expected Product while refining product pattern");
-          return Object.keys(node.product);
-        });
-        if (baseNode.kind === NODE_KIND.CLOSED_PRODUCT) {
-          if (actual.length !== labels.length || actual.some((label, idx) => label !== labels[idx])) {
-            throw new Error("Closed product pattern does not match observed values");
-          }
-        } else {
-          for (const label of labels) {
-            if (!actual.includes(label)) {
-              throw new Error(`Open product pattern is missing required field '${label}'`);
-            }
-          }
-          labels = actual;
-        }
-      }
-      result.edges = labels.map((label) => ({
-        label,
-        target: explicit.has(label)
-          ? refineExisting(explicit.get(label))
-          : synthesizeClosed((extraEdges.get(patternNodeId)?.get(label)) || [])
-      }));
-      return result;
+      if (values.length > 0) labels = commonLabels(values);
+    } else {
+      labels = [...new Set([...labels, ...values.map((value) => value.tag)])].sort(compareLabels);
     }
-
-    if (baseNode.kind === NODE_KIND.CLOSED_UNION || baseNode.kind === NODE_KIND.OPEN_UNION) {
-      const values = occurrences.get(patternNodeId) || [];
-      const explicit = new Map(baseNode.edges.map((edge) => [edge.label, edge.target]));
-      let tags = [...explicit.keys()].sort((a, b) => Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8")));
-      if (values.length > 0) {
-        const observed = [...new Set(values.map((node) => {
-          if (!isVariant(node)) throw new Error("Expected Variant while refining union pattern");
-          return node.tag;
-        }))].sort((a, b) => Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8")));
-        if (baseNode.kind === NODE_KIND.CLOSED_UNION) {
-          for (const tag of observed) {
-            if (!explicit.has(tag)) {
-              throw new Error(`Closed union pattern does not match observed tag '${tag}'`);
-            }
-          }
-        } else {
-          tags = [...new Set([...tags, ...observed])].sort((a, b) => Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8")));
-        }
-      }
-      result.edges = tags.map((label) => ({
-        label,
-        target: explicit.has(label)
-          ? refineExisting(explicit.get(label))
-          : synthesizeClosed((extraEdges.get(patternNodeId)?.get(label)) || [])
-      }));
-      return result;
-    }
-
-    throw new Error(`Unknown pattern node kind: ${baseNode.kind}`);
+    result.edges = labels.map((label) => ({
+      label,
+      target: targets.has(label) ? refine(targets.get(label)) : synthesizeClosed(fieldValues(values, label))
+    }));
+    return result;
   }
 
-  const root = refineExisting(0);
-
-  const discovered = [];
-  const assigned = new Map();
-  function assign(node) {
-    if (assigned.has(node)) return;
-    const id = discovered.length;
-    assigned.set(node, id);
-    discovered.push(node);
-    const edges = [...(node.edges || [])].sort((a, b) => Buffer.compare(Buffer.from(a.label, "utf8"), Buffer.from(b.label, "utf8")));
-    for (const edge of edges) {
-      assign(edge.target);
-    }
-  }
-  assign(root);
-
-  const dictionary = [...new Set(discovered.flatMap((node) => (node.edges || []).map((edge) => edge.label)))].sort((a, b) =>
-    Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"))
-  );
-  const symbolIds = new Map(dictionary.map((label, index) => [label, index]));
-
-  return canonicalizePattern({
-    dictionary,
-    nodes: discovered.map((node) => ({
-      kind: node.kind,
-      edges: [...(node.edges || [])]
-        .sort((a, b) => symbolIds.get(a.label) - symbolIds.get(b.label))
-        .map((edge) => ({
-          label: edge.label,
-          symbolId: symbolIds.get(edge.label),
-          target: assigned.get(edge.target)
-        }))
-    }))
-  });
+  return canonicalizePattern(patternOfNodeGraph(refine(0)));
 }
 
 function coerceValueForPattern(pattern, value) {
   const base = normalizePattern(pattern);
-  let result;
-  const stack = [{
-    patternNodeId: 0,
-    currentValue: value,
-    assign(coercedValue) {
-      result = coercedValue;
-    }
-  }];
+  const result = { value };
+  const stack = [[0, value, result, "value"]];
 
   while (stack.length > 0) {
-    const frame = stack.pop();
-    if (frame.passthrough) {
-      frame.assign();
-      continue;
-    }
-    const patternNode = base.nodes[frame.patternNodeId];
-    if (!patternNode) {
-      throw new Error(`Unknown pattern node ${frame.patternNodeId}`);
-    }
+    const [nodeId, current, parent, key] = stack.pop();
+    const { kind, edges } = nodeOfPattern(base, nodeId);
 
-    switch (patternNode.kind) {
-      case NODE_KIND.ANY:
-        frame.assign(frame.currentValue);
-        break;
-
-      case NODE_KIND.CLOSED_PRODUCT:
-      case NODE_KIND.OPEN_PRODUCT: {
-        let productValue = frame.currentValue;
-        if (isVariant(frame.currentValue)) {
-          productValue = Value.product({ [frame.currentValue.tag]: frame.currentValue.value });
-        }
-        if (!isProduct(productValue)) {
-          throw new Error(`Expected Product for pattern node ${frame.patternNodeId}`);
-        }
-
-        const explicitTargets = new Map(patternNode.edges.map((edge) => [edge.label, edge.target]));
-        const product = {};
-        frame.assign(Value.product(product));
-        const entries = Object.entries(productValue.product);
-        for (let i = entries.length - 1; i >= 0; i--) {
-          const [label, childValue] = entries[i];
-          const target = explicitTargets.get(label);
-          if (target == null) {
-            stack.push({
-              assign() {
-                setOwnField(product, label, childValue);
-              },
-              passthrough: true
-            });
-          } else {
-            stack.push({
-              patternNodeId: target,
-              currentValue: childValue,
-              assign(coercedValue) {
-                setOwnField(product, label, coercedValue);
-              }
-            });
-          }
-        }
-        break;
+    if (isProductKind(kind)) {
+      const source = isVariant(current) ? Value.product({ [current.tag]: current.value }) : current;
+      if (!isProduct(source)) {
+        throw new Error(`Expected Product for pattern node ${nodeId}`);
       }
-
-      case NODE_KIND.CLOSED_UNION:
-      case NODE_KIND.OPEN_UNION: {
-        if (!isVariant(frame.currentValue)) {
-          throw new Error(`Expected Variant for pattern node ${frame.patternNodeId}`);
-        }
-        const target = patternNode.edges.find((edge) => edge.label === frame.currentValue.tag)?.target;
-        const variant = Value.variant(frame.currentValue.tag, undefined);
-        frame.assign(variant);
-        if (target == null) {
-          variant.value = frame.currentValue.value;
-        } else {
-          stack.push({
-            patternNodeId: target,
-            currentValue: frame.currentValue.value,
-            assign(coercedValue) {
-              variant.value = coercedValue;
-            }
-          });
-        }
-        break;
+      const targets = new Map(edges.map(({ label, target }) => [label, target]));
+      const product = {};
+      setOwnField(parent, key, Value.product(product));
+      const entries = Object.entries(source.product);
+      for (const [label, child] of entries) {
+        setOwnField(product, label, child);
       }
-
-      default:
-        throw new Error(`Unknown pattern node kind: ${patternNode.kind}`);
+      for (const [label, child] of entries.reverse()) {
+        if (targets.has(label)) stack.push([targets.get(label), child, product, label]);
+      }
+    } else if (kind !== NODE_KIND.ANY) {
+      if (!isVariant(current)) {
+        throw new Error(`Expected Variant for pattern node ${nodeId}`);
+      }
+      const variant = Value.variant(current.tag, current.value);
+      setOwnField(parent, key, variant);
+      const edge = edges.find(({ label }) => label === current.tag);
+      if (edge) stack.push([edge.target, current.value, variant, "value"]);
     }
   }
 
-  return result;
+  return result.value;
 }
 
 export { deriveClosedPattern, exportPatternGraph, refinePatternForValue, coerceValueForPattern, canonicalizePattern, intersectPropertyListPatterns, NODE_KIND };

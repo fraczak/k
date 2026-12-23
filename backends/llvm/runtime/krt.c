@@ -8,9 +8,9 @@ enum {
   K_ARENA_BLOCK_SIZE = 4194304
 };
 
+/* Generated code uses these numbers and the offsets in `k_value` and `k_field`, see kvm2llvm.mjs. */
 typedef enum {
-  K_VALUE_UNIT,
-  K_VALUE_PRODUCT,
+  K_VALUE_PRODUCT = 1,
   K_VALUE_VARIANT,
   K_VALUE_FORWARDED = 99
 } k_value_kind;
@@ -51,6 +51,7 @@ struct k_rt {
   k_value *bit0_cache;
   k_value *bit1_cache;
   int has_reusable_blocks;
+  k_arena_block *spare_blocks; // freed by a compaction and kept for the next one
 };
 
 static size_t align_size(size_t size) {
@@ -59,24 +60,25 @@ static size_t align_size(size_t size) {
 }
 
 static k_arena_block *reuse_arena_block(k_rt *rt, size_t size) {
-  if (rt == NULL || !rt->has_reusable_blocks) return NULL;
-  k_arena_block **link = rt == NULL || rt->blocks == NULL ? NULL : &rt->blocks->next;
-  int saw_reusable = 0;
-  while (link != NULL && *link != NULL) {
+  if (!rt->has_reusable_blocks || rt->blocks == NULL) return NULL;
+  rt->has_reusable_blocks = 0;
+  for (k_arena_block **link = &rt->blocks->next; *link != NULL; link = &(*link)->next) {
     k_arena_block *block = *link;
-    if (block->used == 0) {
-      saw_reusable = 1;
-      if (block->capacity >= size) {
-        *link = block->next;
-        block->next = rt->blocks;
-        rt->blocks = block;
-        return block;
-      }
-    }
-    link = &block->next;
+    if (block->used != 0) continue;
+    rt->has_reusable_blocks = 1;
+    if (block->capacity < size) continue;
+    *link = block->next;
+    block->next = rt->blocks;
+    rt->blocks = block;
+    return block;
   }
-  rt->has_reusable_blocks = saw_reusable;
   return NULL;
+}
+
+static k_arena_block *take_block(k_arena_block **list) {
+  k_arena_block *block = *list;
+  if (block != NULL) *list = block->next;
+  return block;
 }
 
 static void *rt_alloc(k_rt *rt, size_t size) {
@@ -87,7 +89,8 @@ static void *rt_alloc(k_rt *rt, size_t size) {
     block = reuse_arena_block(rt, size);
     if (block == NULL) {
       size_t capacity = size > K_ARENA_BLOCK_SIZE ? size : K_ARENA_BLOCK_SIZE;
-      block = malloc(sizeof(k_arena_block) + capacity);
+      if (capacity == K_ARENA_BLOCK_SIZE) block = take_block(&rt->spare_blocks);
+      if (block == NULL) block = malloc(sizeof(k_arena_block) + capacity);
       if (block == NULL) {
         fprintf(stderr, "kVM: could not allocate a %zu-byte arena block\n", capacity);
         abort();
@@ -107,29 +110,15 @@ void *k_rt_alloc(k_rt *rt, size_t size) {
   return rt_alloc(rt, size);
 }
 
-static void *rt_zalloc(k_rt *rt, size_t count, size_t size) {
-  if (count != 0 && size > ((size_t)-1) / count) abort();
-  size_t bytes = count * size;
-  void *ptr = rt_alloc(rt, bytes);
-  if (ptr == NULL) return NULL;
-  memset(ptr, 0, bytes);
-  return ptr;
+static char *copy_text(char *copy, const char *text, size_t length) {
+  if (copy == NULL) abort();
+  if (length > 0) memcpy(copy, text, length);
+  copy[length] = 0;
+  return copy;
 }
 
 static char *rt_memdup_text(k_rt *rt, const char *text, size_t length) {
-  char *copy = rt_alloc(rt, length + 1);
-  if (copy == NULL) abort();
-  if (length > 0) memcpy(copy, text, length);
-  copy[length] = 0;
-  return copy;
-}
-
-static char *heap_memdup_text(const char *text, size_t length) {
-  char *copy = malloc(length + 1);
-  if (copy == NULL) abort();
-  if (length > 0) memcpy(copy, text, length);
-  copy[length] = 0;
-  return copy;
+  return copy_text(rt_alloc(rt, length + 1), text, length);
 }
 
 static int bytes_equal(const char *a, size_t a_length, const char *b, size_t b_length) {
@@ -137,8 +126,6 @@ static int bytes_equal(const char *a, size_t a_length, const char *b, size_t b_l
   if (a == b) return 1;
   return a_length == 0 || memcmp(a, b, a_length) == 0;
 }
-
-static int is_empty_product(k_value *value);
 
 static int numeric_label_index(const char *label, size_t label_length, size_t *out) {
   if (label == NULL || label_length == 0) return 0;
@@ -154,46 +141,45 @@ static int numeric_label_index(const char *label, size_t label_length, size_t *o
   return 1;
 }
 
-static k_value *alloc_value(k_rt *rt, k_value_kind kind) {
-  if (rt == NULL) return NULL;
-  k_value *value = rt_alloc(rt, sizeof(k_value));
-  if (value == NULL) abort();
-  value->kind = kind;
-  value->rt = rt;
-  return value;
-}
-
 static k_value *alloc_product_value(k_rt *rt, size_t count) {
   if (rt == NULL) return NULL;
   size_t header_size = align_size(sizeof(k_value));
-  if (count != 0 && sizeof(k_field) > (((size_t)-1) - header_size) / count) abort();
+  if (count > (((size_t)-1) - header_size) / sizeof(k_field)) abort();
   size_t fields_size = count * sizeof(k_field);
   unsigned char *memory = rt_alloc(rt, header_size + fields_size);
-  if (memory == NULL) abort();
   k_value *product = (k_value *)memory;
   product->kind = K_VALUE_PRODUCT;
   product->rt = rt;
   product->as.product.count = 0;
   product->as.product.capacity = count;
   product->as.product.fields = count == 0 ? NULL : (k_field *)(memory + header_size);
-  if (fields_size > 0) memset(product->as.product.fields, 0, fields_size);
+  if (count > 0) memset(product->as.product.fields, 0, fields_size);
   return product;
+}
+
+static k_value *alloc_variant_value(k_rt *rt, const char *tag, size_t tag_length, k_value *payload) {
+  if (rt == NULL || tag == NULL) return NULL;
+  k_value *variant = rt_alloc(rt, sizeof(k_value));
+  variant->kind = K_VALUE_VARIANT;
+  variant->rt = rt;
+  variant->as.variant.tag = (char *)tag;
+  variant->as.variant.tag_length = tag_length;
+  variant->as.variant.payload = payload;
+  return variant;
 }
 
 k_rt *k_rt_new(void) {
   return calloc(1, sizeof(k_rt));
 }
 
-void k_rt_reset(k_rt *rt) {
-  if (rt == NULL) return;
-  int has_next = rt->blocks != NULL && rt->blocks->next != NULL;
-  for (k_arena_block *block = rt->blocks; block != NULL; block = block->next) {
-    block->used = 0;
-  }
+static void forget_cached_values(k_rt *rt) {
   rt->unit_cache = NULL;
   rt->bit0_cache = NULL;
   rt->bit1_cache = NULL;
-  rt->has_reusable_blocks = has_next;
+}
+
+void k_rt_reset(k_rt *rt) {
+  k_rt_rewind(rt, (k_rt_checkpoint){0});
 }
 
 k_rt_checkpoint k_rt_mark(k_rt *rt) {
@@ -206,23 +192,11 @@ k_rt_checkpoint k_rt_mark(k_rt *rt) {
 
 void k_rt_rewind(k_rt *rt, k_rt_checkpoint mark) {
   if (rt == NULL) return;
-  if (mark.block == NULL) {
-    k_rt_reset(rt);
-    return;
-  }
-  int has_reusable = 0;
-  for (k_arena_block *block = rt->blocks; block != NULL; block = block->next) {
-    if (block == (k_arena_block *)mark.block) {
-      block->used = mark.used;
-      break;
-    }
-    block->used = 0;
-    has_reusable = 1;
-  }
-  rt->unit_cache = NULL;
-  rt->bit0_cache = NULL;
-  rt->bit1_cache = NULL;
-  rt->has_reusable_blocks = has_reusable;
+  k_arena_block *block = rt->blocks;
+  rt->has_reusable_blocks = block != NULL && block != mark.block && block->next != NULL;
+  for (; block != NULL && block != mark.block; block = block->next) block->used = 0;
+  if (block != NULL) block->used = mark.used;
+  forget_cached_values(rt);
 }
 
 static int is_after_mark(k_rt *rt, const void *ptr, k_rt_checkpoint mark) {
@@ -237,28 +211,10 @@ static int is_after_mark(k_rt *rt, const void *ptr, k_rt_checkpoint mark) {
 }
 
 static size_t bytes_since_mark(k_rt *rt, k_rt_checkpoint mark) {
-  if (rt == NULL || rt->blocks == NULL) return 0;
-  k_arena_block *mb = (k_arena_block *)mark.block;
-  if (rt->blocks == mb) {
-    return rt->blocks->used >= mark.used ? rt->blocks->used - mark.used : 0;
-  }
   size_t total = 0;
-  if (mb == NULL) {
-    for (k_arena_block *b = rt->blocks; b != NULL; b = b->next) {
-      total += b->used;
-    }
-    return total;
-  }
-  for (k_arena_block *b = rt->blocks; b != NULL; b = b->next) {
-    if (b == mb) {
-      if (b->used > mark.used) {
-        total += (b->used - mark.used);
-      }
-      break;
-    }
-    total += b->used;
-  }
-  return total;
+  k_arena_block *block = rt->blocks;
+  for (; block != NULL && block != mark.block; block = block->next) total += block->used;
+  return block != NULL && block->used > mark.used ? total + block->used - mark.used : total;
 }
 
 /* The staging arena grows by adding blocks. Forwarding pointers and
@@ -322,45 +278,32 @@ static k_value *copy_value(k_rt *rt, k_value *root, k_rt *staging, k_rt_checkpoi
   return copy;
 }
 
+/*
+ * Drops the blocks after `mark`. Those of the standard size are kept for the next compaction, because
+ * malloc may give them back to the system each time. The newest comes first: the least of it is written,
+ * so that using it again touches the least memory.
+ */
 static void rt_rewind_and_free(k_rt *rt, k_rt_checkpoint mark) {
-  if (rt == NULL) return;
-  if (mark.block == NULL) {
-    k_arena_block *b = rt->blocks;
-    while (b != NULL) {
-      k_arena_block *next = b->next;
-      free(b);
-      b = next;
+  k_arena_block **link = &rt->spare_blocks;
+  while (rt->blocks != NULL && rt->blocks != mark.block) {
+    k_arena_block *block = take_block(&rt->blocks);
+    if (block->capacity == K_ARENA_BLOCK_SIZE) {
+      block->next = *link;
+      *link = block;
+      link = &block->next;
+    } else {
+      free(block);
     }
-    rt->blocks = NULL;
-    rt->unit_cache = NULL;
-    rt->bit0_cache = NULL;
-    rt->bit1_cache = NULL;
-    rt->has_reusable_blocks = 0;
-    return;
   }
-  k_arena_block *b = rt->blocks;
-  while (b != NULL && b != (k_arena_block *)mark.block) {
-    k_arena_block *next = b->next;
-    free(b);
-    b = next;
-  }
-  rt->blocks = (k_arena_block *)mark.block;
-  if (rt->blocks != NULL) {
-    rt->blocks->used = mark.used;
-  }
-  rt->unit_cache = NULL;
-  rt->bit0_cache = NULL;
-  rt->bit1_cache = NULL;
+  if (rt->blocks != NULL) rt->blocks->used = mark.used;
+  forget_cached_values(rt);
   rt->has_reusable_blocks = 0;
 }
 
 k_value *k_rt_compact(k_rt *rt, k_value *root, k_rt_tail_mark *tm) {
   if (rt == NULL || root == NULL || tm == NULL) return root;
 
-  size_t bytes = bytes_since_mark(rt, tm->last_mark);
-  if (bytes < 4194304) {
-    return root;
-  }
+  if (bytes_since_mark(rt, tm->last_mark) < K_ARENA_BLOCK_SIZE) return root;
 
   if (!is_after_mark(rt, root, tm->base_mark)) {
     rt_rewind_and_free(rt, tm->base_mark);
@@ -368,9 +311,10 @@ k_value *k_rt_compact(k_rt *rt, k_value *root, k_rt_tail_mark *tm) {
     return root;
   }
 
-  k_rt staging = {0};
+  k_rt staging = {.spare_blocks = rt->spare_blocks};
   k_value *new_root = copy_value(rt, root, &staging, tm->base_mark);
 
+  rt->spare_blocks = staging.spare_blocks;
   rt_rewind_and_free(rt, tm->base_mark);
 
   // Keep the copied values at their existing addresses after adopting the blocks.
@@ -384,35 +328,22 @@ k_value *k_rt_compact(k_rt *rt, k_value *root, k_rt_tail_mark *tm) {
 
 void k_rt_free(k_rt *rt) {
   if (rt == NULL) return;
-  k_arena_block *block = rt->blocks;
-  while (block != NULL) {
-    k_arena_block *next = block->next;
-    free(block);
-    block = next;
-  }
+  rt_rewind_and_free(rt, (k_rt_checkpoint){0});
+  while (rt->spare_blocks != NULL) free(take_block(&rt->spare_blocks));
   free(rt);
 }
 
 k_value *k_unit(k_rt *rt) {
   if (rt == NULL) return NULL;
-  if (rt->unit_cache != NULL) return rt->unit_cache;
-  k_value *unit = alloc_product_value(rt, 0);
-  if (unit == NULL) return NULL;
-  rt->unit_cache = unit;
-  return unit;
+  if (rt->unit_cache == NULL) rt->unit_cache = alloc_product_value(rt, 0);
+  return rt->unit_cache;
 }
 
 static k_value *k_bit(k_rt *rt, int bit) {
   if (rt == NULL) return NULL;
   k_value **cache = bit ? &rt->bit1_cache : &rt->bit0_cache;
-  if (*cache != NULL) return *cache;
-  k_value *variant = alloc_value(rt, K_VALUE_VARIANT);
-  if (variant == NULL) return NULL;
-  variant->as.variant.tag = bit ? "1" : "0";
-  variant->as.variant.tag_length = 1;
-  variant->as.variant.payload = k_unit(rt);
-  *cache = variant;
-  return variant;
+  if (*cache == NULL) *cache = alloc_variant_value(rt, bit ? "1" : "0", 1, k_unit(rt));
+  return *cache;
 }
 
 k_value *k_bit0(k_rt *rt) {
@@ -427,19 +358,23 @@ k_value *k_product(k_rt *rt, size_t count) {
   return alloc_product_value(rt, count);
 }
 
+/* The field `label` of `product`. It is looked for first at index `hint`. */
+static k_field *find_field(k_value *product, size_t hint, const char *label, size_t label_length) {
+  k_field *fields = product->as.product.fields;
+  size_t count = product->as.product.count;
+  if (hint < count && bytes_equal(fields[hint].label, fields[hint].label_length, label, label_length)) return &fields[hint];
+  for (size_t i = 0; i < count; i++) {
+    if (bytes_equal(fields[i].label, fields[i].label_length, label, label_length)) return &fields[i];
+  }
+  return NULL;
+}
+
 k_value *k_product_get_n(k_value *product, const char *label, size_t label_length) {
   if (product == NULL || product->kind != K_VALUE_PRODUCT || label == NULL) return NULL;
   size_t index = 0;
-  if (numeric_label_index(label, label_length, &index) && index < product->as.product.count) {
-    k_field *field = &product->as.product.fields[index];
-    if (bytes_equal(field->label, field->label_length, label, label_length)) return field->value;
-  }
-  for (size_t i = 0; i < product->as.product.count; i++) {
-    if (bytes_equal(product->as.product.fields[i].label, product->as.product.fields[i].label_length, label, label_length)) {
-      return product->as.product.fields[i].value;
-    }
-  }
-  return NULL;
+  numeric_label_index(label, label_length, &index);
+  k_field *field = find_field(product, index, label, label_length);
+  return field == NULL ? NULL : field->value;
 }
 
 void k_product_set_at(k_value *product, size_t index, const char *label, size_t label_length, k_value *value) {
@@ -458,46 +393,23 @@ k_value *k_product_get_at(k_value *product, size_t index) {
 
 static void k_product_set_internal(k_value *product, const char *label, size_t label_length, k_value *value, int borrow_label) {
   if (product == NULL || product->kind != K_VALUE_PRODUCT || label == NULL) return;
-  size_t numeric_index = 0;
-  if (numeric_label_index(label, label_length, &numeric_index) &&
-      numeric_index < product->as.product.capacity &&
-      numeric_index <= product->as.product.count) {
-    k_field *field = &product->as.product.fields[numeric_index];
-    if (numeric_index == product->as.product.count) {
-      field->label = borrow_label ? (char *)label : rt_memdup_text(product->rt, label, label_length);
-      field->label_length = label_length;
-      field->value = value;
-      product->as.product.count++;
-      return;
+  size_t count = product->as.product.count;
+  size_t capacity = product->as.product.capacity;
+  size_t index = 0;
+  int is_next = numeric_label_index(label, label_length, &index) && index == count && index < capacity;
+  k_field *field = is_next ? NULL : find_field(product, index, label, label_length);
+  if (field == NULL) {
+    if (count == capacity) {
+      k_value *grown = alloc_product_value(product->rt, capacity == 0 ? 1 : capacity * 2);
+      if (count > 0) memcpy(grown->as.product.fields, product->as.product.fields, count * sizeof(k_field));
+      product->as.product.fields = grown->as.product.fields;
+      product->as.product.capacity = grown->as.product.capacity;
     }
-    if (bytes_equal(field->label, field->label_length, label, label_length)) {
-      field->value = value;
-      return;
-    }
+    field = &product->as.product.fields[product->as.product.count++];
+    field->label = borrow_label ? (char *)label : rt_memdup_text(product->rt, label, label_length);
+    field->label_length = label_length;
   }
-
-  for (size_t i = 0; i < product->as.product.count; i++) {
-    if (bytes_equal(product->as.product.fields[i].label, product->as.product.fields[i].label_length, label, label_length)) {
-      product->as.product.fields[i].value = value;
-      return;
-    }
-  }
-
-  if (product->as.product.count == product->as.product.capacity) {
-    size_t capacity = product->as.product.capacity == 0 ? 1 : product->as.product.capacity * 2;
-    k_field *fields = rt_zalloc(product->rt, capacity, sizeof(k_field));
-    if (fields == NULL) abort();
-    if (product->as.product.count > 0) {
-      memcpy(fields, product->as.product.fields, product->as.product.count * sizeof(k_field));
-    }
-    product->as.product.fields = fields;
-    product->as.product.capacity = capacity;
-  }
-
-  size_t index = product->as.product.count++;
-  product->as.product.fields[index].label = borrow_label ? (char *)label : rt_memdup_text(product->rt, label, label_length);
-  product->as.product.fields[index].label_length = label_length;
-  product->as.product.fields[index].value = value;
+  field->value = value;
 }
 
 void k_product_set_n(k_value *product, const char *label, size_t label_length, k_value *value) {
@@ -518,17 +430,14 @@ k_value *k_product_get(k_value *product, const char *label) {
   return k_product_get_n(product, label, strlen(label));
 }
 
+static int is_empty_product(k_value *value) {
+  return value != NULL && value->kind == K_VALUE_PRODUCT && value->as.product.count == 0;
+}
+
 static k_value *k_variant_internal(k_rt *rt, const char *tag, size_t tag_length, k_value *payload, int borrow_tag) {
-  if (tag == NULL) return NULL;
-  if (rt != NULL && tag_length == 1 && is_empty_product(payload) && (tag[0] == '0' || tag[0] == '1')) {
-    return tag[0] == '0' ? k_bit0(rt) : k_bit1(rt);
-  }
-  k_value *variant = alloc_value(rt, K_VALUE_VARIANT);
-  if (variant == NULL) return NULL;
-  variant->as.variant.tag = borrow_tag ? (char *)tag : rt_memdup_text(rt, tag, tag_length);
-  variant->as.variant.tag_length = tag_length;
-  variant->as.variant.payload = payload;
-  return variant;
+  if (rt == NULL || tag == NULL) return NULL;
+  if (tag_length == 1 && (tag[0] == '0' || tag[0] == '1') && is_empty_product(payload)) return k_bit(rt, tag[0] == '1');
+  return alloc_variant_value(rt, borrow_tag ? tag : rt_memdup_text(rt, tag, tag_length), tag_length, payload);
 }
 
 k_value *k_variant_n(k_rt *rt, const char *tag, size_t tag_length, k_value *payload) {
@@ -540,26 +449,11 @@ k_value *k_variant_borrowed_n(k_rt *rt, const char *tag, size_t tag_length, k_va
 }
 
 k_value *k_variant_borrowed_direct_n(k_rt *rt, const char *tag, size_t tag_length, k_value *payload) {
-  if (tag == NULL) return NULL;
-  k_value *variant = alloc_value(rt, K_VALUE_VARIANT);
-  if (variant == NULL) return NULL;
-  variant->as.variant.tag = (char *)tag;
-  variant->as.variant.tag_length = tag_length;
-  variant->as.variant.payload = payload;
-  return variant;
+  return alloc_variant_value(rt, tag, tag_length, payload);
 }
 
 k_value *k_variant_unit_borrowed_n(k_rt *rt, const char *tag, size_t tag_length) {
-  if (tag == NULL) return NULL;
-  if (rt != NULL && tag_length == 1 && (tag[0] == '0' || tag[0] == '1')) {
-    return tag[0] == '0' ? k_bit0(rt) : k_bit1(rt);
-  }
-  k_value *variant = alloc_value(rt, K_VALUE_VARIANT);
-  if (variant == NULL) return NULL;
-  variant->as.variant.tag = (char *)tag;
-  variant->as.variant.tag_length = tag_length;
-  variant->as.variant.payload = k_unit(rt);
-  return variant;
+  return k_variant_internal(rt, tag, tag_length, k_unit(rt), 1);
 }
 
 k_value *k_variant(k_rt *rt, const char *tag, k_value *payload) {
@@ -592,81 +486,36 @@ int k_equal(k_value *a, k_value *b) {
   if (a == NULL || b == NULL) return 0;
   if (a->kind != b->kind) return 0;
 
-  if (a->kind == K_VALUE_UNIT) return 1;
-
   if (a->kind == K_VALUE_VARIANT) {
-    return bytes_equal(a->as.variant.tag, a->as.variant.tag_length, b->as.variant.tag, b->as.variant.tag_length) &&
+    return k_variant_tag_matches(b, a->as.variant.tag, a->as.variant.tag_length) &&
       k_equal(a->as.variant.payload, b->as.variant.payload);
   }
 
-  if (a->kind == K_VALUE_PRODUCT) {
-    if (a->as.product.count != b->as.product.count) return 0;
-    for (size_t i = 0; i < a->as.product.count; i++) {
-      k_value *b_field = k_product_get_n(b, a->as.product.fields[i].label, a->as.product.fields[i].label_length);
-      if (!k_equal(a->as.product.fields[i].value, b_field)) return 0;
-    }
-    return 1;
+  if (a->kind != K_VALUE_PRODUCT || a->as.product.count != b->as.product.count) return 0;
+  for (size_t i = 0; i < a->as.product.count; i++) {
+    k_field *field = &a->as.product.fields[i];
+    if (!k_equal(field->value, k_product_get_n(b, field->label, field->label_length))) return 0;
   }
-
-  return 0;
-}
-
-static int is_empty_product(k_value *value) {
-  return value != NULL &&
-    value->kind == K_VALUE_PRODUCT &&
-    value->as.product.count == 0;
+  return 1;
 }
 
 static void print_json_string_n(FILE *out, const char *text, size_t length) {
+  static const char escaped[] = "\"\\\b\f\n\r\t";
+  static const char letters[] = "\"\\bfnrt";
   fputc('"', out);
   for (size_t i = 0; i < length; i++) {
     unsigned char ch = (unsigned char)text[i];
-    switch (ch) {
-      case '"':
-        fputs("\\\"", out);
-        break;
-      case '\\':
-        fputs("\\\\", out);
-        break;
-      case '\b':
-        fputs("\\b", out);
-        break;
-      case '\f':
-        fputs("\\f", out);
-        break;
-      case '\n':
-        fputs("\\n", out);
-        break;
-      case '\r':
-        fputs("\\r", out);
-        break;
-      case '\t':
-        fputs("\\t", out);
-        break;
-      default:
-        if (ch < 0x20) {
-          fprintf(out, "\\u%04x", ch);
-        } else {
-          fputc(ch, out);
-        }
-        break;
-    }
+    const char *found = ch == 0 ? NULL : strchr(escaped, ch);
+    if (found != NULL) fprintf(out, "\\%c", letters[found - escaped]);
+    else if (ch < 0x20) fprintf(out, "\\u%04x", ch);
+    else fputc(ch, out);
   }
   fputc('"', out);
-}
-
-static void print_json_string(FILE *out, const char *text) {
-  print_json_string_n(out, text, strlen(text));
 }
 
 void k_print_json(FILE *out, k_value *value) {
   if (value == NULL) {
     fputs("null", out);
-    return;
-  }
-
-  if (value->kind == K_VALUE_UNIT) {
-    fputs("{}", out);
     return;
   }
 
@@ -712,73 +561,13 @@ typedef struct {
   int ok;
 } bit_writer;
 
-#define K_PATTERN_EDGE(label, target) {label, sizeof(label) - 1, target}
-
-static k_pattern_edge core_edges_0[] = {K_PATTERN_EDGE("cons", 1), K_PATTERN_EDGE("nil", 3)};
-static k_pattern_edge core_edges_1[] = {K_PATTERN_EDGE("car", 2), K_PATTERN_EDGE("cdr", 0)};
-static k_pattern_edge core_edges_2[] = {K_PATTERN_EDGE("any", 3), K_PATTERN_EDGE("closed-product", 4), K_PATTERN_EDGE("closed-union", 4), K_PATTERN_EDGE("open-product", 4), K_PATTERN_EDGE("open-union", 4)};
-static k_pattern_edge core_edges_4[] = {K_PATTERN_EDGE("cons", 5), K_PATTERN_EDGE("nil", 3)};
-static k_pattern_edge core_edges_5[] = {K_PATTERN_EDGE("car", 6), K_PATTERN_EDGE("cdr", 4)};
-static k_pattern_edge core_edges_6[] = {K_PATTERN_EDGE("label", 7), K_PATTERN_EDGE("target", 25)};
-static k_pattern_edge core_edges_7[] = {K_PATTERN_EDGE("cons", 8), K_PATTERN_EDGE("nil", 3)};
-static k_pattern_edge core_edges_8[] = {K_PATTERN_EDGE("car", 9), K_PATTERN_EDGE("cdr", 7)};
-static k_pattern_edge core_edges_9[] = {K_PATTERN_EDGE("ascii", 10), K_PATTERN_EDGE("bmp_common", 12), K_PATTERN_EDGE("bmp_private_use", 17), K_PATTERN_EDGE("plane0", 20), K_PATTERN_EDGE("supplementary_plane1", 21), K_PATTERN_EDGE("supplementary_planes2_16", 22)};
-static k_pattern_edge core_edges_10[] = {K_PATTERN_EDGE("0", 11), K_PATTERN_EDGE("1", 11), K_PATTERN_EDGE("2", 11), K_PATTERN_EDGE("3", 11), K_PATTERN_EDGE("4", 11), K_PATTERN_EDGE("5", 11), K_PATTERN_EDGE("6", 11)};
-static k_pattern_edge core_edges_11[] = {K_PATTERN_EDGE("0", 3), K_PATTERN_EDGE("1", 3)};
-static k_pattern_edge core_edges_12[] = {K_PATTERN_EDGE("hi", 13), K_PATTERN_EDGE("lo", 16)};
-static k_pattern_edge core_edges_13[] = {K_PATTERN_EDGE("h08_0F", 14), K_PATTERN_EDGE("h10_7F", 10), K_PATTERN_EDGE("h80_CF", 10), K_PATTERN_EDGE("hD0_D7", 14), K_PATTERN_EDGE("hF9", 3), K_PATTERN_EDGE("hFA_FB", 15), K_PATTERN_EDGE("hFC_FD", 15), K_PATTERN_EDGE("hFE_FF", 15)};
-static k_pattern_edge core_edges_14[] = {K_PATTERN_EDGE("0", 11), K_PATTERN_EDGE("1", 11), K_PATTERN_EDGE("2", 11)};
-static k_pattern_edge core_edges_15[] = {K_PATTERN_EDGE("0", 11)};
-static k_pattern_edge core_edges_16[] = {K_PATTERN_EDGE("0", 11), K_PATTERN_EDGE("1", 11), K_PATTERN_EDGE("2", 11), K_PATTERN_EDGE("3", 11), K_PATTERN_EDGE("4", 11), K_PATTERN_EDGE("5", 11), K_PATTERN_EDGE("6", 11), K_PATTERN_EDGE("7", 11)};
-static k_pattern_edge core_edges_17[] = {K_PATTERN_EDGE("hi", 18), K_PATTERN_EDGE("lo", 16)};
-static k_pattern_edge core_edges_18[] = {K_PATTERN_EDGE("hE0_EF", 19), K_PATTERN_EDGE("hF0_F7", 14), K_PATTERN_EDGE("hF8", 3)};
-static k_pattern_edge core_edges_19[] = {K_PATTERN_EDGE("0", 11), K_PATTERN_EDGE("1", 11), K_PATTERN_EDGE("2", 11), K_PATTERN_EDGE("3", 11)};
-static k_pattern_edge core_edges_20[] = {K_PATTERN_EDGE("0", 11), K_PATTERN_EDGE("1", 11), K_PATTERN_EDGE("10", 11), K_PATTERN_EDGE("2", 11), K_PATTERN_EDGE("3", 11), K_PATTERN_EDGE("4", 11), K_PATTERN_EDGE("5", 11), K_PATTERN_EDGE("6", 11), K_PATTERN_EDGE("7", 11), K_PATTERN_EDGE("8", 11), K_PATTERN_EDGE("9", 11)};
-static k_pattern_edge core_edges_21[] = {K_PATTERN_EDGE("lo", 16), K_PATTERN_EDGE("mid", 16)};
-static k_pattern_edge core_edges_22[] = {K_PATTERN_EDGE("lo", 16), K_PATTERN_EDGE("mid", 16), K_PATTERN_EDGE("plane", 23)};
-static k_pattern_edge core_edges_23[] = {K_PATTERN_EDGE("p02_03", 15), K_PATTERN_EDGE("p04_07", 24), K_PATTERN_EDGE("p08_0F", 14), K_PATTERN_EDGE("p10", 3)};
-static k_pattern_edge core_edges_24[] = {K_PATTERN_EDGE("0", 11), K_PATTERN_EDGE("1", 11)};
-static k_pattern_edge core_edges_25[] = {K_PATTERN_EDGE("0", 25), K_PATTERN_EDGE("1", 25), K_PATTERN_EDGE("_", 3)};
-
-static k_pattern_node core_nodes[] = {
-  {KP_CLOSED_UNION, 2, core_edges_0},
-  {KP_CLOSED_PRODUCT, 2, core_edges_1},
-  {KP_CLOSED_UNION, 5, core_edges_2},
-  {KP_CLOSED_PRODUCT, 0, NULL},
-  {KP_CLOSED_UNION, 2, core_edges_4},
-  {KP_CLOSED_PRODUCT, 2, core_edges_5},
-  {KP_CLOSED_PRODUCT, 2, core_edges_6},
-  {KP_CLOSED_UNION, 2, core_edges_7},
-  {KP_CLOSED_PRODUCT, 2, core_edges_8},
-  {KP_CLOSED_UNION, 6, core_edges_9},
-  {KP_CLOSED_PRODUCT, 7, core_edges_10},
-  {KP_CLOSED_UNION, 2, core_edges_11},
-  {KP_CLOSED_PRODUCT, 2, core_edges_12},
-  {KP_CLOSED_UNION, 8, core_edges_13},
-  {KP_CLOSED_PRODUCT, 3, core_edges_14},
-  {KP_CLOSED_PRODUCT, 1, core_edges_15},
-  {KP_CLOSED_PRODUCT, 8, core_edges_16},
-  {KP_CLOSED_PRODUCT, 2, core_edges_17},
-  {KP_CLOSED_UNION, 3, core_edges_18},
-  {KP_CLOSED_PRODUCT, 4, core_edges_19},
-  {KP_CLOSED_PRODUCT, 11, core_edges_20},
-  {KP_CLOSED_PRODUCT, 2, core_edges_21},
-  {KP_CLOSED_PRODUCT, 3, core_edges_22},
-  {KP_CLOSED_UNION, 4, core_edges_23},
-  {KP_CLOSED_PRODUCT, 2, core_edges_24},
-  {KP_CLOSED_UNION, 3, core_edges_25}
-};
-
-static k_pattern core_pattern = {26, core_nodes};
+static int is_product_kind(int kind) {
+  return kind == KP_OPEN_PRODUCT || kind == KP_CLOSED_PRODUCT;
+}
 
 static int choice_width(size_t cardinality) {
-  if (cardinality <= 1) return 0;
-  size_t choices = cardinality - 1;
   int width = 0;
-  while (choices > 0) {
-    width++;
-    choices >>= 1;
-  }
+  for (size_t last = cardinality == 0 ? 0 : cardinality - 1; last > 0; last >>= 1) width++;
   return width;
 }
 
@@ -801,6 +590,20 @@ static unsigned br_read_bits(bit_reader *reader, int width) {
   for (int i = 0; i < width; i++) {
     value = (value << 1) | (unsigned)br_read_bit(reader);
   }
+  return value;
+}
+
+/* The ordinal of one of `cardinality` choices; the reader fails if there is no such choice. */
+static size_t br_read_choice(bit_reader *reader, size_t cardinality) {
+  size_t ordinal = br_read_bits(reader, choice_width(cardinality));
+  if (ordinal >= cardinality) reader->ok = 0;
+  return reader->ok ? ordinal : 0;
+}
+
+/* A number whose lowest bit comes first */
+static unsigned br_read_low_first(bit_reader *reader, int width) {
+  unsigned value = 0;
+  for (int i = 0; i < width; i++) value |= (unsigned)br_read_bit(reader) << i;
   return value;
 }
 
@@ -837,355 +640,171 @@ static void bw_write_bits(bit_writer *writer, unsigned value, int width) {
   }
 }
 
+static void bw_write_low_first(bit_writer *writer, unsigned value, int width) {
+  for (int i = 0; i < width; i++) bw_write_bit(writer, (value >> i) & 1);
+}
+
 static void bw_flush(bit_writer *writer) {
-  if (writer->ok && writer->bit_count > 0) {
-    while (writer->ok && writer->bit_count != 0) bw_write_bit(writer, 0);
-  }
+  while (writer->ok && writer->bit_count != 0) bw_write_bit(writer, 0);
 }
 
 static k_value *decode_node(bit_reader *reader, k_pattern *pattern, size_t node_id, k_rt *rt) {
-  if (!reader->ok || node_id >= pattern->node_count) {
-    reader->ok = 0;
-    return NULL;
-  }
+  if (node_id >= pattern->node_count || pattern->nodes[node_id].kind == KP_ANY) reader->ok = 0;
+  if (!reader->ok) return NULL;
   k_pattern_node *node = &pattern->nodes[node_id];
-  if (node->kind == KP_ANY) {
-    reader->ok = 0;
-    return NULL;
-  }
-  if (node->kind == KP_OPEN_PRODUCT || node->kind == KP_CLOSED_PRODUCT) {
+  if (is_product_kind(node->kind)) {
     k_value *product = k_product(rt, node->edge_count);
-    if (product == NULL) {
-      reader->ok = 0;
-      return NULL;
-    }
-    for (size_t i = 0; i < node->edge_count; i++) {
+    if (product == NULL) reader->ok = 0;
+    for (size_t i = 0; i < node->edge_count && reader->ok; i++) {
       k_value *child = decode_node(reader, pattern, node->edges[i].target, rt);
-      if (!reader->ok) return NULL;
       k_product_set_at(product, i, node->edges[i].label, node->edges[i].label_length, child);
     }
     return product;
   }
-  if (node->kind == KP_OPEN_UNION || node->kind == KP_CLOSED_UNION) {
-    if (node->edge_count == 0) {
-      reader->ok = 0;
-      return NULL;
-    }
-    unsigned ordinal = br_read_bits(reader, choice_width(node->edge_count));
-    if (!reader->ok || ordinal >= node->edge_count) {
-      reader->ok = 0;
-      return NULL;
-    }
-    k_pattern_edge *edge = &node->edges[ordinal];
-    k_value *payload = decode_node(reader, pattern, edge->target, rt);
-    if (!reader->ok) return NULL;
-    return k_variant_borrowed_n(rt, edge->label, edge->label_length, payload);
-  }
-  reader->ok = 0;
-  return NULL;
+  size_t ordinal = br_read_choice(reader, node->edge_count);
+  if (!reader->ok) return NULL;
+  k_pattern_edge *edge = &node->edges[ordinal];
+  k_value *payload = decode_node(reader, pattern, edge->target, rt);
+  return reader->ok ? k_variant_borrowed_n(rt, edge->label, edge->label_length, payload) : NULL;
 }
 
-static int tag_is(k_value *value, const char *tag) {
-  const char *actual = k_variant_tag(value);
-  return actual != NULL && strcmp(actual, tag) == 0;
+/* A wire starts with its pattern as a value of `@core pattern`: a list of nodes, each a choice of
+ * five kinds (in the order below) and, but for `any`, a list of edges with a label and a target. */
+static const int NODE_KINDS[] = {KP_ANY, KP_CLOSED_PRODUCT, KP_CLOSED_UNION, KP_OPEN_PRODUCT, KP_OPEN_UNION};
+
+enum { LIST_CONS, LIST_NIL };
+
+/* Labels are lists of characters of six kinds. The kinds of a high byte or a plane are ranges:
+ * the first number, and the number of bits that count from there. */
+enum { CHAR_ASCII, CHAR_BMP_COMMON, CHAR_BMP_PRIVATE_USE, CHAR_PLANE0, CHAR_PLANE1, CHAR_PLANES2_16, CHAR_KIND_COUNT };
+
+typedef struct {
+  unsigned first;
+  int width;
+} k_range;
+
+static const k_range BMP_COMMON_HI[] = {{0x08, 3}, {0x10, 7}, {0x80, 7}, {0xd0, 3}, {0xf9, 0}, {0xfa, 1}, {0xfc, 1}, {0xfe, 1}};
+static const k_range BMP_PRIVATE_HI[] = {{0xe0, 4}, {0xf0, 3}, {0xf8, 0}};
+static const k_range PLANES2_16[] = {{2, 1}, {4, 2}, {8, 3}, {16, 0}};
+
+#define COUNT_OF(items) (sizeof(items) / sizeof((items)[0]))
+
+static unsigned read_range(bit_reader *reader, const k_range *ranges, size_t count) {
+  const k_range *range = &ranges[br_read_choice(reader, count)];
+  return range->first + br_read_low_first(reader, range->width);
 }
 
-static unsigned bits_to_integer(k_value *value) {
-  unsigned place = 1;
-  unsigned result = 0;
-  k_value *cursor = value;
-  for (;;) {
-    const char *tag = k_variant_tag(cursor);
-    if (tag == NULL) return 0;
-    if (strcmp(tag, "_") == 0) return result;
-    if (strcmp(tag, "1") == 0) result += place;
-    if (strcmp(tag, "0") != 0 && strcmp(tag, "1") != 0) return 0;
-    place <<= 1;
-    cursor = k_variant_payload(cursor);
-  }
+static void write_range(bit_writer *writer, const k_range *ranges, size_t count, unsigned value) {
+  size_t ordinal = count - 1;
+  while (ranges[ordinal].first > value) ordinal--;
+  bw_write_bits(writer, (unsigned)ordinal, choice_width(count));
+  bw_write_low_first(writer, value - ranges[ordinal].first, ranges[ordinal].width);
 }
 
-static unsigned bits_product_to_integer(k_value *value, int max_bit) {
-  unsigned result = 0;
-  char label[16];
-  for (int i = max_bit; i >= 0; i--) {
-    snprintf(label, sizeof(label), "%d", i);
-    k_value *bit = k_product_get(value, label);
-    result = (result << 1) | (tag_is(bit, "1") ? 1U : 0U);
+static unsigned read_codepoint(bit_reader *reader) {
+  size_t kind = br_read_choice(reader, CHAR_KIND_COUNT);
+  if (kind == CHAR_ASCII) return br_read_low_first(reader, 7);
+  if (kind == CHAR_PLANE0) {
+    unsigned bits = br_read_low_first(reader, 11); /* bit 10 comes third: labels are sorted as text */
+    return (bits & 3U) | ((bits & 4U) << 8) | ((bits >> 1) & 0x3fcU);
   }
-  return result;
+  if (kind == CHAR_BMP_COMMON || kind == CHAR_BMP_PRIVATE_USE) {
+    unsigned hi = kind == CHAR_BMP_COMMON ?
+      read_range(reader, BMP_COMMON_HI, COUNT_OF(BMP_COMMON_HI)) :
+      read_range(reader, BMP_PRIVATE_HI, COUNT_OF(BMP_PRIVATE_HI));
+    return (hi << 8) | br_read_low_first(reader, 8);
+  }
+  unsigned low = br_read_low_first(reader, 8);
+  low |= br_read_low_first(reader, 8) << 8;
+  return low | ((kind == CHAR_PLANE1 ? 1U : read_range(reader, PLANES2_16, COUNT_OF(PLANES2_16))) << 16);
 }
 
-static k_value *unit_value(k_rt *rt);
-
-static k_value *bits_product(k_rt *rt, int max_bit, unsigned value) {
-  k_value *bits = k_product(rt, (size_t)max_bit + 1);
-  char label[16];
-  for (int bit = 0; bit <= max_bit; bit++) {
-    snprintf(label, sizeof(label), "%d", bit);
-    k_product_set(bits, label, k_variant(rt, ((value >> bit) & 1U) ? "1" : "0", unit_value(rt)));
-  }
-  return bits;
-}
-
-static int decode_bmp_common_hi(k_value *value, unsigned *out) {
-  const char *tag = k_variant_tag(value);
-  if (tag == NULL) return 0;
-  if (strcmp(tag, "h08_0F") == 0) {
-    *out = 0x08U + bits_product_to_integer(k_variant_payload(value), 2);
-    return 1;
-  }
-  if (strcmp(tag, "h10_7F") == 0) {
-    *out = 0x10U + bits_product_to_integer(k_variant_payload(value), 6);
-    return 1;
-  }
-  if (strcmp(tag, "h80_CF") == 0) {
-    *out = 0x80U + bits_product_to_integer(k_variant_payload(value), 6);
-    return 1;
-  }
-  if (strcmp(tag, "hD0_D7") == 0) {
-    *out = 0xd0U + bits_product_to_integer(k_variant_payload(value), 2);
-    return 1;
-  }
-  if (strcmp(tag, "hF9") == 0) {
-    *out = 0xf9U;
-    return 1;
-  }
-  if (strcmp(tag, "hFA_FB") == 0) {
-    *out = 0xfaU + bits_product_to_integer(k_variant_payload(value), 0);
-    return 1;
-  }
-  if (strcmp(tag, "hFC_FD") == 0) {
-    *out = 0xfcU + bits_product_to_integer(k_variant_payload(value), 0);
-    return 1;
-  }
-  if (strcmp(tag, "hFE_FF") == 0) {
-    *out = 0xfeU + bits_product_to_integer(k_variant_payload(value), 0);
-    return 1;
-  }
-  return 0;
-}
-
-static int decode_bmp_private_hi(k_value *value, unsigned *out) {
-  const char *tag = k_variant_tag(value);
-  if (tag == NULL) return 0;
-  if (strcmp(tag, "hE0_EF") == 0) {
-    *out = 0xe0U + bits_product_to_integer(k_variant_payload(value), 3);
-    return 1;
-  }
-  if (strcmp(tag, "hF0_F7") == 0) {
-    *out = 0xf0U + bits_product_to_integer(k_variant_payload(value), 2);
-    return 1;
-  }
-  if (strcmp(tag, "hF8") == 0) {
-    *out = 0xf8U;
-    return 1;
-  }
-  return 0;
-}
-
-static int decode_plane_2_to_16(k_value *value, unsigned *out) {
-  const char *tag = k_variant_tag(value);
-  if (tag == NULL) return 0;
-  if (strcmp(tag, "p02_03") == 0) {
-    *out = 2U + bits_product_to_integer(k_variant_payload(value), 0);
-    return 1;
-  }
-  if (strcmp(tag, "p04_07") == 0) {
-    *out = 4U + bits_product_to_integer(k_variant_payload(value), 1);
-    return 1;
-  }
-  if (strcmp(tag, "p08_0F") == 0) {
-    *out = 8U + bits_product_to_integer(k_variant_payload(value), 2);
-    return 1;
-  }
-  if (strcmp(tag, "p10") == 0) {
-    *out = 16U;
-    return 1;
-  }
-  return 0;
-}
-
-static int unicode_value_to_codepoint(k_value *value, unsigned *out) {
-  const char *tag = k_variant_tag(value);
-  if (tag == NULL) return 0;
-  k_value *payload = k_variant_payload(value);
-  if (strcmp(tag, "ascii") == 0) {
-    *out = bits_product_to_integer(payload, 6);
-    return 1;
-  }
-  if (strcmp(tag, "plane0") == 0) {
-    *out = bits_product_to_integer(payload, 10);
-    return 1;
-  }
-  if (strcmp(tag, "bmp_common") == 0) {
-    unsigned hi = 0;
-    k_value *product = payload;
-    if (!decode_bmp_common_hi(k_product_get(product, "hi"), &hi)) return 0;
-    *out = (hi << 8) | bits_product_to_integer(k_product_get(product, "lo"), 7);
-    return 1;
-  }
-  if (strcmp(tag, "bmp_private_use") == 0) {
-    unsigned hi = 0;
-    k_value *product = payload;
-    if (!decode_bmp_private_hi(k_product_get(product, "hi"), &hi)) return 0;
-    *out = (hi << 8) | bits_product_to_integer(k_product_get(product, "lo"), 7);
-    return 1;
-  }
-  if (strcmp(tag, "supplementary_plane1") == 0) {
-    k_value *product = payload;
-    *out = 0x10000U |
-      (bits_product_to_integer(k_product_get(product, "mid"), 7) << 8) |
-      bits_product_to_integer(k_product_get(product, "lo"), 7);
-    return 1;
-  }
-  if (strcmp(tag, "supplementary_planes2_16") == 0) {
-    unsigned plane = 0;
-    k_value *product = payload;
-    if (!decode_plane_2_to_16(k_product_get(product, "plane"), &plane)) return 0;
-    *out = (plane << 16) |
-      (bits_product_to_integer(k_product_get(product, "mid"), 7) << 8) |
-      bits_product_to_integer(k_product_get(product, "lo"), 7);
-    return 1;
-  }
-  return 0;
-}
-
-static int utf8_append(char **text, size_t *length, size_t *capacity, unsigned cp) {
-  if (cp > 0x10ffffU || (cp >= 0xd800U && cp <= 0xdfffU)) return 0;
-  size_t needed = cp <= 0x7fU ? 1 : cp <= 0x7ffU ? 2 : cp <= 0xffffU ? 3 : 4;
-  if (*length + needed + 1 > *capacity) {
-    while (*length + needed + 1 > *capacity) *capacity *= 2;
-    char *grown = realloc(*text, *capacity);
-    if (grown == NULL) abort();
-    *text = grown;
-  }
-  unsigned char *out = (unsigned char *)(*text + *length);
+static void write_codepoint(bit_writer *writer, unsigned cp) {
   if (cp <= 0x7fU) {
-    out[0] = (unsigned char)cp;
+    bw_write_bits(writer, CHAR_ASCII, 3);
+    bw_write_low_first(writer, cp, 7);
   } else if (cp <= 0x7ffU) {
-    out[0] = (unsigned char)(0xc0U | (cp >> 6));
-    out[1] = (unsigned char)(0x80U | (cp & 0x3fU));
+    bw_write_bits(writer, CHAR_PLANE0, 3);
+    bw_write_low_first(writer, (cp & 3U) | ((cp >> 8) & 4U) | ((cp & 0x3fcU) << 1), 11);
   } else if (cp <= 0xffffU) {
-    out[0] = (unsigned char)(0xe0U | (cp >> 12));
-    out[1] = (unsigned char)(0x80U | ((cp >> 6) & 0x3fU));
-    out[2] = (unsigned char)(0x80U | (cp & 0x3fU));
+    int is_private = cp >= 0xe000U && cp <= 0xf8ffU;
+    bw_write_bits(writer, is_private ? CHAR_BMP_PRIVATE_USE : CHAR_BMP_COMMON, 3);
+    if (is_private) write_range(writer, BMP_PRIVATE_HI, COUNT_OF(BMP_PRIVATE_HI), cp >> 8);
+    else write_range(writer, BMP_COMMON_HI, COUNT_OF(BMP_COMMON_HI), cp >> 8);
+    bw_write_low_first(writer, cp, 8);
   } else {
-    out[0] = (unsigned char)(0xf0U | (cp >> 18));
-    out[1] = (unsigned char)(0x80U | ((cp >> 12) & 0x3fU));
-    out[2] = (unsigned char)(0x80U | ((cp >> 6) & 0x3fU));
-    out[3] = (unsigned char)(0x80U | (cp & 0x3fU));
+    bw_write_bits(writer, cp <= 0x1ffffU ? CHAR_PLANE1 : CHAR_PLANES2_16, 3);
+    bw_write_low_first(writer, cp, 16);
+    if (cp > 0x1ffffU) write_range(writer, PLANES2_16, COUNT_OF(PLANES2_16), cp >> 16);
   }
-  *length += needed;
-  (*text)[*length] = 0;
+}
+
+static int is_scalar_value(unsigned cp) {
+  return cp <= 0x10ffffU && (cp < 0xd800U || cp > 0xdfffU);
+}
+
+/* Appends `cp` to `text`, which has room for four more bytes; returns the new end. */
+static char *utf8_append(char *text, unsigned cp) {
+  int extra = (cp > 0x7fU) + (cp > 0x7ffU) + (cp > 0xffffU);
+  unsigned mark = extra == 0 ? 0U : (0xff00U >> (extra + 1)) & 0xffU;
+  *text++ = (char)(mark | (cp >> (6 * extra)));
+  while (extra-- > 0) *text++ = (char)(0x80U | ((cp >> (6 * extra)) & 0x3fU));
+  return text;
+}
+
+static int utf8_next_codepoint(const unsigned char **cursor, const unsigned char *end, unsigned *out) {
+  static const unsigned smallest[] = {0, 0x80U, 0x800U, 0x10000U};
+  const unsigned char *p = *cursor;
+  unsigned cp = *p++;
+  int extra = 0;
+  if (cp >= 0x80U) {
+    while (cp & (0x40U >> extra)) extra++;
+    if (extra == 0 || extra > 3) return 0;
+    cp &= 0x3fU >> extra;
+  }
+  for (int i = 0; i < extra; i++) {
+    if (p == end || (*p & 0xc0U) != 0x80U) return 0;
+    cp = (cp << 6) | (*p++ & 0x3fU);
+  }
+  if (cp < smallest[extra] || !is_scalar_value(cp)) return 0;
+  *out = cp;
+  *cursor = p;
   return 1;
 }
 
-static char *string_value_to_utf8(k_value *value, size_t *out_length) {
+static void *grow_array(void *items, size_t count, size_t size) {
+  void *grown = realloc(items, count * size);
+  if (grown == NULL) abort();
+  return grown;
+}
+
+static void read_edge(bit_reader *reader, k_pattern_edge *edge) {
   size_t capacity = 16;
-  size_t length = 0;
-  char *text = malloc(capacity);
-  if (text == NULL) abort();
-  text[0] = 0;
-  k_value *cursor = value;
-  for (;;) {
-    const char *tag = k_variant_tag(cursor);
-    if (tag == NULL) {
-      free(text);
-      return NULL;
+  char *label = grow_array(NULL, capacity, 1);
+  char *end = label;
+  while (br_read_choice(reader, 2) == LIST_CONS && reader->ok) {
+    unsigned cp = read_codepoint(reader);
+    if (!is_scalar_value(cp)) reader->ok = 0;
+    size_t length = (size_t)(end - label);
+    if (length + 5 > capacity) {
+      capacity *= 2;
+      label = grow_array(label, capacity, 1);
     }
-    if (strcmp(tag, "nil") == 0) {
-      text[length] = 0;
-      *out_length = length;
-      return text;
-    }
-    if (strcmp(tag, "cons") != 0) {
-      free(text);
-      return NULL;
-    }
-    k_value *pair = k_variant_payload(cursor);
-    k_value *car = k_product_get(pair, "car");
-    unsigned cp = 0;
-    if (!unicode_value_to_codepoint(car, &cp) || !utf8_append(&text, &length, &capacity, cp)) {
-      free(text);
-      return NULL;
-    }
-    cursor = k_product_get(pair, "cdr");
+    end = utf8_append(label + length, cp);
   }
-}
-
-static k_value *list_tail(k_value *list) {
-  k_value *payload = k_variant_payload(list);
-  return payload == NULL ? NULL : k_product_get(payload, "cdr");
-}
-
-static k_value *list_head(k_value *list) {
-  k_value *payload = k_variant_payload(list);
-  return payload == NULL ? NULL : k_product_get(payload, "car");
-}
-
-static size_t list_length(k_value *list) {
-  size_t count = 0;
-  k_value *cursor = list;
-  while (tag_is(cursor, "cons")) {
-    count++;
-    cursor = list_tail(cursor);
+  *end = 0;
+  edge->label = label;
+  edge->label_length = (size_t)(end - label);
+  /* The target is a list of digits that ends with `_`, the lowest first. */
+  size_t digit;
+  int place = 0;
+  while ((digit = br_read_choice(reader, 3)) != 2 && reader->ok) {
+    if (place < 32) edge->target |= digit << place++;
   }
-  return tag_is(cursor, "nil") ? count : 0;
-}
-
-static int node_kind_from_tag(const char *tag) {
-  if (strcmp(tag, "any") == 0) return KP_ANY;
-  if (strcmp(tag, "open-product") == 0) return KP_OPEN_PRODUCT;
-  if (strcmp(tag, "open-union") == 0) return KP_OPEN_UNION;
-  if (strcmp(tag, "closed-product") == 0) return KP_CLOSED_PRODUCT;
-  if (strcmp(tag, "closed-union") == 0) return KP_CLOSED_UNION;
-  return -1;
-}
-
-static k_pattern *pattern_from_k_value(k_value *value) {
-  size_t node_count = list_length(value);
-  if (node_count == 0 && !tag_is(value, "nil")) return NULL;
-  k_pattern *pattern = calloc(1, sizeof(k_pattern));
-  if (pattern == NULL) abort();
-  pattern->node_count = node_count;
-  pattern->nodes = calloc(node_count, sizeof(k_pattern_node));
-  if (node_count > 0 && pattern->nodes == NULL) abort();
-  k_value *cursor = value;
-  for (size_t node_index = 0; node_index < node_count; node_index++) {
-    k_value *node_value = list_head(cursor);
-    const char *node_tag = k_variant_tag(node_value);
-    int kind = node_tag == NULL ? -1 : node_kind_from_tag(node_tag);
-    if (kind < 0) return NULL;
-    pattern->nodes[node_index].kind = kind;
-    k_value *edges_list = k_variant_payload(node_value);
-    if (kind == KP_ANY) {
-      pattern->nodes[node_index].edge_count = 0;
-      pattern->nodes[node_index].edges = NULL;
-    } else {
-      size_t edge_count = list_length(edges_list);
-      pattern->nodes[node_index].edge_count = edge_count;
-      pattern->nodes[node_index].edges = calloc(edge_count, sizeof(k_pattern_edge));
-      if (edge_count > 0 && pattern->nodes[node_index].edges == NULL) abort();
-      k_value *edge_cursor = edges_list;
-      for (size_t edge_index = 0; edge_index < edge_count; edge_index++) {
-        k_value *edge = list_head(edge_cursor);
-        size_t label_length = 0;
-        char *label = string_value_to_utf8(k_product_get(edge, "label"), &label_length);
-        if (label == NULL) return NULL;
-        pattern->nodes[node_index].edges[edge_index].label = label;
-        pattern->nodes[node_index].edges[edge_index].label_length = label_length;
-        pattern->nodes[node_index].edges[edge_index].target = bits_to_integer(k_product_get(edge, "target"));
-        edge_cursor = list_tail(edge_cursor);
-      }
-    }
-    cursor = list_tail(cursor);
-  }
-  return pattern;
 }
 
 static void free_pattern(k_pattern *pattern) {
-  if (pattern == NULL || pattern == &core_pattern) return;
+  if (pattern == NULL) return;
   for (size_t i = 0; i < pattern->node_count; i++) {
     for (size_t j = 0; j < pattern->nodes[i].edge_count; j++) {
       free((void *)pattern->nodes[i].edges[j].label);
@@ -1194,6 +813,72 @@ static void free_pattern(k_pattern *pattern) {
   }
   free(pattern->nodes);
   free(pattern);
+}
+
+static k_pattern_node *append_node(k_pattern *pattern, int kind) {
+  pattern->nodes = grow_array(pattern->nodes, pattern->node_count + 1, sizeof(k_pattern_node));
+  pattern->nodes[pattern->node_count] = (k_pattern_node){kind, 0, NULL};
+  return &pattern->nodes[pattern->node_count++];
+}
+
+static k_pattern_edge *append_edge(k_pattern_node *node) {
+  node->edges = grow_array(node->edges, node->edge_count + 1, sizeof(k_pattern_edge));
+  node->edges[node->edge_count] = (k_pattern_edge){NULL, 0, 0};
+  return &node->edges[node->edge_count++];
+}
+
+static k_pattern *new_pattern(void) {
+  k_pattern *pattern = calloc(1, sizeof(k_pattern));
+  if (pattern == NULL) abort();
+  return pattern;
+}
+
+static k_pattern *read_pattern(bit_reader *reader) {
+  k_pattern *pattern = new_pattern();
+  while (br_read_choice(reader, 2) == LIST_CONS && reader->ok) {
+    k_pattern_node *node = append_node(pattern, NODE_KINDS[br_read_choice(reader, COUNT_OF(NODE_KINDS))]);
+    while (node->kind != KP_ANY && br_read_choice(reader, 2) == LIST_CONS && reader->ok) {
+      read_edge(reader, append_edge(node));
+    }
+  }
+  return pattern;
+}
+
+static void write_label(bit_writer *writer, const k_pattern_edge *edge) {
+  const unsigned char *cursor = (const unsigned char *)edge->label;
+  const unsigned char *end = cursor + edge->label_length;
+  while (cursor < end) {
+    unsigned cp = 0;
+    if (!utf8_next_codepoint(&cursor, end, &cp)) {
+      writer->ok = 0;
+      return;
+    }
+    bw_write_bit(writer, LIST_CONS);
+    write_codepoint(writer, cp);
+  }
+  bw_write_bit(writer, LIST_NIL);
+}
+
+static void write_pattern(bit_writer *writer, const k_pattern *pattern) {
+  for (size_t i = 0; i < pattern->node_count; i++) {
+    const k_pattern_node *node = &pattern->nodes[i];
+    unsigned kind = 0;
+    while (kind < COUNT_OF(NODE_KINDS) && NODE_KINDS[kind] != node->kind) kind++;
+    if (kind == COUNT_OF(NODE_KINDS)) writer->ok = 0;
+    bw_write_bit(writer, LIST_CONS);
+    bw_write_bits(writer, kind, choice_width(COUNT_OF(NODE_KINDS)));
+    if (node->kind == KP_ANY) continue;
+    for (size_t j = 0; j < node->edge_count; j++) {
+      bw_write_bit(writer, LIST_CONS);
+      write_label(writer, &node->edges[j]);
+      for (unsigned target = (unsigned)node->edges[j].target; target > 0; target >>= 1) {
+        bw_write_bits(writer, target & 1U, 2);
+      }
+      bw_write_bits(writer, 2, 2);
+    }
+    bw_write_bit(writer, LIST_NIL);
+  }
+  bw_write_bit(writer, LIST_NIL);
 }
 
 static unsigned char *read_all(FILE *in, size_t *out_length) {
@@ -1225,13 +910,9 @@ k_wire_input k_decode_wire_envelope_ex(const unsigned char *bytes, size_t length
   if (bytes == NULL) return result;
 
   bit_reader reader = {bytes, length, 0, 0, 1};
-  k_rt *pattern_rt = k_rt_new();
-  k_value *pattern_value = decode_node(&reader, &core_pattern, 0, pattern_rt);
-  k_pattern *pattern = reader.ok ? pattern_from_k_value(pattern_value) : NULL;
-  k_value *value = pattern == NULL ? NULL : decode_node(&reader, pattern, 0, rt);
-  int ok = reader.ok && (trusted || br_zero_padding(&reader));
-  k_rt_free(pattern_rt);
-  if (!ok) {
+  k_pattern *pattern = read_pattern(&reader);
+  k_value *value = decode_node(&reader, pattern, 0, rt);
+  if (!reader.ok || (!trusted && !br_zero_padding(&reader))) {
     free_pattern(pattern);
     return result;
   }
@@ -1273,53 +954,32 @@ k_value *k_read_wire(FILE *in, k_rt *rt) {
   return k_read_wire_ex(in, rt, 0);
 }
 
-static int is_union_kind(int kind) {
-  return kind == KP_OPEN_UNION || kind == KP_CLOSED_UNION;
-}
-
-static int is_product_kind(int kind) {
-  return kind == KP_OPEN_PRODUCT || kind == KP_CLOSED_PRODUCT;
+static int patterns_match(k_pattern *a, k_pattern *b, int same_openness) {
+  if (a == b) return 1;
+  if (a == NULL || b == NULL || a->node_count != b->node_count) return 0;
+  for (size_t i = 0; i < a->node_count; i++) {
+    k_pattern_node *left = &a->nodes[i];
+    k_pattern_node *right = &b->nodes[i];
+    int same_shape = is_product_kind(left->kind) == is_product_kind(right->kind) &&
+      (left->kind == KP_ANY) == (right->kind == KP_ANY);
+    if (same_openness ? left->kind != right->kind : !same_shape) return 0;
+    if (left->edge_count != right->edge_count) return 0;
+    for (size_t j = 0; j < left->edge_count; j++) {
+      const k_pattern_edge *edge = &left->edges[j];
+      const k_pattern_edge *other = &right->edges[j];
+      if (edge->target != other->target) return 0;
+      if (!bytes_equal(edge->label, edge->label_length, other->label, other->label_length)) return 0;
+    }
+  }
+  return 1;
 }
 
 int k_pattern_compatible(k_pattern *a, k_pattern *b) {
-  if (a == b) return 1;
-  if (a == NULL || b == NULL) return 0;
-  if (a->node_count != b->node_count) return 0;
-  for (size_t i = 0; i < a->node_count; i++) {
-    k_pattern_node *left = &a->nodes[i];
-    k_pattern_node *right = &b->nodes[i];
-    if (left->kind != right->kind) {
-      if (!(is_union_kind(left->kind) && is_union_kind(right->kind)) &&
-          !(is_product_kind(left->kind) && is_product_kind(right->kind))) {
-        return 0;
-      }
-    }
-    if (left->edge_count != right->edge_count) return 0;
-    for (size_t j = 0; j < left->edge_count; j++) {
-      if (left->edges[j].target != right->edges[j].target) return 0;
-      if (!bytes_equal(left->edges[j].label, left->edges[j].label_length,
-                       right->edges[j].label, right->edges[j].label_length)) {
-        return 0;
-      }
-    }
-  }
-  return 1;
+  return patterns_match(a, b, 0);
 }
 
 int k_pattern_equal(k_pattern *a, k_pattern *b) {
-  if (a == b) return 1;
-  if (a == NULL || b == NULL) return 0;
-  if (a->node_count != b->node_count) return 0;
-  for (size_t i = 0; i < a->node_count; i++) {
-    k_pattern_node *left = &a->nodes[i];
-    k_pattern_node *right = &b->nodes[i];
-    if (left->kind != right->kind || left->edge_count != right->edge_count) return 0;
-    for (size_t j = 0; j < left->edge_count; j++) {
-      if (left->edges[j].target != right->edges[j].target) return 0;
-      if (!bytes_equal(left->edges[j].label, left->edges[j].label_length, right->edges[j].label, right->edges[j].label_length)) return 0;
-    }
-  }
-  return 1;
+  return patterns_match(a, b, 1);
 }
 
 static int wire_prefix_matches(const unsigned char *bytes, size_t length, const k_wire_prefix *prefix) {
@@ -1345,53 +1005,24 @@ k_value *k_decode_wire_value_with_prefix(const unsigned char *bytes, size_t leng
 }
 
 static void encode_node(bit_writer *writer, k_pattern *pattern, size_t node_id, k_value *value) {
-  if (!writer->ok || node_id >= pattern->node_count) {
-    writer->ok = 0;
-    return;
-  }
+  if (node_id >= pattern->node_count || value == NULL) writer->ok = 0;
+  if (!writer->ok) return;
   k_pattern_node *node = &pattern->nodes[node_id];
-  if (node->kind == KP_ANY) {
+  if (is_product_kind(node->kind) && value->kind == K_VALUE_PRODUCT) {
+    for (size_t i = 0; i < node->edge_count; i++) {
+      k_field *field = find_field(value, i, node->edges[i].label, node->edges[i].label_length);
+      encode_node(writer, pattern, node->edges[i].target, field == NULL ? NULL : field->value);
+    }
+    return;
+  }
+  size_t ordinal = 0;
+  while (ordinal < node->edge_count && !k_variant_tag_matches(value, node->edges[ordinal].label, node->edges[ordinal].label_length)) ordinal++;
+  if (node->kind == KP_ANY || is_product_kind(node->kind) || ordinal == node->edge_count) {
     writer->ok = 0;
     return;
   }
-  if (node->kind == KP_OPEN_PRODUCT || node->kind == KP_CLOSED_PRODUCT) {
-    if (value == NULL || value->kind != K_VALUE_PRODUCT) {
-      writer->ok = 0;
-      return;
-    }
-    for (size_t i = 0; i < node->edge_count; i++) {
-      k_value *child = NULL;
-      if (i < value->as.product.count &&
-          bytes_equal(value->as.product.fields[i].label, value->as.product.fields[i].label_length, node->edges[i].label, node->edges[i].label_length)) {
-        child = value->as.product.fields[i].value;
-      } else {
-        child = k_product_get_n(value, node->edges[i].label, node->edges[i].label_length);
-      }
-      encode_node(writer, pattern, node->edges[i].target, child);
-    }
-    return;
-  }
-  if (node->kind == KP_OPEN_UNION || node->kind == KP_CLOSED_UNION) {
-    const char *tag = k_variant_tag(value);
-    size_t tag_length = k_variant_tag_length(value);
-    if (tag == NULL) {
-      writer->ok = 0;
-      return;
-    }
-    size_t ordinal = node->edge_count;
-    for (size_t i = 0; i < node->edge_count; i++) {
-      if (bytes_equal(node->edges[i].label, node->edges[i].label_length, tag, tag_length)) {
-        ordinal = i;
-        break;
-      }
-    }
-    if (ordinal == node->edge_count) {
-      writer->ok = 0;
-      return;
-    }
-    bw_write_bits(writer, (unsigned)ordinal, choice_width(node->edge_count));
-    encode_node(writer, pattern, node->edges[ordinal].target, k_variant_payload(value));
-  }
+  bw_write_bits(writer, (unsigned)ordinal, choice_width(node->edge_count));
+  encode_node(writer, pattern, node->edges[ordinal].target, value->as.variant.payload);
 }
 
 static int compare_fields(const void *a, const void *b) {
@@ -1400,276 +1031,46 @@ static int compare_fields(const void *a, const void *b) {
   size_t min_length = fa->label_length < fb->label_length ? fa->label_length : fb->label_length;
   int cmp = min_length == 0 ? 0 : memcmp(fa->label, fb->label, min_length);
   if (cmp != 0) return cmp;
-  if (fa->label_length < fb->label_length) return -1;
-  if (fa->label_length > fb->label_length) return 1;
-  return 0;
+  return (fa->label_length > fb->label_length) - (fa->label_length < fb->label_length);
 }
 
+/* Appends the node of `value` and all below it; returns its index. */
 static size_t derive_pattern_node(k_pattern *pattern, k_value *value) {
-  size_t node_id = pattern->node_count++;
-  pattern->nodes = realloc(pattern->nodes, pattern->node_count * sizeof(k_pattern_node));
-  if (pattern->nodes == NULL) abort();
-  pattern->nodes[node_id].edge_count = 0;
-  pattern->nodes[node_id].edges = NULL;
-  if (value->kind == K_VALUE_PRODUCT || value->kind == K_VALUE_UNIT) {
-    pattern->nodes[node_id].kind = KP_CLOSED_PRODUCT;
-    if (value->kind == K_VALUE_UNIT) return node_id;
-    size_t count = value->as.product.count;
-    k_field *fields = malloc(count * sizeof(k_field));
-    if (count > 0 && fields == NULL) abort();
-    memcpy(fields, value->as.product.fields, count * sizeof(k_field));
-    qsort(fields, count, sizeof(k_field), compare_fields);
-    pattern->nodes[node_id].edge_count = count;
-    pattern->nodes[node_id].edges = calloc(count, sizeof(k_pattern_edge));
-    if (count > 0 && pattern->nodes[node_id].edges == NULL) abort();
-    for (size_t i = 0; i < count; i++) {
-      pattern->nodes[node_id].edges[i].label = heap_memdup_text(fields[i].label, fields[i].label_length);
-      pattern->nodes[node_id].edges[i].label_length = fields[i].label_length;
-      pattern->nodes[node_id].edges[i].target = derive_pattern_node(pattern, fields[i].value);
-    }
-    free(fields);
-    return node_id;
+  size_t node_id = pattern->node_count;
+  int is_product = value->kind == K_VALUE_PRODUCT;
+  append_node(pattern, is_product ? KP_CLOSED_PRODUCT : KP_OPEN_UNION);
+  k_field variant = {value->as.variant.tag, value->as.variant.tag_length, value->as.variant.payload};
+  size_t count = is_product ? value->as.product.count : 1;
+  if (count == 0) return node_id;
+  k_field *fields = grow_array(NULL, count, sizeof(k_field));
+  memcpy(fields, is_product ? value->as.product.fields : &variant, count * sizeof(k_field));
+  qsort(fields, count, sizeof(k_field), compare_fields);
+  for (size_t i = 0; i < count; i++) {
+    size_t target = derive_pattern_node(pattern, fields[i].value);
+    k_pattern_edge *edge = append_edge(&pattern->nodes[node_id]);
+    edge->label = copy_text(malloc(fields[i].label_length + 1), fields[i].label, fields[i].label_length);
+    edge->label_length = fields[i].label_length;
+    edge->target = target;
   }
-  pattern->nodes[node_id].kind = KP_OPEN_UNION;
-  pattern->nodes[node_id].edge_count = 1;
-  pattern->nodes[node_id].edges = calloc(1, sizeof(k_pattern_edge));
-  if (pattern->nodes[node_id].edges == NULL) abort();
-  pattern->nodes[node_id].edges[0].label = heap_memdup_text(value->as.variant.tag, value->as.variant.tag_length);
-  pattern->nodes[node_id].edges[0].label_length = value->as.variant.tag_length;
-  pattern->nodes[node_id].edges[0].target = derive_pattern_node(pattern, value->as.variant.payload);
+  free(fields);
   return node_id;
 }
 
 static k_pattern *derive_pattern(k_value *value) {
-  k_pattern *pattern = calloc(1, sizeof(k_pattern));
-  if (pattern == NULL) abort();
+  k_pattern *pattern = new_pattern();
   derive_pattern_node(pattern, value);
   return pattern;
 }
 
-static k_value *unit_value(k_rt *rt) {
-  return k_product(rt, 0);
-}
-
-static k_value *integer_to_bits(k_rt *rt, unsigned value) {
-  k_value *result = k_variant(rt, "_", unit_value(rt));
-  if (value == 0) return result;
-
-  unsigned bits[sizeof(unsigned) * 8];
-  size_t count = 0;
-  while (value > 0) {
-    bits[count++] = value & 1U;
-    value >>= 1;
-  }
-  while (count > 0) {
-    unsigned bit = bits[--count];
-    result = k_variant(rt, bit ? "1" : "0", result);
-  }
-  return result;
-}
-
-static k_value *encode_bmp_common_hi(k_rt *rt, unsigned hi) {
-  if (hi >= 0x08U && hi <= 0x0fU) return k_variant(rt, "h08_0F", bits_product(rt, 2, hi - 0x08U));
-  if (hi >= 0x10U && hi <= 0x7fU) return k_variant(rt, "h10_7F", bits_product(rt, 6, hi - 0x10U));
-  if (hi >= 0x80U && hi <= 0xcfU) return k_variant(rt, "h80_CF", bits_product(rt, 6, hi - 0x80U));
-  if (hi >= 0xd0U && hi <= 0xd7U) return k_variant(rt, "hD0_D7", bits_product(rt, 2, hi - 0xd0U));
-  if (hi == 0xf9U) return k_variant(rt, "hF9", unit_value(rt));
-  if (hi >= 0xfaU && hi <= 0xfbU) return k_variant(rt, "hFA_FB", bits_product(rt, 0, hi - 0xfaU));
-  if (hi >= 0xfcU && hi <= 0xfdU) return k_variant(rt, "hFC_FD", bits_product(rt, 0, hi - 0xfcU));
-  if (hi >= 0xfeU && hi <= 0xffU) return k_variant(rt, "hFE_FF", bits_product(rt, 0, hi - 0xfeU));
-  return NULL;
-}
-
-static k_value *encode_bmp_private_hi(k_rt *rt, unsigned hi) {
-  if (hi >= 0xe0U && hi <= 0xefU) return k_variant(rt, "hE0_EF", bits_product(rt, 3, hi - 0xe0U));
-  if (hi >= 0xf0U && hi <= 0xf7U) return k_variant(rt, "hF0_F7", bits_product(rt, 2, hi - 0xf0U));
-  if (hi == 0xf8U) return k_variant(rt, "hF8", unit_value(rt));
-  return NULL;
-}
-
-static k_value *encode_plane_2_to_16(k_rt *rt, unsigned plane) {
-  if (plane >= 2U && plane <= 3U) return k_variant(rt, "p02_03", bits_product(rt, 0, plane - 2U));
-  if (plane >= 4U && plane <= 7U) return k_variant(rt, "p04_07", bits_product(rt, 1, plane - 4U));
-  if (plane >= 8U && plane <= 15U) return k_variant(rt, "p08_0F", bits_product(rt, 2, plane - 8U));
-  if (plane == 16U) return k_variant(rt, "p10", unit_value(rt));
-  return NULL;
-}
-
-static k_value *codepoint_to_unicode_value(k_rt *rt, unsigned cp) {
-  if (cp > 0x10ffffU || (cp >= 0xd800U && cp <= 0xdfffU)) return NULL;
-  if (cp <= 0x7fU) return k_variant(rt, "ascii", bits_product(rt, 6, cp));
-  if (cp <= 0x7ffU) return k_variant(rt, "plane0", bits_product(rt, 10, cp));
-  if (cp <= 0xffffU) {
-    unsigned hi = (cp >> 8) & 0xffU;
-    unsigned lo = cp & 0xffU;
-    k_value *product = k_product(rt, 2);
-    if (hi >= 0xe0U && hi <= 0xf8U) {
-      k_product_set(product, "hi", encode_bmp_private_hi(rt, hi));
-      k_product_set(product, "lo", bits_product(rt, 7, lo));
-      return k_variant(rt, "bmp_private_use", product);
-    }
-    k_product_set(product, "hi", encode_bmp_common_hi(rt, hi));
-    k_product_set(product, "lo", bits_product(rt, 7, lo));
-    return k_variant(rt, "bmp_common", product);
-  }
-
-  unsigned mid = (cp >> 8) & 0xffU;
-  unsigned lo = cp & 0xffU;
-  k_value *product = k_product(rt, cp <= 0x1ffffU ? 2 : 3);
-  if (cp <= 0x1ffffU) {
-    k_product_set(product, "mid", bits_product(rt, 7, mid));
-    k_product_set(product, "lo", bits_product(rt, 7, lo));
-    return k_variant(rt, "supplementary_plane1", product);
-  }
-  k_product_set(product, "plane", encode_plane_2_to_16(rt, cp >> 16));
-  k_product_set(product, "mid", bits_product(rt, 7, mid));
-  k_product_set(product, "lo", bits_product(rt, 7, lo));
-  return k_variant(rt, "supplementary_planes2_16", product);
-}
-
-static int utf8_next_codepoint(const unsigned char **cursor, const unsigned char *end, unsigned *out) {
-  const unsigned char *p = *cursor;
-  if (p >= end) return 0;
-  if (*p <= 0x7fU) {
-    *out = *p;
-    *cursor = p + 1;
-    return 1;
-  }
-  if ((*p & 0xe0U) == 0xc0U) {
-    if (p + 2 > end) return 0;
-    if ((p[1] & 0xc0U) != 0x80U) return 0;
-    unsigned cp = ((unsigned)(p[0] & 0x1fU) << 6) | (unsigned)(p[1] & 0x3fU);
-    if (cp < 0x80U) return 0;
-    *out = cp;
-    *cursor = p + 2;
-    return 1;
-  }
-  if ((*p & 0xf0U) == 0xe0U) {
-    if (p + 3 > end) return 0;
-    if ((p[1] & 0xc0U) != 0x80U || (p[2] & 0xc0U) != 0x80U) return 0;
-    unsigned cp = ((unsigned)(p[0] & 0x0fU) << 12) |
-      ((unsigned)(p[1] & 0x3fU) << 6) |
-      (unsigned)(p[2] & 0x3fU);
-    if (cp < 0x800U || (cp >= 0xd800U && cp <= 0xdfffU)) return 0;
-    *out = cp;
-    *cursor = p + 3;
-    return 1;
-  }
-  if ((*p & 0xf8U) == 0xf0U) {
-    if (p + 4 > end) return 0;
-    if ((p[1] & 0xc0U) != 0x80U || (p[2] & 0xc0U) != 0x80U || (p[3] & 0xc0U) != 0x80U) return 0;
-    unsigned cp = ((unsigned)(p[0] & 0x07U) << 18) |
-      ((unsigned)(p[1] & 0x3fU) << 12) |
-      ((unsigned)(p[2] & 0x3fU) << 6) |
-      (unsigned)(p[3] & 0x3fU);
-    if (cp < 0x10000U || cp > 0x10ffffU) return 0;
-    *out = cp;
-    *cursor = p + 4;
-    return 1;
-  }
-  return 0;
-}
-
-static k_value *utf8_string_value_n(k_rt *rt, const char *text, size_t text_length) {
-  k_value *result = k_variant(rt, "nil", unit_value(rt));
-  const unsigned char *cursor = (const unsigned char *)text;
-  const unsigned char *end = cursor + text_length;
-  unsigned *codepoints = NULL;
-  size_t count = 0;
-  while (cursor < end) {
-    unsigned cp = 0;
-    if (!utf8_next_codepoint(&cursor, end, &cp)) {
-      free(codepoints);
-      return NULL;
-    }
-    unsigned *grown = realloc(codepoints, (count + 1) * sizeof(unsigned));
-    if (grown == NULL) abort();
-    codepoints = grown;
-    codepoints[count++] = cp;
-  }
-  for (size_t i = count; i > 0; i--) {
-    k_value *unicode = codepoint_to_unicode_value(rt, codepoints[i - 1]);
-    if (unicode == NULL) {
-      free(codepoints);
-      return NULL;
-    }
-    k_value *pair = k_product(rt, 2);
-    k_product_set(pair, "car", unicode);
-    k_product_set(pair, "cdr", result);
-    result = k_variant(rt, "cons", pair);
-  }
-  free(codepoints);
-  return result;
-}
-
-static k_value *utf8_string_value(k_rt *rt, const char *text) {
-  return utf8_string_value_n(rt, text, strlen(text));
-}
-
-static k_value *edge_to_k(k_rt *rt, k_pattern_edge *edge) {
-  k_value *product = k_product(rt, 2);
-  k_product_set(product, "label", utf8_string_value_n(rt, edge->label, edge->label_length));
-  k_product_set(product, "target", integer_to_bits(rt, (unsigned)edge->target));
-  return product;
-}
-
-static k_value *list_to_k(k_rt *rt, k_value **items, size_t count) {
-  k_value *result = k_variant(rt, "nil", unit_value(rt));
-  for (size_t i = count; i > 0; i--) {
-    k_value *pair = k_product(rt, 2);
-    k_product_set(pair, "car", items[i - 1]);
-    k_product_set(pair, "cdr", result);
-    result = k_variant(rt, "cons", pair);
-  }
-  return result;
-}
-
-static const char *pattern_kind_tag(int kind) {
-  switch (kind) {
-    case KP_ANY: return "any";
-    case KP_OPEN_PRODUCT: return "open-product";
-    case KP_OPEN_UNION: return "open-union";
-    case KP_CLOSED_PRODUCT: return "closed-product";
-    case KP_CLOSED_UNION: return "closed-union";
-    default: return NULL;
-  }
-}
-
-static k_value *pattern_to_k_value(k_rt *rt, k_pattern *pattern) {
-  k_value **nodes = calloc(pattern->node_count, sizeof(k_value *));
-  if (pattern->node_count > 0 && nodes == NULL) abort();
-  for (size_t i = 0; i < pattern->node_count; i++) {
-    k_pattern_node *node = &pattern->nodes[i];
-    k_value **edges = calloc(node->edge_count, sizeof(k_value *));
-    if (node->edge_count > 0 && edges == NULL) abort();
-    for (size_t j = 0; j < node->edge_count; j++) edges[j] = edge_to_k(rt, &node->edges[j]);
-    k_value *edge_list = list_to_k(rt, edges, node->edge_count);
-    free(edges);
-    const char *tag = pattern_kind_tag(node->kind);
-    nodes[i] = k_variant(rt, tag, node->kind == KP_ANY ? unit_value(rt) : edge_list);
-  }
-  k_value *result = list_to_k(rt, nodes, pattern->node_count);
-  free(nodes);
-  return result;
-}
-
 k_wire_prefix k_wire_prefix_for_pattern(k_pattern *pattern) {
   k_wire_prefix prefix = {NULL, 0, 0, 0, 0};
-  k_rt *pattern_rt = k_rt_new();
-  k_value *pattern_value = pattern_to_k_value(pattern_rt, pattern);
   bit_writer writer = {NULL, 0, 0, 0, 0, 1};
-  encode_node(&writer, &core_pattern, 0, pattern_value);
-  k_rt_free(pattern_rt);
+  write_pattern(&writer, pattern);
   if (!writer.ok) {
     free(writer.bytes);
     return prefix;
   }
-  prefix.bytes = writer.bytes;
-  prefix.length = writer.length;
-  prefix.current = writer.current;
-  prefix.bit_count = writer.bit_count;
-  prefix.ok = 1;
-  return prefix;
+  return (k_wire_prefix){writer.bytes, writer.length, writer.current, writer.bit_count, 1};
 }
 
 void k_wire_prefix_free(k_wire_prefix prefix) {
@@ -1680,8 +1081,7 @@ unsigned char *k_encode_wire_as_with_prefix(k_wire_prefix *prefix, k_pattern *pa
   if (out_length != NULL) *out_length = 0;
   if (prefix == NULL || !prefix->ok) return NULL;
   size_t capacity = prefix->length + 64;
-  if (capacity < prefix->length) return NULL;
-  unsigned char *bytes = malloc(capacity == 0 ? 1 : capacity);
+  unsigned char *bytes = malloc(capacity);
   if (bytes == NULL) abort();
   if (prefix->length > 0) memcpy(bytes, prefix->bytes, prefix->length);
   bit_writer writer = {bytes, prefix->length, capacity, prefix->current, prefix->bit_count, 1};
@@ -1704,7 +1104,6 @@ unsigned char *k_encode_wire_as(k_pattern *pattern, k_value *value, size_t *out_
 
 unsigned char *k_encode_wire(k_value *value, size_t *out_length) {
   k_pattern *pattern = derive_pattern(value);
-  if (pattern == NULL) return NULL;
   unsigned char *bytes = k_encode_wire_as(pattern, value, out_length);
   free_pattern(pattern);
   return bytes;

@@ -1,6 +1,4 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import path from "node:path";
 import { fileURLToPath } from "node:url";
 import wabtFactory from "wabt";
 
@@ -14,29 +12,23 @@ import {
   patternToPropertyList,
   propertyListToPattern,
   run,
-  run_converged,
-  valueForCode
+  run_converged
 } from "@fraczak/k/backend-api.mjs";
 import { parse as parseIntValue } from "@fraczak/k/codecs/int.mjs";
 
 import {
   csvEnv,
   formatTiming,
-  createLLVMRunner,
   llvmLaneName,
   makeCacheDir,
   parseNonNegativeIntEnv,
   parsePositiveIntEnv,
   prepareRelation,
   printCompileFailures,
-  runExecutable,
   runKVMCase,
   runKVMIterations,
   runNativeAwareIterations,
   runNativeFreeIterations,
-  runTimedIterations,
-  runTimedIterationsAsync,
-  shouldStrictFail,
   safeDeepEqual,
   toPlainObject,
   tryCompileCase,
@@ -51,7 +43,23 @@ import {
   writeValueToArena
 } from "../backends/wasm/tests/perf-support.mjs";
 
-import { compileWasmArtifactFromObject } from "../backends/wasm/src/wasm.mjs";
+import {
+  callInArena,
+  checkExecutable,
+  compileWasmExecutable,
+  countBits,
+  firstLines,
+  heapMemoryMb,
+  peakMemoryMb,
+  printConformance,
+  printDescription,
+  printResults,
+  selectLanes,
+  timeLLVM,
+  timeWasm,
+  tryCompileWasm,
+  wasmSettings
+} from "./perf-lanes.mjs";
 
 function printHelp() {
   console.log(`Usage: node scripts/perf-int.mjs [options]
@@ -114,38 +122,11 @@ if (process.argv.includes("-h") || process.argv.includes("--help")) {
   process.exit(0);
 }
 
-// Backend selection
-const backendsEnv = process.env.BACKENDS?.toLowerCase();
-const backendsList = backendsEnv
-  ? backendsEnv.split(",").map(s => s.trim())
-  : null;
-const llvmOnly = process.env.LLVM_ONLY === "1"
-  || (backendsList && backendsList.length === 1 &&
-      backendsList[0] === "llvm")
-  || process.argv.includes("--llvm-only");
-const wasmOnly = !llvmOnly && (
-  process.env.WASM_ONLY === "1"
-  || (backendsList && backendsList.length === 1 &&
-      backendsList[0] === "wasm")
-  || process.argv.includes("--wasm-only")
-);
-const runLLVM = backendsList
-  ? backendsList.includes("llvm")
-  : !wasmOnly;
-const runWasm = backendsList
-  ? backendsList.includes("wasm")
-  : !llvmOnly;
-const runBaselines = !process.env.BACKENDS_ONLY
-  && (backendsList == null || backendsList.includes("kvm") ||
-      backendsList.includes("js"))
-  && !llvmOnly && !wasmOnly;
+const lanes = selectLanes(process.argv);
+const { llvmOnly, runLLVM, runWasm, runBaselines } = lanes;
 const squaringLlvmOnly = llvmOnly
   || process.env.SQUARING_LLVM_ONLY === "1"
   || process.argv.includes("--squaring-llvm-only");
-
-function llvmLaneNameStr() {
-  return llvmLaneName();
-}
 
 const ops = ["plus", "minus", "times"];
 const benchNames = Object.fromEntries(ops.map(op => [op, `bench_${op}`]));
@@ -159,20 +140,9 @@ if (!process.env.K_ARENA_CAPACITY_MB && !process.env.K_ARENA_MB) {
   process.env.K_ARENA_CAPACITY_MB = "4096";
 }
 
-// LLVM options
 const llvmWarmupIterations = parseNonNegativeIntEnv("LLVM_WARMUP_ITERATIONS", 1);
 const cacheDir = makeCacheDir("k-llvm-int-perf-");
-
-// Wasm options
-const wasmWarmupIterations = parseNonNegativeIntEnv("WASM_WARMUP_ITERATIONS", 3);
-const wasmReset = process.env.WASM_RESET !== "0";
-const wasmPipe = process.env.WASM_PIPE === "0" || process.env.WASM_IN_PROCESS === "1" || process.argv.includes("--wasm-in-process")
-  ? false
-  : true;
-function wasmLaneName() {
-  const mode = wasmPipe ? "persistent" : "in-process";
-  return `WebAssembly (${mode})`;
-}
+const wasm = wasmSettings(3);
 
 console.log("==> Initializing state and loading @fraczak/k/lib/integer.k");
 const state = createState();
@@ -184,10 +154,6 @@ for (const op of ops) {
   await evaluateInput(`${benchNames[op]} = {inc x, () y} ${op};`, state);
 }
 
-function intValue(text) {
-  return parseIntValue(text);
-}
-
 console.log("==> Preparing relations");
 const relations = {};
 for (const op of ops) {
@@ -197,16 +163,16 @@ for (const op of ops) {
   });
 }
 codes.load(state.codes);
+run.defs = state;
+run_converged.defs = state;
 
 console.log("==> Generating test cases and caching expected results");
 const testSuite = [];
 for (const op of ops) {
   for (const inputText of inputTexts) {
-    const inputVal = intValue(inputText);
+    const inputVal = parseIntValue(inputText);
     const relation = relations[op];
 
-    run.defs = state;
-    run_converged.defs = state;
     const expected = run(codes.find, relation.relDef.def, inputVal, relation.relDef.typePatternGraph);
     assert.ok(expected !== undefined, `${op}(${inputText}) should produce a value`);
 
@@ -214,7 +180,6 @@ for (const op of ops) {
     testSuite.push({
       op,
       label: inputText,
-      inputText,
       inputVal,
       inputWire,
       inputPattern,
@@ -244,689 +209,292 @@ if (runLLVM) {
 
 // Setup Wasm
 let wasmExports = null;
-const wasmExes = new Map();
 if (runWasm) {
-  if (wasmPipe) {
+  if (wasm.persistent) {
     console.log("==> Compiling WebAssembly executables (persistent runner)...");
     for (const op of ops) {
-      const relation = relations[op];
-      try {
-        const wasmPath = path.join(cacheDir, `perf_int_wasm_${op}.wasm`);
-        const exePath = path.join(cacheDir, `perf_int_wasm_${op}.exe`);
-        const wasmBuf = await compileWasmArtifactFromObject(relation.object, {
-          entry: relation.relHash
-        });
-        fs.writeFileSync(wasmPath, wasmBuf);
-        const runBin = fileURLToPath(import.meta.resolve("../backends/wasm/bin/k-wasm-run.mjs"));
-        fs.writeFileSync(exePath, `#!/bin/sh\nexec node "${runBin}" "${wasmPath}" "$@"\n`, { mode: 0o755 });
-        wasmExes.set(op, { status: "ok", exePath, wasmPath });
-      } catch (error) {
-        wasmExes.set(op, {
-          status: "failed",
-          error: error.stack || error.message || String(error)
-        });
+      const compiled = await tryCompileWasm(relations[op], cacheDir, `perf_int_wasm_${op}`);
+      for (const tc of testSuite) {
+        if (tc.op === op) tc.wasm = compiled;
       }
-    }
-    for (const tc of testSuite) {
-      tc.wasm = wasmExes.get(tc.op);
     }
   } else {
     console.log("==> Compiling WebAssembly module...");
     const wabtInstance = await wabtFactory();
     const opHashes = ops.map(op => state.relAliases[benchNames[op]]);
-    const wasmModule = await instantiateWasmModule(opHashes, state, wabtInstance);
-    wasmExports = wasmModule.exports;
+    ({ exports: wasmExports } = await instantiateWasmModule(opHashes, state, wabtInstance));
 
     for (const tc of testSuite) {
-      const relDef = relations[tc.op].relDef;
-      const graph = relDef.typePatternGraph;
-
-      const inputPatternNodeId = graph.find(relDef.def.patterns[0]);
-      const inputPattern = propertyListToPattern(patternToPropertyList(exportPatternGraph(graph, inputPatternNodeId)));
-
-      const outputPatternNodeId = graph.find(relDef.def.patterns[1]);
-      const outputPatternPropertyList = patternToPropertyList(exportPatternGraph(graph, outputPatternNodeId));
-      const outputPattern = propertyListToPattern(outputPatternPropertyList);
-
-      tc.wasmPtrIn = writeValueToArena(wasmExports, tc.inputVal, inputPattern, 0);
+      const { def, typePatternGraph } = relations[tc.op].relDef;
+      const [inputPattern, outputPattern] = def.patterns.map((id) =>
+        patternToPropertyList(exportPatternGraph(typePatternGraph, typePatternGraph.find(id))));
+      tc.wasmPtrIn = writeValueToArena(wasmExports, tc.inputVal, propertyListToPattern(inputPattern), 0);
       tc.wasmOutputPattern = outputPattern;
-      tc.wasmOutputPatternPropertyList = outputPatternPropertyList;
     }
   }
 }
 
-function createWasmRunner(testSuite) {
-  const wasmCases = testSuite.filter(tc => tc.wasm?.status === "ok");
-  const servers = new Map();
-  function serverFor(exePath) {
-    let server = servers.get(exePath);
-    if (server == null) {
-      server = new PersistentExecutable(exePath);
-      servers.set(exePath, server);
-    }
-    return server;
-  }
-
-  return {
-    async run(iterations) {
-      if (wasmCases.length === 0) return null;
-      return runTimedIterationsAsync(iterations, async () => {
-        for (const tc of wasmCases) {
-          await serverFor(tc.wasm.exePath).request(tc.inputWire);
-        }
-      });
-    },
-    serverFor,
-    close() {
-      for (const server of servers.values()) server.close();
-    }
-  };
+function callWasm(tc, use) {
+  callInArena(wasmExports, cleanName(state.relAliases[benchNames[tc.op]]), tc.wasmPtrIn, wasm, use);
 }
 
-function printBenchmarkDescription() {
-  const lanes = [];
-  if (runBaselines) {
-    lanes.push("Native JS (Envelope-Aware)");
-    lanes.push("Native JS (Envelope-Free)");
-    lanes.push("kVM Interpreter (Env-Free)");
-  }
-  if (runLLVM) lanes.push(llvmLaneNameStr());
-  if (runWasm) lanes.push(wasmLaneName());
-
-  console.log("==> Benchmark description");
-  console.log("    source: @fraczak/k/lib/integer.k");
-  console.log(`    benchmark relations: ${Object.values(benchNames).join(", ")}`);
-  console.log(`    operations: ${ops.join(", ")}`);
-  console.log(`    decimal inputs: ${inputTexts.join(", ")}`);
-  console.log(`    cases: ${testSuite.length} operation/input pairs`);
-  if (runLLVM) {
-    console.log(`    llvm-ready cases: ${testSuite.filter(tc => tc.llvm?.status === "ok").length}`);
-    console.log(`    llvm warmup iterations: ${llvmWarmupIterations}`);
-  }
-  if (runWasm) {
-    console.log(`    wasm runner mode: ${wasmPipe ? "persistent pipe" : "in-process"}`);
-    console.log(`    wasm warmup iterations: ${wasmWarmupIterations}`);
-    if (!wasmPipe) console.log(`    wasm arena reset: ${wasmReset ? "yes" : "no"}`);
-  }
-  console.log(`    iterations: ${iterations}`);
-  console.log(`    benchmark lanes: ${lanes.join("; ")}`);
-  console.log("    conformance: all outputs are compared to native expected values");
-}
-
-printBenchmarkDescription();
+printDescription({
+  subject: [
+    "source: @fraczak/k/lib/integer.k",
+    `benchmark relations: ${Object.values(benchNames).join(", ")}`,
+    `operations: ${ops.join(", ")}`,
+    `decimal inputs: ${inputTexts.join(", ")}`,
+    `cases: ${testSuite.length} operation/input pairs`
+  ],
+  llvm: [
+    `llvm-ready cases: ${testSuite.filter(tc => tc.llvm?.status === "ok").length}`,
+    `llvm warmup iterations: ${llvmWarmupIterations}`
+  ],
+  llvmLanes: [llvmLaneName()],
+  wasm,
+  iterations
+}, lanes);
 console.log(`==> Running Integer Performance Test (${testSuite.length} cases, Iterations: ${iterations})...`);
 
-// 1. Common baseline lanes (only run once!)
-let nativeAwareResult = null;
-let nativeFreeResult = null;
-let kvmFreeResult = null;
+const baselineTimings = runBaselines
+  ? [runNativeAwareIterations, runNativeFreeIterations, runKVMIterations]
+    .map((runLane) => runLane(iterations, testSuite, relations, state, codes))
+  : [];
+const llvmTiming = runLLVM
+  ? await timeLLVM(testSuite, iterations, llvmWarmupIterations, "LLVM executables")
+  : null;
+const wasmTiming = runWasm
+  ? await timeWasm(testSuite, iterations, wasm, () => testSuite.forEach((tc) => callWasm(tc)), {
+    quiet: !wasm.persistent
+  })
+  : null;
 
-if (runBaselines) {
-  nativeAwareResult = runNativeAwareIterations(iterations, testSuite, relations, state, codes);
-  nativeFreeResult = runNativeFreeIterations(iterations, testSuite, relations, state, codes);
-  kvmFreeResult = runKVMIterations(iterations, testSuite, relations, state, codes);
-}
-
-// 2. LLVM lane
-let llvmResult = null;
-if (runLLVM) {
-  const llvmRunner = createLLVMRunner(testSuite);
-  try {
-    if (llvmWarmupIterations > 0) {
-      console.log(`==> Warming LLVM executables (${llvmWarmupIterations} iterations)...`);
-      await llvmRunner.run(llvmWarmupIterations);
-    }
-    llvmResult = await llvmRunner.run(iterations);
-  } finally {
-    llvmRunner.close();
-  }
-}
-
-// 3. Wasm lane
-let wasmResult = null;
-if (runWasm) {
-  if (wasmPipe) {
-    const wasmCases = testSuite.filter(tc => tc.wasm?.status === "ok");
-    if (wasmCases.length === testSuite.length) {
-      const wasmRunner = createWasmRunner(testSuite);
-      try {
-        if (wasmWarmupIterations > 0) {
-          console.log(`==> Warming WebAssembly (${wasmWarmupIterations} iterations)...`);
-          await wasmRunner.run(wasmWarmupIterations);
-        }
-        console.log(`==> Running WebAssembly (${iterations} iterations)...`);
-        wasmResult = await wasmRunner.run(iterations);
-      } finally {
-        wasmRunner.close();
-      }
-    }
-  } else {
-    if (wasmWarmupIterations > 0) {
-      console.log(`==> Warming WebAssembly (${wasmWarmupIterations} iterations)...`);
-      for (let i = 0; i < wasmWarmupIterations; i++) {
-        for (const tc of testSuite) {
-          const mark = wasmReset ? wasmExports.arena_mark() : 0;
-          const funcName = cleanName(state.relAliases[benchNames[tc.op]]);
-          const res = wasmExports[funcName](tc.wasmPtrIn);
-          assert.ok(res[1] === 1);
-          if (wasmReset) wasmExports.arena_reset(mark);
-        }
-      }
-    }
-
-    wasmResult = runTimedIterations(iterations, () => {
-      for (const tc of testSuite) {
-        const mark = wasmReset ? wasmExports.arena_mark() : 0;
-        const funcName = cleanName(state.relAliases[benchNames[tc.op]]);
-        const res = wasmExports[funcName](tc.wasmPtrIn);
-        assert.ok(res[1] === 1);
-        if (wasmReset) wasmExports.arena_reset(mark);
-      }
-    });
-  }
-}
-
-console.log("\n=================== INTEGER BENCHMARK RESULTS ===================");
-console.log(`Operation calls per iteration: ${testSuite.length}`);
-console.log(`Total requested operation calls: ${iterations * testSuite.length}`);
-console.log("-----------------------------------------------------------------");
-let laneIndex = 1;
-if (runBaselines) {
-  console.log(`${laneIndex++}. Native JS (Envelope-Aware):   ${formatTiming(nativeAwareResult)}`);
-  console.log(`${laneIndex++}. Native JS (Envelope-Free):    ${formatTiming(nativeFreeResult)}`);
-  console.log(`${laneIndex++}. kVM Interpreter (Env-Free):   ${formatTiming(kvmFreeResult)}`);
-}
-if (runLLVM) {
-  const name = llvmLaneNameStr().padEnd(29);
-  console.log(`${laneIndex++}. ${name} ${formatTiming(llvmResult)}`);
-}
-if (runWasm) {
-  console.log(`${laneIndex++}. ${wasmLaneName().padEnd(29)} ${formatTiming(wasmResult)}`);
-}
-console.log("=================================================================\n");
+printResults("INTEGER", [
+  `Operation calls per iteration: ${testSuite.length}`,
+  `Total requested operation calls: ${iterations * testSuite.length}`
+], baselineTimings, [
+  ...(runLLVM ? [[llvmLaneName(), formatTiming(llvmTiming)]] : []),
+  ...(runWasm ? [[wasm.laneName, formatTiming(wasmTiming)]] : [])
+]);
 
 // Conformance Validation
 for (const tc of testSuite) {
-  if (runBaselines) {
-    const kvmActual = runKVMCase(tc, relations, state, codes);
-    assert.deepEqual(toPlainObject(kvmActual), toPlainObject(tc.expected));
+  const check = (actual) => assert.deepEqual(toPlainObject(actual), toPlainObject(tc.expected));
+  const reportFailure = (lane) => (error) => {
+    console.log(`${lane} conformance failure for ${tc.op}(${tc.label}):`);
+    console.log(firstLines(error));
+  };
+
+  if (runBaselines) check(runKVMCase(tc, relations, state, codes));
+  if (runLLVM) tc.llvmConformance = await checkExecutable(tc.llvm, tc.inputWire, check, reportFailure("LLVM"));
+  if (!runWasm) continue;
+  if (wasm.persistent) {
+    tc.wasmConformance = await checkExecutable(tc.wasm, tc.inputWire, check, reportFailure("Wasm"));
+    continue;
   }
-
-  if (runLLVM) {
-    if (tc.llvm.status !== "ok") {
-      tc.llvmConformance = "compile-failed";
-    } else {
-      try {
-        const outputWire = await runExecutable(tc.llvm.exePath, tc.inputWire);
-        const actual = decodeWire(outputWire).value;
-        assert.deepEqual(toPlainObject(actual), toPlainObject(tc.expected));
-        tc.llvmConformance = "ok";
-      } catch (error) {
-        tc.llvmConformance = "failed";
-        tc.llvm.error = error.stack || error.message || String(error);
-        console.log(`LLVM conformance failure for ${tc.op}(${tc.label}):`);
-        console.log(tc.llvm.error.split("\n").slice(0, 8).join("\n"));
-      }
-    }
+  try {
+    const pattern = tc.wasmOutputPattern;
+    callWasm(tc, (result) =>
+      check(readArenaValue(wasmExports, result, propertyListToPattern(pattern), 0, pattern)));
+    tc.wasmConformance = "ok";
+  } catch (error) {
+    tc.wasmConformance = "failed";
+    console.log(`Wasm conformance failure for ${tc.op}(${tc.label}):`, error);
   }
-
-  if (runWasm) {
-    if (wasmPipe) {
-      if (tc.wasm?.status !== "ok") {
-        tc.wasmConformance = "compile-failed";
-      } else {
-        try {
-          const outputWire = await runExecutable(tc.wasm.exePath, tc.inputWire);
-          const actual = decodeWire(outputWire).value;
-          assert.deepEqual(toPlainObject(actual), toPlainObject(tc.expected));
-          tc.wasmConformance = "ok";
-        } catch (error) {
-          tc.wasmConformance = "failed";
-          tc.wasm.error = error.stack || error.message || String(error);
-          console.log(`Wasm conformance failure for ${tc.op}(${tc.label}):`);
-          console.log(tc.wasm.error.split("\n").slice(0, 8).join("\n"));
-        }
-      }
-    } else {
-      try {
-        const funcName = cleanName(state.relAliases[benchNames[tc.op]]);
-        const res = wasmExports[funcName](tc.wasmPtrIn);
-        assert.ok(res[1] === 1, `Wasm function ${funcName} execution failed`);
-        const actual = readArenaValue(
-          wasmExports,
-          res[0],
-          tc.wasmOutputPattern,
-          0,
-          tc.wasmOutputPatternPropertyList
-        );
-        assert.deepEqual(toPlainObject(actual), toPlainObject(tc.expected));
-        tc.wasmConformance = "ok";
-      } catch (error) {
-        tc.wasmConformance = "failed";
-        console.log(`Wasm conformance failure for ${tc.op}(${tc.label}):`, error);
-      }
-    }
-  }
-
 }
-
-const validationSummary = [];
-if (runBaselines) validationSummary.push("kVM");
-if (runLLVM) {
-  const llvmOk = testSuite.filter(tc => tc.llvmConformance === "ok").length;
-  validationSummary.push(`LLVM ${llvmOk}/${testSuite.length}`);
-}
-if (runWasm) {
-  const wasmOk = testSuite.filter(tc => tc.wasmConformance === "ok").length;
-  validationSummary.push(`Wasm ${wasmOk}/${testSuite.length}`);
-}
-
-console.log(`Conformance validation: ${validationSummary.join(", ")} cases match expected values.`);
-if (runLLVM && shouldStrictFail(testSuite)) process.exitCode = 1;
-if (runWasm && testSuite.some(tc => tc.wasmConformance !== "ok")) process.exitCode = 1;
+printConformance(testSuite, lanes);
 
 // =======================================================================
 // Squaring Scale & Memory Profiling Benchmark
 // Expression: s = {()x,()y}times;
 // =======================================================================
 
-function countBitsValue(val) {
-  let count = 0;
-  let cur = val?.tag === "+" || val?.tag === "-" ? val.value : val;
-  while (cur && (cur.tag === "0" || cur.tag === "1")) {
-    count++;
-    cur = cur.value;
-  }
-  return count;
-}
-
-function getProcessMemory(pid) {
-  try {
-    const status = fs.readFileSync(`/proc/${pid}/status`, "utf8");
-    const vmrss = status.match(/VmRSS:\s+(\d+)\s+kB/);
-    const vmhwm = status.match(/VmHWM:\s+(\d+)\s+kB/);
-    return {
-      rssMb: vmrss ? Number((parseInt(vmrss[1], 10) / 1024).toFixed(1)) : null,
-      peakRssMb: vmhwm ? Number((parseInt(vmhwm[1], 10) / 1024).toFixed(1)) : null
-    };
-  } catch {
-    return { rssMb: null, peakRssMb: null };
-  }
-}
-
-function getNodeMemory() {
-  const mem = process.memoryUsage();
-  return {
-    heapMb: Number((mem.heapUsed / (1024 * 1024)).toFixed(1)),
-    rssMb: Number((mem.rss / (1024 * 1024)).toFixed(1))
-  };
-}
-
 const squaringSteps = parsePositiveIntEnv("SQUARING_STEPS", 10);
 const squaringInputText = process.env.SQUARING_INPUT || "987654321";
 const squaringStepTimeoutMs = parsePositiveIntEnv("SQUARING_STEP_TIMEOUT_MS", 60000);
+const squaringExpr = "s = {()x,()y}times;";
+const squaringLabel = "@fraczak/k/lib/integer.k#s";
 
 console.log("\n=================== SQUARING SCALE & MEMORY BENCHMARK ===================");
 console.log(`Algorithm: times (Karatsuba, ${squaringSteps} successive squarings doubling bit length)`);
 
-const sInitialVal = intValue(squaringInputText);
-const { inputWire: sInitWire, inputPattern: sInputPattern } = wireInput(sInitialVal);
+const squaringInput = parseIntValue(squaringInputText);
+const { inputWire: squaringWire, inputPattern: squaringPattern } = wireInput(squaringInput);
 
-const squaringAlgos = [
-  {
-    id: "times",
-    name: "times",
-    title: "Karatsuba Multiplication (times)",
-    expr: "s = {()x,()y}times;",
-    sourceLabel: "@fraczak/k/lib/integer.k#s",
-    state: state,
-    relName: "s"
-  }
-];
+await evaluateInput(squaringExpr, state);
+codes.load(state.codes);
+const squaring = prepareRelation(state, "s", { sourceLabel: squaringLabel });
 
-// Build executables for persistent servers
-for (const algo of squaringAlgos) {
-  await evaluateInput(algo.expr, algo.state);
-  codes.load(algo.state.codes);
-  algo.rel = prepareRelation(algo.state, algo.relName, {
-    sourceLabel: algo.sourceLabel
+// Each lane squares its own form of the number: the value in this process, or the wire bytes in another.
+const squaringLanes = [];
+
+function addValueLane(name, square, runName = name) {
+  squaringLanes.push({
+    name, runName, square, start: squaringInput, memLabel: "heap", memoryMb: heapMemoryMb, results: []
   });
-
-  algo.llvmServer = null;
-  if (runLLVM) {
-    const sLlvmCompiled = tryCompileCase({
-      object: algo.rel.object,
-      relationName: algo.rel.relationName,
-      relHash: algo.rel.relHash,
-      inputPattern: sInputPattern,
-      cacheDir,
-      sourceLabel: algo.sourceLabel
-    });
-    if (sLlvmCompiled.status === "ok") {
-      algo.llvmServer = new PersistentExecutable(sLlvmCompiled.exePath);
-    }
-  }
-
-  algo.wasmServer = null;
-  if (runWasm && !squaringLlvmOnly) {
-    try {
-      const sWasmPath = path.join(cacheDir, `perf_int_wasm_${algo.id}.wasm`);
-      const sWasmExe = path.join(cacheDir, `perf_int_wasm_${algo.id}.exe`);
-      const wasmBuf = await compileWasmArtifactFromObject(algo.rel.object, { entry: algo.rel.relHash });
-      fs.writeFileSync(sWasmPath, wasmBuf);
-      const runBin = fileURLToPath(import.meta.resolve("../backends/wasm/bin/k-wasm-run.mjs"));
-      fs.writeFileSync(sWasmExe, `#!/bin/sh\nexec node "${runBin}" "${sWasmPath}" "$@"\n`, { mode: 0o755 });
-      algo.wasmServer = new PersistentExecutable(sWasmExe);
-    } catch (e) {
-      console.log(`Failed to build Wasm executable for '${algo.id}':`, e.message);
-    }
-  }
-
-  algo.results = {};
 }
 
-const squaringLanes = [];
+function addProcessLane(name, exePath) {
+  const server = exePath && new PersistentExecutable(exePath);
+  squaringLanes.push({
+    name,
+    runName: name,
+    server,
+    square: (wire) => server.request(wire),
+    start: squaringWire,
+    memLabel: "peak RSS",
+    memoryMb: () => peakMemoryMb(server.child.pid),
+    results: []
+  });
+}
+
 if (runBaselines && !squaringLlvmOnly) {
-  squaringLanes.push({ id: "jsAware", name: "Native JS (Aware)", type: "jsAware", memLabel: "heap" });
-  squaringLanes.push({ id: "jsFree", name: "Native JS (Free)", type: "jsFree", memLabel: "heap" });
-  squaringLanes.push({ id: "kvm", name: "kVM (Env-Free)", type: "kvm", memLabel: "heap" });
+  const { def, typePatternGraph } = squaring.relDef;
+  const kvmContext = { rels: state.rels, findCode: codes.find, options: { envelopeFree: true } };
+  addValueLane("Native JS (Aware)", (value) => run(codes.find, def, value, typePatternGraph));
+  addValueLane("Native JS (Free)", (value) => run_converged(codes.find, def, value, typePatternGraph));
+  addValueLane("kVM (Env-Free)", (value) => executeKVM(squaring.kvmFunc, value, kvmContext), "kVM Interpreter");
 }
 if (runLLVM) {
-  squaringLanes.push({
-    id: "llvm",
-    name: llvmLaneNameStr(),
-    type: "persistent",
-    memLabel: "peak RSS"
+  const { exePath } = tryCompileCase({
+    object: squaring.object,
+    relationName: squaring.relationName,
+    relHash: squaring.relHash,
+    inputPattern: squaringPattern,
+    cacheDir,
+    sourceLabel: squaringLabel
   });
+  addProcessLane(llvmLaneName(), exePath);
 }
 if (runWasm && !squaringLlvmOnly) {
-  squaringLanes.push({ id: "wasm", name: wasmLaneName(), type: "persistent", memLabel: "peak RSS" });
+  let exePath = null;
+  try {
+    exePath = await compileWasmExecutable(squaring, cacheDir, "perf_int_wasm_times");
+  } catch (error) {
+    console.log("Failed to build Wasm executable for 'times':", error.message);
+  }
+  addProcessLane(wasm.laneName, exePath);
 }
 
-for (const algo of squaringAlgos) {
-  for (const lane of squaringLanes) {
-    algo.results[lane.id] = [];
-  }
-}
-const stepMetadata = [];
+// The wire bytes and the number of bits after each step.
+const stepOutputs = [];
 
-try {
-  // 1. Persistent child processes (Wasm, LLVM)
-  for (const lane of squaringLanes.filter(l => l.type === "persistent")) {
-    for (const algo of squaringAlgos) {
-      const server = lane.id === "llvm"
-        ? algo.llvmServer
-        : algo.wasmServer;
-      if (!server) continue;
-      console.log(`==> Running ${lane.name} squaring [${algo.name}]...`);
-      let curWire = sInitWire;
-      for (let step = 1; step <= squaringSteps; step++) {
-        try {
-          const t0 = performance.now();
-          curWire = await server.request(curWire);
-          const t1 = performance.now();
-          const timeMs = t1 - t0;
-          const mem = getProcessMemory(server.child.pid);
-          algo.results[lane.id].push({ status: "ok", timeMs, memMb: mem.peakRssMb, wire: curWire });
-          if (!stepMetadata[step - 1]) {
-            stepMetadata[step - 1] = {
-              wireLen: curWire.length,
-              bits: null,
-              canonicalWire: curWire
-            };
-          }
-          if (timeMs > squaringStepTimeoutMs) break;
-        } catch (e) {
-          algo.results[lane.id].push({ status: "failed", error: e.message?.split("\n")[0] || String(e) });
-          break;
-        }
-      }
-    }
-  }
-
-  // 2. In-process baselines (JS Aware, JS Free, kVM)
-  if (runBaselines && !squaringLlvmOnly) {
-    for (const algo of squaringAlgos) {
-      // JS Aware
-      console.log(`==> Running Native JS (Aware) squaring [${algo.name}]...`);
-      let curValAware = sInitialVal;
-      run.defs = algo.state;
-      for (let step = 1; step <= squaringSteps; step++) {
-        try {
-          const t0 = performance.now();
-          curValAware = run(codes.find, algo.rel.relDef.def, curValAware, algo.rel.relDef.typePatternGraph);
-          const t1 = performance.now();
-          const timeMs = t1 - t0;
-          const mem = getNodeMemory();
-          algo.results.jsAware.push({ status: "ok", timeMs, memMb: mem.heapMb, value: curValAware });
-          if (stepMetadata[step - 1] && stepMetadata[step - 1].bits == null) {
-            stepMetadata[step - 1].bits = countBitsValue(curValAware);
-          }
-          if (timeMs > squaringStepTimeoutMs) break;
-        } catch (e) {
-          algo.results.jsAware.push({ status: "failed", error: e.message?.split("\n")[0] || String(e) });
-          break;
-        }
-      }
-
-      // JS Free
-      console.log(`==> Running Native JS (Free) squaring [${algo.name}]...`);
-      let curValFree = sInitialVal;
-      run_converged.defs = algo.state;
-      for (let step = 1; step <= squaringSteps; step++) {
-        try {
-          const t0 = performance.now();
-          curValFree = run_converged(codes.find, algo.rel.relDef.def, curValFree, algo.rel.relDef.typePatternGraph);
-          const t1 = performance.now();
-          const timeMs = t1 - t0;
-          const mem = getNodeMemory();
-          algo.results.jsFree.push({ status: "ok", timeMs, memMb: mem.heapMb, value: curValFree });
-          if (stepMetadata[step - 1] && stepMetadata[step - 1].bits == null) {
-            stepMetadata[step - 1].bits = countBitsValue(curValFree);
-          }
-          if (timeMs > squaringStepTimeoutMs) break;
-        } catch (e) {
-          algo.results.jsFree.push({ status: "failed", error: e.message?.split("\n")[0] || String(e) });
-          break;
-        }
-      }
-
-      // kVM
-      console.log(`==> Running kVM Interpreter squaring [${algo.name}]...`);
-      let curValKvm = sInitialVal;
-      const kvmContext = { rels: algo.state.rels, findCode: codes.find, options: { envelopeFree: true } };
-      for (let step = 1; step <= squaringSteps; step++) {
-        try {
-          const t0 = performance.now();
-          curValKvm = executeKVM(algo.rel.kvmFunc, curValKvm, kvmContext);
-          const t1 = performance.now();
-          const timeMs = t1 - t0;
-          const mem = getNodeMemory();
-          algo.results.kvm.push({ status: "ok", timeMs, memMb: mem.heapMb, value: curValKvm });
-          if (stepMetadata[step - 1] && stepMetadata[step - 1].bits == null) {
-            stepMetadata[step - 1].bits = countBitsValue(curValKvm);
-          }
-          if (timeMs > squaringStepTimeoutMs) break;
-        } catch (e) {
-          algo.results.kvm.push({ status: "failed", error: e.message?.split("\n")[0] || String(e) });
-          break;
-        }
-      }
-    }
-  }
-} finally {
-  for (const algo of squaringAlgos) {
-    if (algo.wasmServer) algo.wasmServer.close();
-    if (algo.llvmServer) algo.llvmServer.close();
-  }
-}
-
-// For any remaining steps without bit counts, decode canonicalWire safely
-for (let step = 1; step <= squaringSteps; step++) {
-  const meta = stepMetadata[step - 1];
-  if (meta && meta.bits == null && meta.canonicalWire) {
+async function runSquarings({ runName, server, square, start, memoryMb, results }) {
+  console.log(`==> Running ${runName} squaring [times]...`);
+  let current = start;
+  for (let step = 0; step < squaringSteps; step++) {
     try {
-      const decoded = decodeWire(meta.canonicalWire).value;
-      meta.bits = countBitsValue(decoded);
-    } catch {}
+      const startedAt = performance.now();
+      current = await square(current);
+      const timeMs = performance.now() - startedAt;
+      results.push({ status: "ok", timeMs, memMb: memoryMb(), output: current });
+      if (server) {
+        stepOutputs[step] ??= { wire: current, bits: null };
+      } else if (stepOutputs[step]) {
+        stepOutputs[step].bits ??= countBits(current);
+      }
+      if (timeMs > squaringStepTimeoutMs) break;
+    } catch (error) {
+      results.push({ status: "failed", error: error.message?.split("\n")[0] || String(error) });
+      break;
+    }
   }
 }
 
-// Display results table
-const sep130 = "=".repeat(130);
-const line130 = "-".repeat(130);
-
-if (squaringAlgos.length === 2 && squaringLanes.length === 1 && squaringLanes[0].id === "llvm") {
-  const laneId = squaringLanes[0].id;
-  const laneName = squaringLanes[0].name;
-  // LLVM Only side-by-side comparison table
-  console.log(`\n${sep130}`);
-  console.log(`=================== SQUARING SCALE & ALGORITHM BENCHMARK (${laneName}) ===================`);
-  console.log(`Algorithms: times vs karatsuba on ${laneName}`);
-  console.log(`Initial: ${squaringInputText} (${countBitsValue(sInitialVal)} bits)`);
-  console.log(line130);
-
-  const tAlgo = squaringAlgos[0];
-  const kAlgo = squaringAlgos[1];
-  const colW = [4, 6, 7, 34, 34, 15];
-  const hCols = [
-    "Step",
-    "Bits",
-    "Wire(B)",
-    `${laneName} times (peak RSS)`,
-    `${laneName} karatsuba (peak RSS)`,
-    "Speedup (T/K)"
-  ];
-  console.log(hCols.map((h, i) => (i < 3 ? h.padStart(colW[i]) : h.padEnd(colW[i]))).join(" | "));
-  console.log(colW.map(w => "-".repeat(w)).join("-|-"));
-
-  for (let step = 1; step <= squaringSteps; step++) {
-    const meta = stepMetadata[step - 1] || { bits: "?", wireLen: "?" };
-    const tRes = tAlgo.results[laneId][step - 1];
-    const kRes = kAlgo.results[laneId][step - 1];
-
-    const formatCell = (res, w) => {
-      if (!res) return "-".padEnd(w);
-      if (res.status === "ok") {
-        const t = res.timeMs < 10 ? `${res.timeMs.toFixed(2)}ms` : `${res.timeMs.toFixed(1)}ms`;
-        const m = res.memMb != null ? `${res.memMb}MB` : "";
-        return `${t} / ${m}`.padEnd(w);
-      }
-      let errText = res.error || "error";
-      if (errText.includes("Maximum call stack")) errText = "Stack overflow (V8)";
-      else if (errText.includes("status null") || errText.includes("failed with status")) errText = "Arena limit reached";
-      return errText.slice(0, w - 1).padEnd(w);
-    };
-
-    let speedupStr = "-";
-    if (tRes?.status === "ok" && kRes?.status === "ok" && kRes.timeMs > 0) {
-      speedupStr = `${(tRes.timeMs / kRes.timeMs).toFixed(2)}x`;
-    }
-
-    const row = [
-      String(step).padStart(colW[0]),
-      String(meta.bits ?? "?").padStart(colW[1]),
-      String(meta.wireLen ?? "?").padStart(colW[2]),
-      formatCell(tRes, colW[3]),
-      formatCell(kRes, colW[4]),
-      speedupStr.padEnd(colW[5])
-    ];
-    console.log(row.join(" | "));
-  }
-  console.log(sep130);
-} else {
-  // Print each algorithm table
-  for (const algo of squaringAlgos) {
-    console.log(`\n${sep130}`);
-    console.log(`=================== SQUARING SCALE: ${algo.title.toUpperCase()} ===================`);
-    console.log(`Expression: ${algo.expr} ${squaringInputText} ${"s ".repeat(squaringSteps).trim()}`);
-    console.log(`Initial: ${squaringInputText} (${countBitsValue(sInitialVal)} bits)`);
-    console.log(line130);
-
-    const headerCols = ["Step", "Bits", "Wire(B)", ...squaringLanes.map(l => `${l.name} (${l.memLabel})`)];
-    const colWidths = [4, 6, 7, ...squaringLanes.map(l => Math.max(22, l.name.length + l.memLabel.length + 5))];
-    console.log(headerCols.map((h, i) => (i < 3 ? h.padStart(colWidths[i]) : h.padEnd(colWidths[i]))).join(" | "));
-    console.log(colWidths.map(w => "-".repeat(w)).join("-|-"));
-
-    for (let step = 1; step <= squaringSteps; step++) {
-      const meta = stepMetadata[step - 1] || { bits: "?", wireLen: "?" };
-      const cols = [
-        String(step).padStart(colWidths[0]),
-        String(meta.bits ?? "?").padStart(colWidths[1]),
-        String(meta.wireLen ?? "?").padStart(colWidths[2])
-      ];
-      for (let li = 0; li < squaringLanes.length; li++) {
-        const lane = squaringLanes[li];
-        const res = algo.results[lane.id][step - 1];
-        const w = colWidths[3 + li];
-        if (!res) {
-          cols.push("-".padEnd(w));
-        } else if (res.status === "ok") {
-          const t = res.timeMs < 10 ? `${res.timeMs.toFixed(2)}ms` : `${res.timeMs.toFixed(1)}ms`;
-          const m = res.memMb != null ? `${res.memMb}MB` : "";
-          cols.push(`${t} / ${m}`.padEnd(w));
-        } else {
-          let errText = res.error;
-          if (errText.includes("Maximum call stack")) {
-            errText = "Stack overflow (V8)";
-          } else if (errText.includes("status null") || errText.includes("failed with status")) {
-            errText = "Arena limit reached";
-          }
-          cols.push(errText.slice(0, w - 1).padEnd(w));
-        }
-      }
-      console.log(cols.join(" | "));
-    }
-    console.log(sep130);
-  }
+const processLanes = squaringLanes.filter(({ server }) => server);
+try {
+  for (const lane of processLanes) await runSquarings(lane);
+  for (const lane of squaringLanes.filter(({ memLabel }) => memLabel === "heap")) await runSquarings(lane);
+} finally {
+  for (const { server } of processLanes) server.close();
 }
 
-// Conformance check across all computed steps and algorithms
+for (const step of stepOutputs) {
+  try {
+    step.bits ??= countBits(decodeWire(step.wire).value);
+  } catch {}
+}
+
+function formatMs(ms) {
+  return `${ms.toFixed(ms < 10 ? 2 : 1)}ms`;
+}
+
+function describeFailure(error, stackOverflow, arenaLimit) {
+  if (error.includes("Maximum call stack")) return stackOverflow;
+  return error.includes("status null") || error.includes("failed with status") ? arenaLimit : error;
+}
+
+function formatResult(result, width) {
+  if (!result) return "-";
+  if (result.status !== "ok") {
+    return describeFailure(result.error, "Stack overflow (V8)", "Arena limit reached").slice(0, width - 1);
+  }
+  return `${formatMs(result.timeMs)} / ${result.memMb != null ? `${result.memMb}MB` : ""}`;
+}
+
+const laneTitles = squaringLanes.map(({ name, memLabel }) => `${name} (${memLabel})`);
+const laneWidths = laneTitles.map((title) => Math.max(22, title.length + 2));
+
+function printRow(step, bits, wireLength, laneCells) {
+  console.log([
+    step.padStart(4),
+    bits.padStart(6),
+    wireLength.padStart(7),
+    ...laneCells.map((cell, index) => cell.padEnd(laneWidths[index]))
+  ].join(" | "));
+}
+
+const doubleLine = "=".repeat(130);
+console.log(`\n${doubleLine}`);
+console.log("=================== SQUARING SCALE: KARATSUBA MULTIPLICATION (TIMES) ===================");
+console.log(`Expression: ${squaringExpr} ${squaringInputText} ${"s ".repeat(squaringSteps).trim()}`);
+console.log(`Initial: ${squaringInputText} (${countBits(squaringInput)} bits)`);
+console.log("-".repeat(130));
+printRow("Step", "Bits", "Wire(B)", laneTitles);
+console.log([4, 6, 7, ...laneWidths].map((width) => "-".repeat(width)).join("-|-"));
+for (let step = 0; step < squaringSteps; step++) {
+  const { bits, wire } = stepOutputs[step] || {};
+  printRow(
+    String(step + 1),
+    String(bits ?? "?"),
+    String(wire?.length ?? "?"),
+    squaringLanes.map(({ results }, index) => formatResult(results[step], laneWidths[index]))
+  );
+}
+console.log(doubleLine);
+
+// Conformance check across all computed steps
 let squaringConformanceOk = true;
-for (let step = 1; step <= squaringSteps; step++) {
-  const meta = stepMetadata[step - 1];
-  if (!meta?.canonicalWire) continue;
-  for (const algo of squaringAlgos) {
-    for (const lane of squaringLanes) {
-      const res = algo.results[lane.id][step - 1];
-      if (res?.status === "ok") {
-        if (res.wire) {
-          if (Buffer.compare(res.wire, meta.canonicalWire) !== 0) {
-            squaringConformanceOk = false;
-            console.log(`Squaring conformance mismatch on step ${step} (${algo.name} / ${lane.name})`);
-          }
-        } else if (res.value) {
-          try {
-            const wireVal = decodeWire(meta.canonicalWire).value;
-            if (!safeDeepEqual(res.value, wireVal)) {
-              squaringConformanceOk = false;
-              console.log(`Squaring conformance mismatch on step ${step} (${algo.name} / ${lane.name})`);
-            }
-          } catch {}
-        }
-      }
+stepOutputs.forEach(({ wire }, step) => {
+  for (const { name, server, results } of squaringLanes) {
+    const { status, output } = results[step] || {};
+    if (status !== "ok") continue;
+    let isSame = true;
+    try {
+      isSame = server ? output.equals(wire) : safeDeepEqual(output, decodeWire(wire).value);
+    } catch {}
+    if (!isSame) {
+      squaringConformanceOk = false;
+      console.log(`Squaring conformance mismatch on step ${step + 1} (times / ${name})`);
     }
   }
-}
+});
 
 console.log("\nSquaring Performance & Scaling Summary:");
-for (const algo of squaringAlgos) {
-  console.log(`  Algorithm: ${algo.title}`);
-  for (const lane of squaringLanes) {
-    const okSteps = algo.results[lane.id].filter(r => r.status === "ok");
-    const maxStep = okSteps.length;
-    const lastOk = okSteps[okSteps.length - 1];
-    const peakMem = okSteps.reduce((max, r) => Math.max(max, r.memMb || 0), 0);
-    const failureReason = algo.results[lane.id][maxStep]?.error;
-    let statusDetail = "";
-    if (failureReason) {
-      if (failureReason.includes("Maximum call stack")) statusDetail = " (V8 call stack overflow)";
-      else if (failureReason.includes("status null") || failureReason.includes("failed with status")) statusDetail = " (arena capacity limit reached)";
-      else statusDetail = ` (${failureReason.slice(0, 30)})`;
-    }
-    const timeStr = lastOk ? ` (step ${maxStep} in ${lastOk.timeMs < 10 ? lastOk.timeMs.toFixed(2) : lastOk.timeMs.toFixed(1)}ms)` : "";
-    console.log(`    - ${lane.name.padEnd(32)}: reached Step ${String(maxStep).padStart(2)}/${squaringSteps}${timeStr}, peak ${lane.memLabel}: ${peakMem}MB${statusDetail}`);
-  }
+console.log("  Algorithm: Karatsuba Multiplication (times)");
+for (const { name, memLabel, results } of squaringLanes) {
+  const okSteps = results.filter(({ status }) => status === "ok");
+  const reached = okSteps.length;
+  const time = reached > 0 ? ` (step ${reached} in ${formatMs(okSteps.at(-1).timeMs)})` : "";
+  const peakMb = Math.max(0, ...okSteps.map(({ memMb }) => memMb || 0));
+  const error = results[reached]?.error;
+  const failure = error
+    ? ` (${describeFailure(error, "V8 call stack overflow", "arena capacity limit reached").slice(0, 30)})`
+    : "";
+  console.log(
+    `    - ${name.padEnd(32)}: reached Step ${String(reached).padStart(2)}/${squaringSteps}${time}, ` +
+    `peak ${memLabel}: ${peakMb}MB${failure}`
+  );
 }
 
 if (squaringConformanceOk) {

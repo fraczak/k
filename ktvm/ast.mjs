@@ -147,6 +147,76 @@ export function unpackInt32Base64(base64Str) {
   return out;
 }
 
+// --- Network Statement Traversal ---
+
+const NO_BODIES = [];
+
+/** Statements that move data; anything else, such as an unknown `op`, is passed over. */
+const DATA_OPS = new Set([
+  "chan", "drain", "gate", "splice", "coerce", "wrap", "match", "project", "guard", "const_unit",
+  "tee", "demux", "mux", "spawn", "exec", "spec", "switch"
+]);
+
+/** Statement lists nested in `s`: the arms and default of a `switch`, the branches of a `spec`. */
+export function childBodies(s) {
+  if (s.op === "switch") {
+    const bodies = s.arms.map((a) => a.body);
+    if (s.defaultBody) bodies.push(s.defaultBody);
+    return bodies;
+  }
+  return s.op === "spec" ? s.branches.map((b) => b.body) : NO_BODIES;
+}
+
+/** Copy of `s` with `fn` applied to every nested statement list. */
+export function mapChildBodies(s, fn) {
+  if (s.op === "switch") {
+    return {
+      ...s,
+      arms: s.arms.map((a) => ({ ...a, body: fn(a.body) })),
+      defaultBody: s.defaultBody ? fn(s.defaultBody) : null
+    };
+  }
+  return s.op === "spec" ? { ...s, branches: s.branches.map((b) => ({ ...b, body: fn(b.body) })) } : s;
+}
+
+/** Visit every statement of a block and of the blocks nested in it, outermost first. */
+export function walkStmts(stmts, visit) {
+  for (const s of stmts || []) {
+    visit(s);
+    for (const body of childBodies(s)) walkStmts(body, visit);
+  }
+}
+
+/** Whether `test` holds for a statement of a block or of the blocks nested in it. */
+export function someStmt(stmts, test) {
+  return (stmts || []).some((s) => test(s) || childBodies(s).some((body) => someStmt(body, test)));
+}
+
+/**
+ * Visit the channels `s` consumes, in statement order. A `switch` only inspects its
+ * inputs (its arms consume them), so they are not visited.
+ */
+export function forEachRead(s, visit) {
+  if (s.src) visit(s.src);
+  else if (s.fields) for (const f of s.fields) visit(f.name);
+  else if (s.inputs && s.op !== "switch") for (const v of s.inputs) visit(v);
+}
+
+/** Visit the channels `s` produces, in statement order. */
+export function forEachWrite(s, visit) {
+  if (s.dst) visit(s.dst);
+  else if (s.dsts) for (const v of s.dsts) visit(v);
+  else if (s.fields) for (const f of s.fields) visit(f.name);
+  else if (s.outputs) for (const v of s.outputs) visit(v);
+}
+
+/** Visit every channel `s` refers to, the inputs of a `switch` included. */
+export function forEachRef(s, visit) {
+  forEachRead(s, visit);
+  if (s.op === "switch") for (const v of s.inputs) visit(v);
+  forEachWrite(s, visit);
+}
+
 /**
  * Compute the exact sets of outer channels (`cons`, `prod`) consumed and produced
  * by a network statement block (such as an arm of `switch`), excluding local
@@ -156,60 +226,20 @@ export function collectSwitchOuterIO(stmts, outerChanMap) {
   const locals = new Set();
   const cons = new Set();
   const prod = new Set();
-
-  const addCons = (v) => {
-    if (v && !locals.has(v) && outerChanMap.has(v)) cons.add(v);
+  const addOuter = (set) => (v) => {
+    if (v && !locals.has(v) && outerChanMap.has(v)) set.add(v);
   };
-  const addProd = (v) => {
-    if (v && !locals.has(v) && outerChanMap.has(v)) prod.add(v);
-  };
+  const addCons = addOuter(cons);
+  const addProd = addOuter(prod);
 
   function walk(list) {
     for (const s of list || []) {
-      switch (s.op) {
-        case "chan":
-          locals.add(s.name);
-          break;
-        case "drain":
-          addCons(s.src);
-          break;
-        case "gate":
-        case "splice":
-        case "coerce":
-        case "wrap":
-        case "match":
-        case "project":
-        case "guard":
-          addCons(s.src);
-          addProd(s.dst);
-          break;
-        case "const_unit":
-          addProd(s.dst);
-          break;
-        case "tee":
-          addCons(s.src);
-          for (const d of s.dsts) addProd(d);
-          break;
-        case "demux":
-          addCons(s.src);
-          for (const f of s.fields) addProd(f.name);
-          break;
-        case "mux":
-          for (const f of s.fields) addCons(f.name);
-          addProd(s.dst);
-          break;
-        case "spawn":
-        case "exec":
-        case "spec":
-          for (const i of s.inputs) addCons(i);
-          for (const o of s.outputs) addProd(o);
-          break;
-        case "switch": {
-          const inner = s.arms.length > 0 ? s.arms[0].body : (s.defaultBody || []);
-          walk(inner);
-          break;
-        }
-      }
+      if (!DATA_OPS.has(s.op)) continue;
+      if (s.op === "chan") locals.add(s.name);
+      forEachRead(s, addCons);
+      forEachWrite(s, addProd);
+      // Every arm has the same outer IO, so the first one stands for the `switch`
+      if (s.op === "switch") walk(childBodies(s)[0]);
     }
   }
 
@@ -234,16 +264,14 @@ export function renameStmtRefs(stmts, chanMap, barMap = null, tokMap = null, ren
       case "gate":
         return { ...s, barrier: rb(s.barrier), src: rc(s.src), dst: rc(s.dst) };
       case "splice":
-        return { ...s, src: rc(s.src), dst: rc(s.dst) };
       case "coerce":
+      case "wrap":
+      case "match":
         return { ...s, src: rc(s.src), dst: rc(s.dst) };
       case "const_unit":
         return { ...s, dst: rc(s.dst) };
       case "tee":
         return { ...s, src: rc(s.src), dsts: s.dsts.map(rc) };
-      case "wrap":
-      case "match":
-        return { ...s, src: rc(s.src), dst: rc(s.dst) };
       case "demux":
         return { ...s, src: rc(s.src), fields: s.fields.map((f) => ({ ...f, name: rc(f.name) })) };
       case "mux":
@@ -259,19 +287,9 @@ export function renameStmtRefs(stmts, chanMap, barMap = null, tokMap = null, ren
       case "exec":
         return { ...s, inputs: s.inputs.map(rc), outputs: s.outputs.map(rc) };
       case "switch":
-        return {
-          ...s,
-          inputs: s.inputs.map(rc),
-          arms: s.arms.map((a) => ({ ...a, body: nested(a.body) })),
-          defaultBody: s.defaultBody ? nested(s.defaultBody) : null
-        };
+        return { ...mapChildBodies(s, nested), inputs: s.inputs.map(rc) };
       case "spec":
-        return {
-          ...s,
-          inputs: s.inputs.map(rc),
-          outputs: s.outputs.map(rc),
-          branches: s.branches.map((b) => ({ ...b, body: nested(b.body) }))
-        };
+        return { ...mapChildBodies(s, nested), inputs: s.inputs.map(rc), outputs: s.outputs.map(rc) };
       default:
         return s;
     }

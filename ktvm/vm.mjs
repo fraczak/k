@@ -16,15 +16,10 @@
 
 import { KTVMSchemaError, collectSwitchOuterIO, unpackInt32Base64 } from "./ast.mjs";
 import { parseModule } from "./parser.mjs";
-import {
-  CHAN_STATUS,
-  BitDeque,
-  BitStack,
-  QuotaTracker
-} from "./bit-deque.mjs";
+import { BitDeque, BitStack, QuotaTracker } from "./bit-deque.mjs";
+import { compressBitsWithMask } from "./kernel-sim.mjs";
 import {
   compileSchemaExprToPlist,
-  isUnitSchema,
   mooreMinimize,
   productFields,
   schemasEquivalent,
@@ -49,49 +44,37 @@ import { specializeKTVM } from "./specialize.mjs";
 
 // --- Table Compilation Helpers ---
 
-function applyInputCompress(rawVal, inpSpec) {
-  const comp = inpSpec.compress;
-  if (!comp || comp.ident === "none") return rawVal;
-  if (typeof comp === "object" && Array.isArray(comp.lut)) {
-    return comp.lut[rawVal] ?? 0;
-  }
-  if (typeof comp === "object" && typeof comp.mask === "number") {
-    // Bit extraction (PEXT-style) over `raw_bits`
-    let out = 0;
-    let bitPos = 0;
-    const mask = comp.mask >>> 0;
-    for (let i = 0; i < (inpSpec.raw_bits || 32); i++) {
-      if ((mask >>> i) & 1) {
-        out |= ((rawVal >>> i) & 1) << bitPos;
-        bitPos++;
-      }
-    }
-    return out;
-  }
-  return rawVal;
+function applyInputCompress(rawVal, { compress, raw_bits: rawBits }) {
+  if (!compress || compress.ident === "none") return rawVal;
+  if (Array.isArray(compress.lut)) return compress.lut[rawVal] ?? 0;
+  return typeof compress.mask === "number" ? compressBitsWithMask(rawVal, rawBits || 32, compress.mask) : rawVal;
+}
+
+const modeOf = (mode) => mode?.ident ?? mode ?? "push";
+
+function toList(val) {
+  if (Array.isArray(val)) return val;
+  return typeof val === "number" ? [val] : [];
 }
 
 function normalizeTableEntry(val) {
   if (!val || typeof val !== "object") return null;
-  const kind = val.kind?.ident ?? val.kind;
+  const emitWord = toList(val.emit_word);
+  const emitLen = toList(val.emit_len);
   return {
-    kind,
+    kind: val.kind?.ident ?? val.kind,
     next_q: val.next_q ?? 0,
     exit: val.exit ?? 0,
-    shift: Array.isArray(val.shift) ? val.shift : (typeof val.shift === "number" ? [val.shift] : []),
-    emit_word: Array.isArray(val.emit_word)
-      ? val.emit_word
-      : (typeof val.emit_word === "number" ? [val.emit_word] : []),
-    emit_len: Array.isArray(val.emit_len)
-      ? val.emit_len
-      : (typeof val.emit_len === "number" ? [val.emit_len] : []),
+    shift: toList(val.shift),
+    emit_word: emitWord,
+    emit_len: emitLen,
     // stack_table fields
     shift_stream: val.shift_stream ?? 0,
     pop_stack: val.pop_stack ?? 0,
     push_stack_word: val.push_stack_word ?? 0,
     push_stack_len: val.push_stack_len ?? 0,
-    emit_word_single: typeof val.emit_word === "number" ? val.emit_word : (Array.isArray(val.emit_word) ? (val.emit_word[0] ?? 0) : 0),
-    emit_len_single: typeof val.emit_len === "number" ? val.emit_len : (Array.isArray(val.emit_len) ? (val.emit_len[0] ?? 0) : 0)
+    emit_word_single: emitWord[0] ?? 0,
+    emit_len_single: emitLen[0] ?? 0
   };
 }
 
@@ -105,34 +88,52 @@ function compileTableDecl(decl) {
     // Compact packed Int32 format: stride words per entry
     // [kindCode (0=CONT,1=EXIT,2=NEED_MORE,3=FAIL), next_q, exit, shift0, ..., emitWord0, ..., emitLen0, ...]
     const arr = unpackInt32Base64(decl.packedBase64);
-    const stride = decl.props.stride;
-    const nIn = (decl.props.inputs || []).length || 1;
+    const { stride } = decl.props;
+    const wordsAt = 3 + ((decl.props.inputs || []).length || 1);
     const nOut = (decl.props.outputs || []).length || 1;
-    const kindNames = ["CONT", "EXIT", "NEED_MORE", "FAIL"];
     const count = Math.floor(arr.length / stride);
     for (let i = 0; i < count; i++) {
-      const base = i * stride;
-      const kCode = arr[base];
-      const nextQ = arr[base + 1];
-      const exit = arr[base + 2];
-      const shift = [];
-      for (let p = 0; p < nIn; p++) shift.push(arr[base + 3 + p]);
-      const emit_word = [];
-      for (let o = 0; o < nOut; o++) emit_word.push(arr[base + 3 + nIn + o] >>> 0);
-      const emit_len = [];
-      for (let o = 0; o < nOut; o++) emit_len.push(arr[base + 3 + nIn + nOut + o]);
+      const row = Array.from(arr.subarray(i * stride, i * stride + wordsAt + 2 * nOut));
       flat.set(i, {
-        kind: kindNames[kCode] || "FAIL",
-        next_q: nextQ,
-        exit,
-        shift,
-        emit_word,
-        emit_len
+        kind: ["CONT", "EXIT", "NEED_MORE", "FAIL"][row[0]] || "FAIL",
+        next_q: row[1],
+        exit: row[2],
+        shift: row.slice(3, wordsAt),
+        emit_word: row.slice(wordsAt, wordsAt + nOut).map((word) => word >>> 0),
+        emit_len: row.slice(wordsAt + nOut)
       });
     }
   }
   return { decl, flat };
 }
+
+/** Environment that binds the input and output names of a proc, kernel or branch to channels. */
+function bindChannels(inNames, ins, outNames, outs) {
+  const env = new Map(inNames.map((name, i) => [name, ins[i]]));
+  outNames.forEach((name, i) => env.set(name, outs[i]));
+  return env;
+}
+
+/** Whether what is left of `src` has the very schema that is still owed on `dst`. */
+const canSplice = (src, dst) =>
+  src.aligned && schemasEquivalent(src.consSchema, src.consNodeId, dst.prodSchema, dst.prodNodeId);
+
+// --- Kernel Control Flow ---
+
+function jump(node, label) {
+  node.pc = label;
+  node.stmtIdx = 0;
+  return null;
+}
+
+/** What a table step does when input `ch` is too short: wait, or go on in the bit-level CFG. */
+function refillOrLeave(node, { exits }, ch) {
+  if (ch.isOpen) return { needPull: ch };
+  return jump(node, ch.isFailed ? exits.fail : exits.short);
+}
+
+const shouldYield = (node, out, mode) =>
+  mode !== "unshift" && out.cons !== null && out.length >= node.yieldThreshold;
 
 // --- Runtime Engine ---
 
@@ -209,8 +210,7 @@ export class KTVMRuntime {
       scope: scopeId,
       quota: this.quota
     });
-    const sc = this.scopes.get(scopeId);
-    if (sc) sc.chans.add(ch);
+    this.scopes.get(scopeId)?.chans.add(ch);
     return ch;
   }
 
@@ -222,8 +222,7 @@ export class KTVMRuntime {
       guards: new Set(),
       status: "PENDING" // PENDING | PASSED | FAILED
     };
-    const sc = this.scopes.get(scopeId);
-    if (sc) sc.barriers.add(b);
+    this.scopes.get(scopeId)?.barriers.add(b);
     return b;
   }
 
@@ -238,8 +237,7 @@ export class KTVMRuntime {
       outputs: [],
       ...props
     };
-    const sc = this.scopes.get(scopeId);
-    if (sc) sc.nodes.add(node);
+    this.scopes.get(scopeId)?.nodes.add(node);
     for (const ch of node.inputs) {
       if (ch) ch.cons = node;
     }
@@ -253,16 +251,12 @@ export class KTVMRuntime {
     if (!node || node.retired) return;
     node.retired = true;
     this.quota.removeNode();
-    const sc = this.scopes.get(node.scope);
-    if (sc) sc.nodes.delete(node);
+    this.scopes.get(node.scope)?.nodes.delete(node);
     // Clean up any kernel-local BitStacks and private unshift buffers
-    if (node.stacks) {
-      for (const st of node.stacks.values()) st.release();
-      node.stacks.clear();
-    }
-    if (node.unshiftBufs) {
-      for (const ub of node.unshiftBufs.values()) ub.release();
-      node.unshiftBufs.clear();
+    for (const owned of [node.stacks, node.unshiftBufs]) {
+      if (!owned) continue;
+      for (const buffer of owned.values()) buffer.release();
+      owned.clear();
     }
     for (const ch of node.inputs) {
       if (ch && ch.cons === node) ch.cons = null;
@@ -277,14 +271,10 @@ export class KTVMRuntime {
     for (let i = 0; i < prodNode.outputs.length; i++) {
       if (prodNode.outputs[i] === oldCh) prodNode.outputs[i] = newCh;
     }
-    if (prodNode.portMap) {
-      for (const [k, v] of prodNode.portMap.entries()) {
-        if (v === oldCh) prodNode.portMap.set(k, newCh);
-      }
-    }
-    if (prodNode.env) {
-      for (const [k, v] of prodNode.env.entries()) {
-        if (v === oldCh) prodNode.env.set(k, newCh);
+    for (const bindings of [prodNode.portMap, prodNode.env]) {
+      if (!bindings) continue;
+      for (const [k, v] of bindings) {
+        if (v === oldCh) bindings.set(k, newCh);
       }
     }
     if (prodNode.activeChild) {
@@ -302,6 +292,14 @@ export class KTVMRuntime {
     if (!ch.isOpen) {
       ch.release();
     }
+  }
+
+  /** Retire `node` and tell both sides: every output fails, every input is cancelled. */
+  _failNode(node) {
+    this._retireNode(node);
+    for (const out of node.outputs) out.fail();
+    for (const input of node.inputs) this._cancelInput(input);
+    return null;
   }
 
   /**
@@ -354,9 +352,14 @@ export class KTVMRuntime {
     src.release();
   }
 
+  /** Retire `node` and let `src` take over the rest of `dst`. */
+  _finishWithSplice(node, src, dst) {
+    this._retireNode(node);
+    this._splice(src, dst);
+    return null;
+  }
+
   _destroyScope(scopeId) {
-    const sc = this.scopes.get(scopeId);
-    if (!sc) return;
     // Destroy child scopes first (explicit iterative stack)
     const stack = [scopeId];
     const order = [];
@@ -396,199 +399,84 @@ export class KTVMRuntime {
     const barriers = new Map(outerBarriers);
     const tokens = new Map(outerTokens);
 
-    // Track which channels in this block are consumed/produced before a `switch`
-    const consumedVars = new Set();
-    const producedVars = new Set();
-
-    const markC = (v) => consumedVars.add(v);
-    const markP = (v) => producedVars.add(v);
+    const chan = (name) => env.get(name);
+    const alloc = (kind, inputs, outputs, props) =>
+      this._allocNode(scopeId, kind, { inputs: inputs.map(chan), outputs: outputs.map(chan), ...props });
+    const orderedNames = (stmt, fields) => {
+      const byLabel = new Map(stmt.fields.map((f) => [f.label, f.name]));
+      return fields.map((f) => byLabel.get(f.label));
+    };
 
     for (const s of stmts) {
       switch (s.op) {
-        case "chan": {
-          const pl = this.resolvePlist(s.schema);
-          env.set(s.name, this._allocChan(scopeId, pl, s.name));
+        case "chan":
+          env.set(s.name, this._allocChan(scopeId, this.resolvePlist(s.schema), s.name));
           break;
-        }
-        case "barrier": {
+        case "barrier":
           barriers.set(s.name, this._allocBarrier(scopeId, s.name));
           break;
-        }
         case "drain": {
-          const src = env.get(s.src);
-          const pl = this.resolvePlist(s.schema);
-          const bar = s.barrier ? barriers.get(s.barrier) : null;
-          markC(s.src);
-          const node = this._allocNode(scopeId, "drain", {
-            inputs: [src],
-            outputs: [],
-            schema: pl,
-            barrier: bar,
-            dpda: createDpdaSkip(pl, 0),
-            dpdaDone: false
+          const schema = this.resolvePlist(s.schema);
+          const barrier = s.barrier ? barriers.get(s.barrier) : null;
+          const node = alloc("drain", [s.src], [], {
+            schema, barrier, dpda: createDpdaSkip(schema, 0), dpdaDone: false
           });
-          if (bar) bar.guards.add(node);
+          if (barrier) barrier.guards.add(node);
           break;
         }
-        case "gate": {
-          const bar = barriers.get(s.barrier);
-          const src = env.get(s.src);
-          const dst = env.get(s.dst);
-          markC(s.src);
-          markP(s.dst);
-          this._allocNode(scopeId, "gate", {
-            inputs: [src],
-            outputs: [dst],
-            barrier: bar
+        case "gate":
+          alloc("gate", [s.src], [s.dst], { barrier: barriers.get(s.barrier) });
+          break;
+        case "splice":
+          alloc("splice", [s.src], [s.dst]);
+          break;
+        case "coerce":
+          alloc("coerce", [s.src], [s.dst], {
+            srcSchema: this.resolvePlist(s.srcSchema), dstSchema: this.resolvePlist(s.dstSchema), dpda: null
           });
           break;
-        }
-        case "splice": {
-          const src = env.get(s.src);
-          const dst = env.get(s.dst);
-          markC(s.src);
-          markP(s.dst);
-          this._allocNode(scopeId, "splice", {
-            inputs: [src],
-            outputs: [dst]
-          });
+        case "const_unit":
+          alloc("const_unit", [], [s.dst]);
           break;
-        }
-        case "coerce": {
-          const src = env.get(s.src);
-          const dst = env.get(s.dst);
-          const sPl = this.resolvePlist(s.srcSchema);
-          const dPl = this.resolvePlist(s.dstSchema);
-          markC(s.src);
-          markP(s.dst);
-          this._allocNode(scopeId, "coerce", {
-            inputs: [src],
-            outputs: [dst],
-            srcSchema: sPl,
-            dstSchema: dPl,
-            dpda: null
-          });
+        case "tee":
+          alloc("tee", [s.src], s.dsts);
           break;
-        }
-        case "const_unit": {
-          const dst = env.get(s.dst);
-          markP(s.dst);
-          this._allocNode(scopeId, "const_unit", {
-            inputs: [],
-            outputs: [dst]
-          });
+        case "wrap":
+        case "match":
+          alloc(s.op, [s.src], [s.dst], { tag: s.tag });
           break;
-        }
-        case "tee": {
-          const src = env.get(s.src);
-          const dsts = s.dsts.map((v) => env.get(v));
-          markC(s.src);
-          for (const v of s.dsts) markP(v);
-          this._allocNode(scopeId, "tee", {
-            inputs: [src],
-            outputs: dsts
-          });
-          break;
-        }
-        case "wrap": {
-          const src = env.get(s.src);
-          const dst = env.get(s.dst);
-          markC(s.src);
-          markP(s.dst);
-          this._allocNode(scopeId, "wrap", {
-            inputs: [src],
-            outputs: [dst],
-            tag: s.tag
-          });
-          break;
-        }
-        case "match": {
-          const src = env.get(s.src);
-          const dst = env.get(s.dst);
-          markC(s.src);
-          markP(s.dst);
-          this._allocNode(scopeId, "match", {
-            inputs: [src],
-            outputs: [dst],
-            tag: s.tag
-          });
-          break;
-        }
         case "demux": {
-          const src = env.get(s.src);
-          const pl = this.resolvePlist(s.schema);
-          const pf = productFields(pl, 0);
-          const byLabel = new Map(s.fields.map((f) => [f.label, env.get(f.name)]));
-          const orderedOuts = pf.map((f) => byLabel.get(f.label));
-          markC(s.src);
-          for (const f of s.fields) markP(f.name);
-          this._allocNode(scopeId, "demux", {
-            inputs: [src],
-            outputs: orderedOuts,
-            schema: pl,
-            fields: pf,
-            fieldIdx: 0,
-            dpda: null
-          });
+          const schema = this.resolvePlist(s.schema);
+          const fields = productFields(schema, 0);
+          alloc("demux", [s.src], orderedNames(s, fields), { schema, fields, fieldIdx: 0, dpda: null });
           break;
         }
         case "mux": {
-          const dst = env.get(s.dst);
-          const pl = this.resolvePlist(s.schema);
-          const pf = productFields(pl, 0);
-          const byLabel = new Map(s.fields.map((f) => [f.label, env.get(f.name)]));
-          const orderedIns = pf.map((f) => byLabel.get(f.label));
-          for (const f of s.fields) markC(f.name);
-          markP(s.dst);
-          this._allocNode(scopeId, "mux", {
-            inputs: orderedIns,
-            outputs: [dst],
-            schema: pl,
-            fields: pf,
-            fieldIdx: 0
-          });
+          const schema = this.resolvePlist(s.schema);
+          const fields = productFields(schema, 0);
+          alloc("mux", orderedNames(s, fields), [s.dst], { schema, fields, fieldIdx: 0 });
           break;
         }
         case "spawn": {
-          const ins = s.inputs.map((v) => env.get(v));
-          const outs = s.outputs.map((v) => env.get(v));
-          for (const v of s.inputs) markC(v);
-          for (const v of s.outputs) markP(v);
-          const afterToken = s.after ? tokens.get(s.after) : null;
-          const node = this._allocNode(scopeId, "spawn", {
-            inputs: ins,
-            outputs: outs,
-            target: s.target,
-            afterToken
+          const node = alloc("spawn", s.inputs, s.outputs, {
+            target: s.target, afterToken: s.after ? tokens.get(s.after) : null
           });
           if (s.token) {
-            tokens.set(s.token, { outputs: [...outs], settled: false, originNode: node });
+            tokens.set(s.token, { outputs: [...node.outputs], settled: false, originNode: node });
           }
           break;
         }
-        case "exec": {
-          const ins = s.inputs.map((v) => env.get(v));
-          const outs = s.outputs.map((v) => env.get(v));
-          for (const v of s.inputs) markC(v);
-          for (const v of s.outputs) markP(v);
-          this._instantiateKernel(s.target, scopeId, ins, outs);
+        case "exec":
+          this._instantiateKernel(s.target, scopeId, s.inputs.map(chan), s.outputs.map(chan));
           break;
-        }
         case "switch": {
           // Determine the exact outer channels consumed/produced by this switch's arms
           // (supports both terminal switches and mid-block / nested switches!).
           const firstBody = s.arms.length > 0 ? s.arms[0].body : (s.defaultBody || []);
-          const { cons: swCons, prod: swProd } = collectSwitchOuterIO(firstBody, env);
-          const remIn = [...swCons].map((v) => env.get(v));
-          const remOut = [...swProd].map((v) => env.get(v));
-          for (const v of swCons) markC(v);
-          for (const v of swProd) markP(v);
-          const inspectChans = s.inputs.map((v) => env.get(v));
-          this._allocNode(scopeId, "switch", {
-            inputs: remIn,
-            outputs: remOut,
+          const { cons, prod } = collectSwitchOuterIO(firstBody, env);
+          alloc("switch", [...cons], [...prod], {
             inspectVars: s.inputs,
-            inspectChans,
+            inspectChans: s.inputs.map(chan),
             arms: s.arms,
             defaultBody: s.defaultBody,
             env: new Map(env),
@@ -597,22 +485,11 @@ export class KTVMRuntime {
           });
           break;
         }
-        case "spec": {
-          const ins = s.inputs.map((v) => env.get(v));
-          const outs = s.outputs.map((v) => env.get(v));
-          for (const v of s.inputs) markC(v);
-          for (const v of s.outputs) markP(v);
-          this._allocNode(scopeId, "spec", {
-            inputs: ins,
-            outputs: outs,
-            inVars: s.inputs,
-            outVars: s.outputs,
-            branches: s.branches,
-            branchIdx: 0,
-            activeChild: null
+        case "spec":
+          alloc("spec", s.inputs, s.outputs, {
+            inVars: s.inputs, outVars: s.outputs, branches: s.branches, branchIdx: 0, activeChild: null
           });
           break;
-        }
         default:
           throw new Error(`Unsupported runtime instruction '${s.op}' in mono kTVM`);
       }
@@ -622,17 +499,9 @@ export class KTVMRuntime {
   _instantiateKernel(kernelName, scopeId, ins, outs) {
     const kDecl = this.kernelMap.get(kernelName);
     if (!kDecl) throw new Error(`Unknown kernel '${kernelName}'`);
-    const portMap = new Map();
-    const ownedInputs = new Set();
-    const ownedOutputs = new Set();
-    for (let i = 0; i < kDecl.inputs.length; i++) {
-      portMap.set(kDecl.inputs[i].name, ins[i]);
-      ownedInputs.add(kDecl.inputs[i].name);
-    }
-    for (let i = 0; i < kDecl.outputs.length; i++) {
-      portMap.set(kDecl.outputs[i].name, outs[i]);
-      ownedOutputs.add(kDecl.outputs[i].name);
-    }
+    const inNames = kDecl.inputs.map((p) => p.name);
+    const outNames = kDecl.outputs.map((p) => p.name);
+    const portMap = bindChannels(inNames, ins, outNames, outs);
     const regs = new Map((kDecl.regs || []).map((r) => [r.name, r.init ?? 0]));
     const stacks = new Map((kDecl.stacks || []).map((s) => [s.name, new BitStack(this.quota)]));
     const blockMap = new Map(kDecl.blocks.map((b) => [b.label, b]));
@@ -649,8 +518,8 @@ export class KTVMRuntime {
       unshiftBufs: new Map(),
       temps: new Map(),
       portMap,
-      ownedInputs,
-      ownedOutputs,
+      ownedInputs: new Set(inNames),
+      ownedOutputs: new Set(outNames),
       pendingDpda: null,
       yieldThreshold: 64
     });
@@ -706,115 +575,67 @@ export class KTVMRuntime {
   }
 
   _stepSplice(node) {
-    const src = node.inputs[0];
-    const dst = node.outputs[0];
-    this._retireNode(node);
-    this._splice(src, dst);
-    return null;
+    return this._finishWithSplice(node, node.inputs[0], node.outputs[0]);
   }
 
   _stepCoerce(node) {
     const src = node.inputs[0];
     const dst = node.outputs[0];
     if (!node.dpda) {
-      if (src.aligned && schemasEquivalent(src.consSchema, src.consNodeId, dst.prodSchema, dst.prodNodeId)) {
-        this._retireNode(node);
-        this._splice(src, dst);
-        return null;
-      }
+      if (canSplice(src, dst)) return this._finishWithSplice(node, src, dst);
       node.dpda = createDpdaCoerce(src.consSchema, src.consNodeId, dst.prodSchema, dst.prodNodeId);
     }
     const res = stepDpdaCoerce(src, dst, node.dpda);
-    if (res === DPDA_RESULT.NEED_BITS) {
-      if (src.isOpen) return { needPull: src };
-      this._retireNode(node);
-      dst.fail();
-      this._cancelInput(src);
-      return null;
-    }
-    if (res === DPDA_RESULT.FAILED) {
-      this._retireNode(node);
-      dst.fail();
-      this._cancelInput(src);
-      return null;
-    }
+    if (res === DPDA_RESULT.FAILED) return this._failNode(node);
     // DONE: ensure src settles cleanly (CLOSED, 0 leftover bits)
     if (src.isOpen) return { needPull: src };
-    if (src.isFailed || src.length > 0) {
-      this._retireNode(node);
-      dst.fail();
-      this._cancelInput(src);
-      return null;
-    }
+    if (res === DPDA_RESULT.NEED_BITS || src.isFailed || src.length > 0) return this._failNode(node);
     this._retireNode(node);
     src.release();
     dst.close();
     return null;
   }
 
-  _stepWrap(node) {
+  /** Splice when both ends of `node` agree by now, otherwise degrade in-place to `coerce`. */
+  _spliceOrCoerce(node) {
     const src = node.inputs[0];
     const dst = node.outputs[0];
-    const info = unionTagInfo(dst.prodSchema, dst.prodNodeId, node.tag);
-    if (!info) {
-      this._retireNode(node);
-      dst.fail();
-      this._cancelInput(src);
-      return null;
-    }
-    if (info.width > 0) {
-      dst.pushBits(info.ordinal, info.width);
-    }
-    dst.prodNodeId = info.targetId;
-
-    if (src.aligned && schemasEquivalent(src.consSchema, src.consNodeId, dst.prodSchema, dst.prodNodeId)) {
-      this._retireNode(node);
-      this._splice(src, dst);
-      return null;
-    }
-    // Degrade in-place to `coerce`
+    if (canSplice(src, dst)) return this._finishWithSplice(node, src, dst);
     node.kind = "coerce";
     node.dpda = null;
     return null;
   }
 
+  _stepWrap(node) {
+    const dst = node.outputs[0];
+    const info = unionTagInfo(dst.prodSchema, dst.prodNodeId, node.tag);
+    if (!info) return this._failNode(node);
+    dst.pushBits(info.ordinal, info.width);
+    dst.prodNodeId = info.targetId;
+    return this._spliceOrCoerce(node);
+  }
+
   _stepMatch(node) {
     const src = node.inputs[0];
-    const dst = node.outputs[0];
     const info = unionTagInfo(src.consSchema, src.consNodeId, node.tag);
-    if (!info) {
-      this._retireNode(node);
-      dst.fail();
-      this._cancelInput(src);
-      return null;
-    }
-    if (info.width > 0) {
-      if (src.length < info.width) {
-        if (src.isOpen) return { needPull: src };
-        this._retireNode(node);
-        dst.fail();
-        this._cancelInput(src);
-        return null;
-      }
-      const ord = src.peekBits(info.width);
-      if (ord !== info.ordinal) {
-        this._retireNode(node);
-        dst.fail();
-        this._cancelInput(src);
-        return null;
-      }
-      src.shiftBits(info.width);
-    }
+    if (!info) return this._failNode(node);
+    if (src.length < info.width) return src.isOpen ? { needPull: src } : this._failNode(node);
+    if (src.peekBits(info.width) !== info.ordinal) return this._failNode(node);
+    src.shiftBits(info.width);
     src.consNodeId = info.targetId;
     src.aligned = true;
+    return this._spliceOrCoerce(node);
+  }
 
-    if (schemasEquivalent(src.consSchema, src.consNodeId, dst.prodSchema, dst.prodNodeId)) {
-      this._retireNode(node);
-      this._splice(src, dst);
-      return null;
-    }
-    node.kind = "coerce";
-    node.dpda = null;
+  /** Same-scope MUX -> DEMUX O(1) bundle fusion over the channel `bundle` between both nodes. */
+  _fuseMuxDemux(muxNode, demuxNode, bundle) {
+    this._retireNode(muxNode);
+    this._retireNode(demuxNode);
+    bundle.prod = null;
+    bundle.cons = null;
+    bundle.release();
+    demuxNode.outputs.forEach((out, i) => this._splice(muxNode.inputs[i], out));
+    this.telemetry.muxDemuxFusions += 1;
     return null;
   }
 
@@ -835,35 +656,13 @@ export class KTVMRuntime {
       src.prod.fieldIdx === 0 &&
       schemasEquivalent(src.consSchema, src.consNodeId, src.prod.schema, 0)
     ) {
-      const muxNode = src.prod;
-      const muxIns = [...muxNode.inputs];
-      const demuxOuts = [...outs];
-      this._retireNode(muxNode);
-      this._retireNode(node);
-      src.prod = null;
-      src.cons = null;
-      src.release();
-      for (let i = 0; i < demuxOuts.length; i++) {
-        this._splice(muxIns[i], demuxOuts[i]);
-      }
-      this.telemetry.muxDemuxFusions += 1;
-      return null;
+      return this._fuseMuxDemux(src.prod, node, src);
     }
 
     if (fields.length === 0) {
       if (src.isOpen) return { needPull: src };
       this._retireNode(node);
       src.release();
-      return null;
-    }
-
-    if (fields.length === 1) {
-      src.consSchema = node.schema;
-      src.consNodeId = fields[0].targetId;
-      src.aligned = true;
-      const dst0 = outs[0];
-      this._retireNode(node);
-      this._splice(src, dst0);
       return null;
     }
 
@@ -875,15 +674,8 @@ export class KTVMRuntime {
         node.dpda = createDpdaCopy(node.schema, fields[i].targetId);
       }
       const res = stepDpdaCopy(src, dst, node.dpda);
-      if (res === DPDA_RESULT.NEED_BITS) {
-        if (src.isOpen) return { needPull: src };
-        this._failRemainingDemux(node, i);
-        return null;
-      }
-      if (res === DPDA_RESULT.FAILED) {
-        this._failRemainingDemux(node, i);
-        return null;
-      }
+      if (res === DPDA_RESULT.NEED_BITS && src.isOpen) return { needPull: src };
+      if (res !== DPDA_RESULT.DONE) return this._failRemainingDemux(node, i);
       // Field i complete!
       dst.close();
       node.dpda = null;
@@ -891,24 +683,17 @@ export class KTVMRuntime {
     }
 
     // Final field m-1: `src` now sits at exact aligned boundary of fields[m-1]!
-    const lastIdx = fields.length - 1;
     src.consSchema = node.schema;
-    src.consNodeId = fields[lastIdx].targetId;
+    src.consNodeId = fields[node.fieldIdx].targetId;
     src.aligned = true;
-    const lastDst = outs[lastIdx];
-    this._retireNode(node);
-    this._splice(src, lastDst);
-    return null;
+    return this._finishWithSplice(node, src, outs[node.fieldIdx]);
   }
 
   _failRemainingDemux(node, fromIdx) {
-    const src = node.inputs[0];
-    const outs = [...node.outputs];
     this._retireNode(node);
-    for (let j = fromIdx; j < outs.length; j++) {
-      outs[j].fail();
-    }
-    this._cancelInput(src);
+    for (const out of node.outputs.slice(fromIdx)) out.fail();
+    this._cancelInput(node.inputs[0]);
+    return null;
   }
 
   _stepMux(node) {
@@ -929,33 +714,12 @@ export class KTVMRuntime {
       schemasEquivalent(dst.consSchema, dst.consNodeId, node.schema, 0) &&
       schemasEquivalent(dst.cons.schema, 0, node.schema, 0)
     ) {
-      const demuxNode = dst.cons;
-      const muxIns = [...ins];
-      const demuxOuts = [...demuxNode.outputs];
-      this._retireNode(node);
-      this._retireNode(demuxNode);
-      dst.prod = null;
-      dst.cons = null;
-      dst.release();
-      for (let i = 0; i < demuxOuts.length; i++) {
-        this._splice(muxIns[i], demuxOuts[i]);
-      }
-      this.telemetry.muxDemuxFusions += 1;
-      return null;
+      return this._fuseMuxDemux(node, dst.cons, dst);
     }
 
     if (fields.length === 0) {
       this._retireNode(node);
       dst.close();
-      return null;
-    }
-
-    if (fields.length === 1) {
-      const in0 = ins[0];
-      dst.prodSchema = node.schema;
-      dst.prodNodeId = fields[0].targetId;
-      this._retireNode(node);
-      this._splice(in0, dst);
       return null;
     }
 
@@ -966,12 +730,7 @@ export class KTVMRuntime {
       if (src.length > 0) {
         dst.pushFromDeque(src);
       }
-      if (src.isFailed) {
-        this._retireNode(node);
-        dst.fail();
-        for (let j = i; j < ins.length; j++) this._cancelInput(ins[j]);
-        return null;
-      }
+      if (src.isFailed) return this._failNode(node);
       if (src.isOpen) {
         return { needPull: src };
       }
@@ -982,13 +741,9 @@ export class KTVMRuntime {
     }
 
     // Final field m-1: narrow prodSchema and execute O(1) tail-splice!
-    const lastIdx = fields.length - 1;
-    const lastSrc = ins[lastIdx];
     dst.prodSchema = node.schema;
-    dst.prodNodeId = fields[lastIdx].targetId;
-    this._retireNode(node);
-    this._splice(lastSrc, dst);
-    return null;
+    dst.prodNodeId = fields[node.fieldIdx].targetId;
+    return this._finishWithSplice(node, ins[node.fieldIdx], dst);
   }
 
   _stepTee(node) {
@@ -1002,28 +757,18 @@ export class KTVMRuntime {
     }
 
     // Single-survivor splice degradation
-    if (
-      liveOuts.length === 1 &&
-      src.aligned &&
-      schemasEquivalent(src.consSchema, src.consNodeId, liveOuts[0].prodSchema, liveOuts[0].prodNodeId)
-    ) {
-      const only = liveOuts[0];
-      this._retireNode(node);
-      this._splice(src, only);
-      return null;
+    if (liveOuts.length === 1 && canSplice(src, liveOuts[0])) {
+      return this._finishWithSplice(node, src, liveOuts[0]);
     }
 
     if (src.length > 0) {
-      const chunk = src.length > 30 ? 30 : src.length;
-      const bits = src.shiftBits(chunk);
-      for (const o of liveOuts) o.pushBits(bits, chunk);
-      // After transferring bits, if src still has bits we can transfer up to 256 bits per step
-      let burst = chunk;
+      // Transfer up to 256 bits per step
+      let burst = 0;
       while (src.length > 0 && burst < 256) {
-        const c = src.length > 30 ? 30 : src.length;
-        const b = src.shiftBits(c);
-        for (const o of liveOuts) o.pushBits(b, c);
-        burst += c;
+        const chunk = Math.min(src.length, 30);
+        const bits = src.shiftBits(chunk);
+        for (const o of liveOuts) o.pushBits(bits, chunk);
+        burst += chunk;
       }
       return null;
     }
@@ -1031,64 +776,43 @@ export class KTVMRuntime {
     if (src.isOpen) {
       return { needPull: src };
     }
-    if (src.isClosed) {
-      this._retireNode(node);
-      src.release();
-      for (const o of liveOuts) o.close();
-      return null;
-    }
-    // src.isFailed
     this._retireNode(node);
     src.release();
-    for (const o of liveOuts) o.fail();
+    for (const o of liveOuts) {
+      if (src.isClosed) o.close();
+      else o.fail();
+    }
     return null;
   }
 
   _stepDrain(node) {
     const src = node.inputs[0];
-    const bar = node.barrier;
 
     if (!node.dpdaDone) {
       const res = stepDpdaSkip(src, node.dpda);
-      if (res === DPDA_RESULT.NEED_BITS) {
-        if (src.isOpen) return { needPull: src };
-        this._failBarrierDrain(node);
-        return null;
-      }
-      if (res === DPDA_RESULT.FAILED) {
-        this._failBarrierDrain(node);
-        return null;
-      }
+      if (res === DPDA_RESULT.NEED_BITS && src.isOpen) return { needPull: src };
+      if (res !== DPDA_RESULT.DONE) return this._failBarrierDrain(node);
       node.dpdaDone = true;
     }
 
     // Verify source reaches CLOSED cleanly (catches failed unit producers!)
     if (src.isOpen) return { needPull: src };
-    if (src.isFailed || src.length > 0) {
-      this._failBarrierDrain(node);
-      return null;
-    }
-
-    this._retireNode(node);
-    src.release();
-    if (bar) {
-      bar.guards.delete(node);
-      if (bar.status === "PENDING" && bar.guards.size === 0) {
-        bar.status = "PASSED";
-      }
-    }
-    return null;
+    if (src.isFailed || src.length > 0) return this._failBarrierDrain(node);
+    return this._settleDrain(node, "PASSED");
   }
 
   _failBarrierDrain(node) {
-    const src = node.inputs[0];
+    return this._settleDrain(node, "FAILED");
+  }
+
+  _settleDrain(node, status) {
     const bar = node.barrier;
     this._retireNode(node);
-    this._cancelInput(src);
-    if (bar) {
-      bar.guards.delete(node);
-      bar.status = "FAILED";
-    }
+    this._cancelInput(node.inputs[0]);
+    if (!bar) return null;
+    bar.guards.delete(node);
+    if (status === "FAILED" || (bar.status === "PENDING" && bar.guards.size === 0)) bar.status = status;
+    return null;
   }
 
   _stepGate(node) {
@@ -1106,70 +830,30 @@ export class KTVMRuntime {
       }
     }
 
-    if (bar.status === "PASSED") {
-      this._retireNode(node);
-      this._splice(src, dst);
-      return null;
-    }
-
-    // bar.status === "FAILED"
-    this._retireNode(node);
-    dst.fail();
-    this._cancelInput(src);
-    return null;
+    if (bar.status === "PASSED") return this._finishWithSplice(node, src, dst);
+    return this._failNode(node);
   }
 
   _stepSwitch(node) {
-    const inspectChans = node.inspectChans;
-    const tags = new Array(inspectChans.length).fill(null);
-
-    // Determine which positions are actually tested by any arm
-    const tested = new Uint8Array(inspectChans.length);
-    for (const arm of node.arms) {
-      for (let j = 0; j < arm.patterns.length; j++) {
-        if (arm.patterns[j].kind === "tag") tested[j] = 1;
-      }
-    }
+    const { arms, inspectChans } = node;
+    const tags = inspectChans.map(() => null);
 
     for (let j = 0; j < inspectChans.length; j++) {
-      if (!tested[j]) continue;
+      // Only read positions that are actually tested by any arm
+      if (!arms.some(({ patterns }) => patterns[j]?.kind === "tag")) continue;
       const ch = inspectChans[j];
       const [kind, edges] = ch.consSchema[ch.consNodeId];
-      if (kind !== "closed-union" || edges.length === 0) {
-        return this._failSwitch(node);
-      }
+      if (kind !== "closed-union" || edges.length === 0) return this._failSwitch(node);
       const w = choiceWidth(edges.length);
-      let ord = 0;
-      if (w > 0) {
-        if (ch.length < w) {
-          if (ch.isOpen) return { needPull: ch };
-          return this._failSwitch(node);
-        }
-        ord = ch.peekBits(w);
-      }
-      if (ord >= edges.length) {
-        return this._failSwitch(node);
-      }
+      if (ch.length < w) return ch.isOpen ? { needPull: ch } : this._failSwitch(node);
+      const ord = ch.peekBits(w);
+      if (ord >= edges.length) return this._failSwitch(node);
       tags[j] = edges[ord][0];
     }
 
     // Match first matching arm (patterns are prefix-disjoint)
-    let chosenBody = null;
-    for (const arm of node.arms) {
-      let ok = true;
-      for (let j = 0; j < arm.patterns.length; j++) {
-        const p = arm.patterns[j];
-        if (p.kind === "tag" && tags[j] !== p.tag) {
-          ok = false;
-          break;
-        }
-      }
-      if (ok) {
-        chosenBody = arm.body;
-        break;
-      }
-    }
-    if (!chosenBody) chosenBody = node.defaultBody;
+    const matches = ({ patterns }) => patterns.every((p, j) => p.kind !== "tag" || p.tag === tags[j]);
+    const chosenBody = arms.find(matches)?.body || node.defaultBody;
     if (!chosenBody) return this._failSwitch(node);
 
     const { scope, env, barriers, tokens } = node;
@@ -1179,12 +863,7 @@ export class KTVMRuntime {
   }
 
   _failSwitch(node) {
-    const outs = [...node.outputs];
-    const ins = [...node.inputs];
-    this._retireNode(node);
-    for (const o of outs) o.fail();
-    for (const i of ins) this._cancelInput(i);
-    return null;
+    return this._failNode(node);
   }
 
   _stepTap(node) {
@@ -1193,7 +872,7 @@ export class KTVMRuntime {
     const replay = node.replay;
 
     if (parentCh.length > 0) {
-      const chunk = parentCh.length > 30 ? 30 : parentCh.length;
+      const chunk = Math.min(parentCh.length, 30);
       const bits = parentCh.shiftBits(chunk);
       replay.pushBits(bits, chunk);
       childCh.pushBits(bits, chunk);
@@ -1220,12 +899,7 @@ export class KTVMRuntime {
     const parentOuts = node.outputs;
 
     // Empty choice -> fail immediately
-    if (branches.length === 0) {
-      this._retireNode(node);
-      for (const o of parentOuts) o.fail();
-      for (const i of parentIns) this._cancelInput(i);
-      return null;
-    }
+    if (branches.length === 0) return this._failNode(node);
 
     // Immediate upstream failure check
     for (const pIn of parentIns) {
@@ -1242,13 +916,9 @@ export class KTVMRuntime {
       // Rule 3: Last-branch tail splice!
       if (node.branchIdx === branches.length - 1) {
         this.telemetry.specTailSplices += 1;
-        const br = branches[node.branchIdx];
-        const scope = node.scope;
-        const env = new Map();
-        for (let i = 0; i < node.inVars.length; i++) env.set(node.inVars[i], parentIns[i]);
-        for (let i = 0; i < node.outVars.length; i++) env.set(node.outVars[i], parentOuts[i]);
+        const env = bindChannels(node.inVars, parentIns, node.outVars, parentOuts);
         this._retireNode(node);
-        this._instantiateBlock(br.body, scope, env);
+        this._instantiateBlock(branches[node.branchIdx].body, node.scope, env);
         return null;
       }
 
@@ -1256,60 +926,44 @@ export class KTVMRuntime {
       const childScopeId = this.nextScopeId++;
       this._createScope(childScopeId, node.scope);
 
-      const taps = [];
-      const env = new Map();
-      for (let i = 0; i < parentIns.length; i++) {
-        const pIn = parentIns[i];
-        const replay = new BitDeque(this.nextChanId++, {
-          name: `%replay_${pIn.name}`,
-          prodSchema: pIn.consSchema,
-          prodNodeId: pIn.consNodeId,
-          consSchema: pIn.consSchema,
-          consNodeId: pIn.consNodeId,
-          scope: childScopeId,
-          quota: this.quota
-        });
-        const childIn = new BitDeque(this.nextChanId++, {
-          name: `%tap_${pIn.name}`,
-          prodSchema: pIn.consSchema,
-          prodNodeId: pIn.consNodeId,
-          consSchema: pIn.consSchema,
-          consNodeId: pIn.consNodeId,
-          aligned: pIn.aligned,
-          scope: childScopeId,
-          quota: this.quota
-        });
-        this.scopes.get(childScopeId).chans.add(childIn);
+      const chans = this.scopes.get(childScopeId).chans;
+      const allocView = (name, schema, nodeId, aligned) => new BitDeque(this.nextChanId++, {
+        name,
+        prodSchema: schema,
+        prodNodeId: nodeId,
+        consSchema: schema,
+        consNodeId: nodeId,
+        aligned,
+        scope: childScopeId,
+        quota: this.quota
+      });
+
+      const taps = parentIns.map((parentCh) => {
+        const { name, consSchema, consNodeId } = parentCh;
+        const replay = allocView(`%replay_${name}`, consSchema, consNodeId, true);
+        const childCh = allocView(`%tap_${name}`, consSchema, consNodeId, parentCh.aligned);
+        chans.add(childCh);
         const tapNode = this._allocNode(childScopeId, "tap", {
           inputs: [],
-          outputs: [childIn],
-          parentCh: pIn,
+          outputs: [childCh],
+          parentCh,
           replay,
           sawUpstreamFailure: false
         });
-        pIn.cons = tapNode;
-        taps.push({ parentCh: pIn, childCh: childIn, replay, tapNode });
-        env.set(node.inVars[i], childIn);
-      }
+        parentCh.cons = tapNode;
+        return { parentCh, childCh, replay, tapNode };
+      });
 
-      const staged = [];
-      for (let i = 0; i < parentOuts.length; i++) {
-        const pOut = parentOuts[i];
-        const childOut = new BitDeque(this.nextChanId++, {
-          name: `%stage_${pOut.name}`,
-          prodSchema: pOut.prodSchema,
-          prodNodeId: pOut.prodNodeId,
-          consSchema: pOut.prodSchema,
-          consNodeId: pOut.prodNodeId,
-          aligned: true,
-          scope: childScopeId,
-          quota: this.quota
-        });
-        this.scopes.get(childScopeId).chans.add(childOut);
-        staged.push({ childOut, parentOut: pOut });
-        env.set(node.outVars[i], childOut);
-      }
+      const staged = parentOuts.map((parentOut) => {
+        const { name, prodSchema, prodNodeId } = parentOut;
+        const childOut = allocView(`%stage_${name}`, prodSchema, prodNodeId, true);
+        chans.add(childOut);
+        return { childOut, parentOut };
+      });
 
+      const env = bindChannels(
+        node.inVars, taps.map((t) => t.childCh), node.outVars, staged.map((st) => st.childOut)
+      );
       this._instantiateBlock(branches[node.branchIdx].body, childScopeId, env);
       node.activeChild = { scopeId: childScopeId, taps, staged };
     }
@@ -1361,16 +1015,11 @@ export class KTVMRuntime {
         t.replay.release();
       }
       // Splice staged outputs to parent outputs BEFORE destroying child scope!
-      const splicePairs = staged.map((st) => ({ src: st.childOut, dst: st.parentOut }));
-      const childSc = this.scopes.get(scopeId);
-      for (const p of splicePairs) {
-        if (childSc) childSc.chans.delete(p.src);
-      }
+      const childChans = this.scopes.get(scopeId)?.chans;
+      for (const st of staged) childChans?.delete(st.childOut);
       node.activeChild = null;
       this._retireNode(node);
-      for (const p of splicePairs) {
-        this._splice(p.src, p.dst);
-      }
+      for (const st of staged) this._splice(st.childOut, st.parentOut);
       this._destroyScope(scopeId);
       return null;
     }
@@ -1394,13 +1043,10 @@ export class KTVMRuntime {
     const proc = this.procMap.get(node.target);
     if (!proc) throw new Error(`Unknown proc '${node.target}'`);
 
-    const env = new Map();
-    for (let i = 0; i < proc.inputs.length; i++) env.set(proc.inputs[i].name, node.inputs[i]);
-    for (let i = 0; i < proc.outputs.length; i++) env.set(proc.outputs[i].name, node.outputs[i]);
-
-    const scope = node.scope;
+    const names = (ports) => ports.map((p) => p.name);
+    const env = bindChannels(names(proc.inputs), node.inputs, names(proc.outputs), node.outputs);
     this._retireNode(node);
-    this._instantiateBlock(proc.body, scope, env);
+    this._instantiateBlock(proc.body, node.scope, env);
     return null;
   }
 
@@ -1429,101 +1075,66 @@ export class KTVMRuntime {
   _stepKernel(node) {
     const blk = node.blockMap.get(node.pc);
     if (!blk) throw new Error(`Kernel ${node.kernelDecl.name}: missing block '${node.pc}'`);
+    const port = (name) => node.portMap.get(name);
 
     // Execute statements in current basic block
-    while (node.stmtIdx < blk.stmts.length) {
+    for (; node.stmtIdx < blk.stmts.length; node.stmtIdx += 1) {
       const s = blk.stmts[node.stmtIdx];
       switch (s.op) {
         case "peek_bits": {
-          const ch = node.portMap.get(s.src);
-          const needed = s.offset + s.width;
-          if (ch.length < needed) {
+          const ch = port(s.src);
+          if (ch.length < s.offset + s.width) {
             if (ch.isOpen) return { needPull: ch };
             if (ch.isFailed) return this._failKernel(node);
             // CLOSED with insufficient bits -> jump to `onEof`
-            node.pc = s.onEof;
-            node.stmtIdx = 0;
-            return null;
+            return jump(node, s.onEof);
           }
           node.temps.set(s.dst, ch.peekBitsAt(s.offset, s.width));
-          node.stmtIdx += 1;
           break;
         }
-        case "shift_bits": {
-          const ch = node.portMap.get(s.src);
-          if (ch.length < s.width) {
-            if (ch.isOpen) return { needPull: ch };
-            return this._failKernel(node);
-          }
-          ch.shiftBits(s.width);
-          ch.aligned = false;
-          node.stmtIdx += 1;
-          break;
-        }
+        case "shift_bits":
         case "shift_tag": {
-          const ch = node.portMap.get(s.src);
+          const ch = port(s.src);
           if (ch.length < s.width) {
             if (ch.isOpen) return { needPull: ch };
             return this._failKernel(node);
           }
           ch.shiftBits(s.width);
-          ch.consSchema = this.resolvePlist(s.nextSchema);
-          ch.consNodeId = 0;
-          ch.aligned = true;
-          node.stmtIdx += 1;
+          ch.aligned = s.op === "shift_tag";
+          if (ch.aligned) {
+            ch.consSchema = this.resolvePlist(s.nextSchema);
+            ch.consNodeId = 0;
+          }
           break;
         }
-        case "push_bits": {
-          const ch = node.portMap.get(s.dst);
-          ch.pushBits(parseInt(s.bits, 2), s.width);
-          node.stmtIdx += 1;
+        case "push_bits":
+          port(s.dst).pushBits(parseInt(s.bits, 2), s.width);
           break;
-        }
-        case "unshift_bits": {
-          const ub = this._getKernelUnshiftBuf(node, s.dst);
-          ub.unshiftBits(parseInt(s.bits, 2), s.width);
-          node.stmtIdx += 1;
+        case "unshift_bits":
+          this._getKernelUnshiftBuf(node, s.dst).unshiftBits(parseInt(s.bits, 2), s.width);
           break;
-        }
-        case "set_reg": {
+        case "set_reg":
           node.regs.set(s.reg, s.value);
-          node.stmtIdx += 1;
           break;
-        }
-        case "stack_push": {
+        case "stack_push":
           node.stacks.get(s.stack).push(parseInt(s.bits, 2), s.width);
-          node.stmtIdx += 1;
           break;
-        }
         case "stack_pop": {
           const st = node.stacks.get(s.stack);
-          if (st.length < s.width) {
-            node.pc = s.onEmpty;
-            node.stmtIdx = 0;
-            return null;
-          }
+          if (st.length < s.width) return jump(node, s.onEmpty);
           node.temps.set(s.dst, st.pop(s.width));
-          node.stmtIdx += 1;
           break;
         }
-        case "stack_clear": {
+        case "stack_clear":
           node.stacks.get(s.stack).clear();
-          node.stmtIdx += 1;
           break;
-        }
         case "drain_guard": {
-          const ch = node.portMap.get(s.src);
-          if (!node.pendingDpda) {
-            const pl = this.resolvePlist(s.schema);
-            node.pendingDpda = { kind: "skip", state: createDpdaSkip(pl, 0), done: false };
-          }
+          const ch = port(s.src);
+          node.pendingDpda ??= { state: createDpdaSkip(this.resolvePlist(s.schema), 0), done: false };
           if (!node.pendingDpda.done) {
             const res = stepDpdaSkip(ch, node.pendingDpda.state);
-            if (res === DPDA_RESULT.NEED_BITS) {
-              if (ch.isOpen) return { needPull: ch };
-              return this._failKernel(node);
-            }
-            if (res === DPDA_RESULT.FAILED) return this._failKernel(node);
+            if (res === DPDA_RESULT.NEED_BITS && ch.isOpen) return { needPull: ch };
+            if (res !== DPDA_RESULT.DONE) return this._failKernel(node);
             node.pendingDpda.done = true;
           }
           if (ch.isOpen) return { needPull: ch };
@@ -1532,70 +1143,37 @@ export class KTVMRuntime {
           node.ownedInputs.delete(s.src);
           ch.cons = null;
           ch.release();
-          node.stmtIdx += 1;
           break;
         }
-        case "dpda_copy": {
-          const src = node.portMap.get(s.src);
-          const dst = node.portMap.get(s.dst);
-          if (!node.pendingDpda) {
-            const pl = this.resolvePlist(s.schema);
-            node.pendingDpda = { kind: "copy", state: createDpdaCopy(pl, 0) };
-          }
-          const res = stepDpdaCopy(src, dst, node.pendingDpda.state);
-          if (res === DPDA_RESULT.NEED_BITS) {
-            if (src.isOpen) return { needPull: src };
-            return this._failKernel(node);
-          }
-          if (res === DPDA_RESULT.FAILED) return this._failKernel(node);
-          node.pendingDpda = null;
-          node.stmtIdx += 1;
-          break;
-        }
+        case "dpda_copy":
         case "dpda_coerce": {
-          const src = node.portMap.get(s.src);
-          const dst = node.portMap.get(s.dst);
-          if (!node.pendingDpda) {
-            const sPl = this.resolvePlist(s.srcSchema);
-            const dPl = this.resolvePlist(s.dstSchema);
-            node.pendingDpda = { kind: "coerce", state: createDpdaCoerce(sPl, 0, dPl, 0) };
-          }
-          const res = stepDpdaCoerce(src, dst, node.pendingDpda.state);
-          if (res === DPDA_RESULT.NEED_BITS) {
-            if (src.isOpen) return { needPull: src };
-            return this._failKernel(node);
-          }
-          if (res === DPDA_RESULT.FAILED) return this._failKernel(node);
+          const src = port(s.src);
+          const isCopy = s.op === "dpda_copy";
+          node.pendingDpda ??= isCopy
+            ? createDpdaCopy(this.resolvePlist(s.schema), 0)
+            : createDpdaCoerce(this.resolvePlist(s.srcSchema), 0, this.resolvePlist(s.dstSchema), 0);
+          const res = (isCopy ? stepDpdaCopy : stepDpdaCoerce)(src, port(s.dst), node.pendingDpda);
+          if (res === DPDA_RESULT.NEED_BITS && src.isOpen) return { needPull: src };
+          if (res !== DPDA_RESULT.DONE) return this._failKernel(node);
           node.pendingDpda = null;
-          node.stmtIdx += 1;
           break;
         }
         case "splice": {
-          const src = node.portMap.get(s.src);
-          const dst = node.portMap.get(s.dst);
-          this._flushKernelUnshiftBuf(node, s.dst, dst);
+          const src = port(s.src);
+          const dst = this._releaseOutput(node, s.dst);
           node.ownedInputs.delete(s.src);
-          node.ownedOutputs.delete(s.dst);
           if (src.cons === node) src.cons = null;
-          if (dst.prod === node) dst.prod = null;
           this._splice(src, dst);
-          node.stmtIdx += 1;
           break;
         }
-        case "close": {
-          const dst = node.portMap.get(s.dst);
-          this._flushKernelUnshiftBuf(node, s.dst, dst);
-          node.ownedOutputs.delete(s.dst);
-          if (dst.prod === node) dst.prod = null;
-          dst.close();
-          node.stmtIdx += 1;
+        case "close":
+          this._releaseOutput(node, s.dst).close();
           break;
-        }
         case "yield": {
-          const dst = node.portMap.get(s.dst);
+          const dst = port(s.dst);
           node.yieldThreshold = s.threshold;
-          node.stmtIdx += 1;
           if (dst.length >= s.threshold && dst.cons !== null) {
+            node.stmtIdx += 1;
             return { yielded: true };
           }
           break;
@@ -1609,323 +1187,181 @@ export class KTVMRuntime {
     const t = blk.term;
     switch (t.op) {
       case "goto":
-        node.pc = t.target;
-        node.stmtIdx = 0;
-        return null;
+        return jump(node, t.target);
       case "retire":
         this._retireNode(node);
         return null;
       case "fail":
         return this._failKernel(node);
       case "handoff": {
-        const ins = t.inputs.map((v) => node.portMap.get(v));
-        const outs = t.outputs.map((v) => node.portMap.get(v));
-        const scope = node.scope;
+        const inputs = t.inputs.map(port);
+        const outputs = t.outputs.map(port);
         this._retireNode(node);
         if (this.kernelMap.has(t.target)) {
-          this._instantiateKernel(t.target, scope, ins, outs);
+          this._instantiateKernel(t.target, node.scope, inputs, outputs);
         } else {
-          this._allocNode(scope, "spawn", {
-            inputs: ins,
-            outputs: outs,
-            target: t.target,
-            afterToken: null
-          });
+          this._allocNode(node.scope, "spawn", { inputs, outputs, target: t.target, afterToken: null });
         }
         return null;
       }
       case "switch_bits": {
         const val = node.temps.get(t.src);
-        let next = t.defaultTarget;
-        for (const c of t.cases) {
-          if (parseInt(c.bits, 2) === val) {
-            next = c.target;
-            break;
-          }
-        }
-        if (!next) return this._failKernel(node);
-        node.pc = next;
-        node.stmtIdx = 0;
-        return null;
+        const next = t.cases.find((c) => parseInt(c.bits, 2) === val)?.target ?? t.defaultTarget;
+        return next ? jump(node, next) : this._failKernel(node);
       }
       case "switch_reg": {
         const val = node.regs.get(t.reg);
         const found = t.cases.find((c) => c.value === val);
-        if (!found) return this._failKernel(node);
-        node.pc = found.target;
-        node.stmtIdx = 0;
-        return null;
+        return found ? jump(node, found.target) : this._failKernel(node);
       }
       case "table_step":
-        return this._execTableStep(node, t);
       case "stack_table_step":
-        return this._execStackTableStep(node, t);
-      case "fsm_table_step":
+      case "fsm_table_step": {
+        const table = this.tableMap.get(t.table);
+        // Unpopulated/placeholder table -> fall back seamlessly to exact `short` CFG!
+        if (!table || table.flat.size === 0) return jump(node, t.exits.short || t.exits.fail);
+        if (t.op === "table_step") return this._execTableStep(node, t);
+        if (t.op === "stack_table_step") return this._execStackTableStep(node, t);
         return this._execFsmTableStep(node, t);
+      }
       default:
         throw new Error(`Unsupported kernel terminator '${t.op}'`);
     }
   }
 
+  /** Give up the output port `name` with everything written to it, and return its channel. */
+  _releaseOutput(node, name) {
+    const dst = node.portMap.get(name);
+    this._flushKernelUnshiftBuf(node, name, dst);
+    node.ownedOutputs.delete(name);
+    if (dst.prod === node) dst.prod = null;
+    return dst;
+  }
+
   _failKernel(node) {
-    const ownedOuts = [...node.ownedOutputs].map((v) => node.portMap.get(v));
-    const ownedIns = [...node.ownedInputs].map((v) => node.portMap.get(v));
     this._retireNode(node);
-    for (const o of ownedOuts) if (o) o.fail();
-    for (const i of ownedIns) this._cancelInput(i);
+    for (const name of node.ownedOutputs) node.portMap.get(name)?.fail();
+    for (const name of node.ownedInputs) this._cancelInput(node.portMap.get(name));
     return null;
   }
 
-  _execTableStep(node, t) {
-    const compiled = this.tableMap.get(t.table);
-    if (!compiled || compiled.flat.size === 0) {
-      // Unpopulated/placeholder table -> fall back seamlessly to exact `short` CFG!
-      node.pc = t.exits.short || t.exits.fail;
-      node.stmtIdx = 0;
-      return null;
-    }
+  /** Append `width` bits to output `ch`, or put them in front of what the kernel wrote (`unshift`). */
+  _emitWord(node, portName, ch, mode, word, width) {
+    if (mode === "unshift") this._getKernelUnshiftBuf(node, portName).unshiftBits(word, width);
+    else ch.pushBits(word, width);
+  }
 
-    const inputsSpec = compiled.decl.props.inputs || [];
-    const outputsSpec = compiled.decl.props.outputs || [];
+  _lookupEntry({ flat }, index) {
+    this.telemetry.tableLookups += 1;
+    return flat.get(index);
+  }
+
+  /** Go on at state `q` within the same step of the node, which still counts as a step. */
+  _continueTable(node, t, q) {
+    node.regs.set(t.reg, q);
+    this.quota.tickStep();
+    this.telemetry.steps = this.quota.steps;
+  }
+
+  _execTableStep(node, t) {
+    const table = this.tableMap.get(t.table);
+    const inputsSpec = table.decl.props.inputs || [];
+    const outputsSpec = table.decl.props.outputs || [];
     const inChs = t.inputs.map((v) => node.portMap.get(v));
     const outChs = t.outputs.map((v) => node.portMap.get(v));
+    const modes = outChs.map((_, o) => modeOf(outputsSpec[o]?.mode));
 
     // Hot burst (bounded to keep cooperative yield and quota responsive)
     for (let iter = 0; iter < 32; iter++) {
       // Cooperative yield check if downstream consumer exists (skip unshift-mode outputs!)
       for (let o = 0; o < outChs.length; o++) {
-        const mode = outputsSpec[o]?.mode?.ident ?? outputsSpec[o]?.mode ?? "push";
-        if (mode !== "unshift" && outChs[o].cons !== null && outChs[o].length >= node.yieldThreshold) {
-          return { yielded: true };
-        }
-      }
-
-      // Refill / check input buffers
-      for (let p = 0; p < inChs.length; p++) {
-        const ch = inChs[p];
-        const wRaw = inputsSpec[p].raw_bits;
-        if (ch.length < wRaw) {
-          if (ch.isFailed) {
-            node.pc = t.exits.fail;
-            node.stmtIdx = 0;
-            return null;
-          }
-          if (ch.isOpen) return { needPull: ch };
-          // CLOSED with < wRaw bits -> exact bit-level CFG fallback!
-          node.pc = t.exits.short;
-          node.stmtIdx = 0;
-          return null;
-        }
+        if (shouldYield(node, outChs[o], modes[o])) return { yielded: true };
       }
 
       // Compute flat index: (((q << W_eff0) | c0) << W_eff1) | c1 ...
+      for (let p = 0; p < inChs.length; p++) {
+        if (inChs[p].length < inputsSpec[p].raw_bits) return refillOrLeave(node, t, inChs[p]);
+      }
       let idx = node.regs.get(t.reg);
       for (let p = 0; p < inChs.length; p++) {
         const spec = inputsSpec[p];
-        const raw = inChs[p].peekBits(spec.raw_bits);
-        const eff = applyInputCompress(raw, spec);
-        const wEff = spec.eff_bits ?? spec.raw_bits;
-        idx = (idx << wEff) | eff;
+        const eff = applyInputCompress(inChs[p].peekBits(spec.raw_bits), spec);
+        idx = (idx << (spec.eff_bits ?? spec.raw_bits)) | eff;
       }
 
-      const entry = compiled.flat.get(idx);
-      this.telemetry.tableLookups += 1;
-      if (!entry) {
-        node.pc = t.exits.short || t.exits.fail;
-        node.stmtIdx = 0;
-        return null;
-      }
-
-      if (entry.kind === "NEED_MORE") {
-        node.pc = t.exits.short;
-        node.stmtIdx = 0;
-        return null;
-      }
-      if (entry.kind === "FAIL") {
-        node.pc = t.exits.fail;
-        node.stmtIdx = 0;
-        return null;
-      }
+      const entry = this._lookupEntry(table, idx);
+      if (!entry) return jump(node, t.exits.short || t.exits.fail);
+      if (entry.kind === "NEED_MORE") return jump(node, t.exits.short);
+      if (entry.kind === "FAIL") return jump(node, t.exits.fail);
 
       // Apply shifts & emits
-      for (let p = 0; p < inChs.length; p++) {
-        const sh = entry.shift[p] ?? 0;
-        if (sh > 0) inChs[p].shiftBits(sh);
-      }
-      for (let o = 0; o < outChs.length; o++) {
-        const elen = entry.emit_len[o] ?? 0;
-        if (elen > 0) {
-          const eword = entry.emit_word[o] ?? 0;
-          const mode = outputsSpec[o]?.mode?.ident ?? outputsSpec[o]?.mode ?? "push";
-          if (mode === "unshift") {
-            const ub = this._getKernelUnshiftBuf(node, t.outputs[o]);
-            ub.unshiftBits(eword, elen);
-          } else {
-            outChs[o].pushBits(eword, elen);
-          }
-        }
-      }
-
-      if (entry.kind === "EXIT") {
-        node.pc = t.exits[String(entry.exit)];
-        node.stmtIdx = 0;
-        return null;
-      }
-      node.regs.set(t.reg, entry.next_q);
+      for (let p = 0; p < inChs.length; p++) inChs[p].shiftBits(entry.shift[p] ?? 0);
+      this._emitEntry(node, t, entry, outChs, modes);
+      if (entry.kind === "EXIT") return jump(node, t.exits[String(entry.exit)]);
       // kind === "CONT" -> continue hot loop!
-      this.quota.tickStep();
-      this.telemetry.steps = this.quota.steps;
+      this._continueTable(node, t, entry.next_q);
     }
     return null;
   }
 
-  _execStackTableStep(node, t) {
-    const compiled = this.tableMap.get(t.table);
-    if (!compiled || compiled.flat.size === 0) {
-      node.pc = t.exits.short || t.exits.fail;
-      node.stmtIdx = 0;
-      return null;
+  _emitEntry(node, t, entry, outChs, modes) {
+    for (let o = 0; o < outChs.length; o++) {
+      const width = entry.emit_len[o] ?? 0;
+      if (width > 0) this._emitWord(node, t.outputs[o], outChs[o], modes[o], entry.emit_word[o] ?? 0, width);
     }
+  }
 
-    const props = compiled.decl.props;
+  _execStackTableStep(node, t) {
+    const table = this.tableMap.get(t.table);
+    const { props } = table.decl;
     const wStream = props.stream_bits;
     const wStack = props.stack_bits ?? 0;
-    const stackEncoding = props.stack_encoding?.ident ?? props.stack_encoding ?? "bits";
-    const stackStride = stackEncoding === "depth_only"
-      ? (wStack + 1)
-      : ((1 << (wStack + 1)) - 1);
-    const outMode = props.output_mode?.ident ?? props.output_mode ?? "push";
+    const isDepthOnly = (props.stack_encoding?.ident ?? props.stack_encoding) === "depth_only";
+    const stackStride = isDepthOnly ? wStack + 1 : (1 << (wStack + 1)) - 1;
+    const outMode = modeOf(props.output_mode);
 
     const inCh = node.portMap.get(t.input);
     const outCh = node.portMap.get(t.output);
     const st = node.stacks.get(t.stack);
 
     for (let iter = 0; iter < 32; iter++) {
-      if (outMode !== "unshift" && outCh.cons !== null && outCh.length >= node.yieldThreshold) {
-        return { yielded: true };
-      }
+      if (shouldYield(node, outCh, outMode)) return { yielded: true };
+      if (inCh.length < wStream) return refillOrLeave(node, t, inCh);
 
-      if (inCh.length < wStream) {
-        if (inCh.isFailed) {
-          node.pc = t.exits.fail;
-          node.stmtIdx = 0;
-          return null;
-        }
-        if (inCh.isOpen) return { needPull: inCh };
-        node.pc = t.exits.short;
-        node.stmtIdx = 0;
-        return null;
-      }
-
-      const q = node.regs.get(t.reg);
-      const sBits = inCh.peekBits(wStream);
       const d = Math.min(st.length, wStack);
-      let stCode = 0;
-      if (stackEncoding === "depth_only") {
-        stCode = d;
-      } else if (d > 0) {
-        stCode = ((1 << d) - 1) + st.peekTop(d);
-      }
-
-      const idx = (((q << wStream) | sBits) * stackStride) + stCode;
-      const entry = compiled.flat.get(idx);
-      this.telemetry.tableLookups += 1;
-      if (!entry || entry.kind === "NEED_MORE") {
-        node.pc = t.exits.short;
-        node.stmtIdx = 0;
-        return null;
-      }
-      if (entry.kind === "FAIL") {
-        node.pc = t.exits.fail;
-        node.stmtIdx = 0;
-        return null;
-      }
+      const stCode = isDepthOnly ? d : ((1 << d) - 1) + st.peekTop(d);
+      const q = node.regs.get(t.reg);
+      const idx = (((q << wStream) | inCh.peekBits(wStream)) * stackStride) + stCode;
+      const entry = this._lookupEntry(table, idx);
+      if (!entry || entry.kind === "NEED_MORE") return jump(node, t.exits.short);
+      if (entry.kind === "FAIL") return jump(node, t.exits.fail);
 
       if (entry.shift_stream > 0) inCh.shiftBits(entry.shift_stream);
       if (entry.pop_stack > 0) st.pop(entry.pop_stack);
       if (entry.push_stack_len > 0) st.push(entry.push_stack_word, entry.push_stack_len);
       if (entry.emit_len_single > 0) {
-        if (outMode === "unshift") {
-          const ub = this._getKernelUnshiftBuf(node, t.output);
-          ub.unshiftBits(entry.emit_word_single, entry.emit_len_single);
-        } else {
-          outCh.pushBits(entry.emit_word_single, entry.emit_len_single);
-        }
+        this._emitWord(node, t.output, outCh, outMode, entry.emit_word_single, entry.emit_len_single);
       }
-      if (entry.kind === "EXIT") {
-        node.pc = t.exits[String(entry.exit)];
-        node.stmtIdx = 0;
-        return null;
-      }
-      node.regs.set(t.reg, entry.next_q);
-      this.quota.tickStep();
-      this.telemetry.steps = this.quota.steps;
+      if (entry.kind === "EXIT") return jump(node, t.exits[String(entry.exit)]);
+      this._continueTable(node, t, entry.next_q);
     }
     return null;
   }
 
   _execFsmTableStep(node, t) {
-    const compiled = this.tableMap.get(t.table);
-    if (!compiled || compiled.flat.size === 0) {
-      node.pc = t.exits.short || t.exits.fail;
-      node.stmtIdx = 0;
-      return null;
-    }
-
-    const props = compiled.decl.props;
-    const wRaw = props.input_bits;
-    const outModes = props.output_modes || [];
+    const table = this.tableMap.get(t.table);
+    const { input_bits: wRaw, output_modes: outModes = [] } = table.decl.props;
     const inCh = node.portMap.get(t.input);
+    if (inCh.length < wRaw) return refillOrLeave(node, t, inCh);
+
+    const entry = this._lookupEntry(table, inCh.peekBits(wRaw));
+    if (!entry || entry.kind === "NEED_MORE") return jump(node, t.exits.short);
+    if (entry.kind === "FAIL") return jump(node, t.exits.fail);
+
+    inCh.shiftBits(entry.shift[0] ?? 0);
     const outChs = t.outputs.map((v) => node.portMap.get(v));
-
-    if (inCh.length < wRaw) {
-      if (inCh.isFailed) {
-        node.pc = t.exits.fail;
-        node.stmtIdx = 0;
-        return null;
-      }
-      if (inCh.isOpen) return { needPull: inCh };
-      node.pc = t.exits.short;
-      node.stmtIdx = 0;
-      return null;
-    }
-
-    const idx = inCh.peekBits(wRaw);
-    const entry = compiled.flat.get(idx);
-    this.telemetry.tableLookups += 1;
-    if (!entry || entry.kind === "NEED_MORE") {
-      node.pc = t.exits.short;
-      node.stmtIdx = 0;
-      return null;
-    }
-    if (entry.kind === "FAIL") {
-      node.pc = t.exits.fail;
-      node.stmtIdx = 0;
-      return null;
-    }
-
-    const sh = entry.shift[0] ?? 0;
-    if (sh > 0) inCh.shiftBits(sh);
-    for (let o = 0; o < outChs.length; o++) {
-      const elen = entry.emit_len[o] ?? 0;
-      if (elen > 0) {
-        const eword = entry.emit_word[o] ?? 0;
-        const mode = outModes[o]?.ident ?? outModes[o] ?? "push";
-        if (mode === "unshift") {
-          const ub = this._getKernelUnshiftBuf(node, t.outputs[o]);
-          ub.unshiftBits(eword, elen);
-        } else {
-          outChs[o].pushBits(eword, elen);
-        }
-      }
-    }
-
-    if (entry.kind === "EXIT") {
-      node.pc = t.exits[String(entry.exit)];
-      node.stmtIdx = 0;
-      return null;
-    }
-    return null;
+    this._emitEntry(node, t, entry, outChs, outChs.map((_, o) => modeOf(outModes[o])));
+    return entry.kind === "EXIT" ? jump(node, t.exits[String(entry.exit)]) : null;
   }
 
   // --- Strictly Iterative Demand-Driven Pull Scheduler ---
@@ -2007,8 +1443,7 @@ export class KTVMRuntime {
     if (!entry) throw new Error("KTVMRuntime.run requires an entry name");
 
     const proc = this.procMap.get(entry);
-    const kern = this.kernelMap.get(entry);
-    const target = proc || kern;
+    const target = proc || this.kernelMap.get(entry);
     if (!target) throw new Error(`Unknown entry '${entry}'`);
     if (target.inputs.length !== inputDeques.length) {
       throw new Error(`Entry '${entry}' expects ${target.inputs.length} inputs, got ${inputDeques.length}`);
@@ -2045,27 +1480,17 @@ export class KTVMRuntime {
 
     this.driveToCompletion(rootOuts);
 
-    const anyFailed = rootOuts.some((o) => o.isFailed);
-    if (anyFailed) {
-      this._destroyScope(0);
-      return {
-        status: "FAILED",
-        outputDeques: [],
-        outputPlists,
-        telemetry: { ...this.telemetry }
-      };
-    }
-
-    // Detach rootOuts from scope 0 before cleanup so callers can consume them!
-    const rootSc = this.scopes.get(0);
-    if (rootSc) {
-      for (const o of rootOuts) rootSc.chans.delete(o);
+    const failed = rootOuts.some((o) => o.isFailed);
+    if (!failed) {
+      // Detach rootOuts from scope 0 before cleanup so callers can consume them!
+      const rootChans = this.scopes.get(0)?.chans;
+      for (const o of rootOuts) rootChans?.delete(o);
     }
     this._destroyScope(0);
 
     return {
-      status: "OK",
-      outputDeques: rootOuts,
+      status: failed ? "FAILED" : "OK",
+      outputDeques: failed ? [] : rootOuts,
       outputPlists,
       telemetry: { ...this.telemetry }
     };
@@ -2082,16 +1507,20 @@ function cloneDequeBits(src) {
     consNodeId: src.consNodeId,
     aligned: src.aligned
   });
-  let off = 0;
-  let rem = src.length;
-  while (rem > 0) {
-    const chunk = rem > 30 ? 30 : rem;
+  for (let off = 0; off < src.length; off += 30) {
+    const chunk = Math.min(src.length - off, 30);
     copy.pushBits(src.peekBitsAt(off, chunk), chunk);
-    off += chunk;
-    rem -= chunk;
   }
   if (src.isClosed) copy.close();
   return copy;
+}
+
+/** Decode the value in `dq` and leave its bits in place. */
+function readValue(dq, plist) {
+  const copy = cloneDequeBits(dq);
+  const value = decodeDequeToValue(copy, plist, 0, { exact: true });
+  copy.release();
+  return value;
 }
 
 /**
@@ -2143,12 +1572,7 @@ export function executeKTVM(moduleOrSource, inputsArg, opts = {}) {
 
   const values = opts.decodeValues === false
     ? null
-    : res.outputDeques.map((dq, i) => {
-        const tmp = cloneDequeBits(dq);
-        const val = decodeDequeToValue(tmp, res.outputPlists[i], 0, { exact: true });
-        tmp.release();
-        return val;
-      });
+    : res.outputDeques.map((dq, i) => readValue(dq, res.outputPlists[i]));
 
   return {
     status: "OK",
@@ -2206,12 +1630,7 @@ export function executeKTVMWire(moduleOrSource, envelopedWireBuffer, opts = {}) 
   const outDeque = res.outputDeques[0];
   const outPlist = res.outputPlists[0];
 
-  let value = null;
-  if (opts.decodeValue !== false) {
-    const tmp = cloneDequeBits(outDeque);
-    value = decodeDequeToValue(tmp, outPlist, 0, { exact: true });
-    tmp.release();
-  }
+  const value = opts.decodeValue === false ? null : readValue(outDeque, outPlist);
 
   // 4. Frame output payload with derived closed output schema header
   const wire = frameEnvelopedWire(outPlist, outDeque);

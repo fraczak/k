@@ -1,7 +1,13 @@
 #!/usr/bin/env node
 
 import fs from "node:fs";
-import { argv, exit, stdin, stdout } from "node:process";
+import { argv, stdin } from "node:process";
+import {
+  OUTPUT_OPTION,
+  runCommand,
+  splitOptions,
+  writeOutput
+} from "../../../codecs/runtime/cli-entry.mjs";
 import {
   compileProgramInputToObject,
   parseCompileOptions,
@@ -42,48 +48,15 @@ function helpText() {
   ].join("\n");
 }
 
-function usage(stream = console.error) {
-  stream(helpText());
-}
-
-try {
-  const args = argv.slice(2);
-  if (args.includes("-h") || args.includes("--help")) {
-    usage(console.log);
-    exit(0);
-  }
-
-  let explicitOutput = null;
-  let relation = null;
-  const remainingArgs = [];
-  while (args.length > 0) {
-    const arg = args[0];
-    if (arg === "-o" || arg === "--output") {
-      args.shift();
-      explicitOutput = args.shift();
-      if (!explicitOutput) {
-        throw new Error("-o/--output requires a file argument");
-      }
-    } else if (arg === "--retype") {
-      args.shift();
-      relation = args.shift();
-      if (!relation) {
-        throw new Error("--retype requires a relation name");
-      }
-    } else {
-      remainingArgs.push(args.shift());
-    }
-  }
-
-  const { libraries, useSpecs } =
-    parseCompileOptions(remainingArgs);
-  const input = resolveProgramInput(remainingArgs, {
-    allowStdinSource: true
+await runCommand(helpText, async (args) => {
+  const { values, rest } = splitOptions(args, {
+    ...OUTPUT_OPTION,
+    "--retype": "--retype requires a relation name"
   });
-  const positionalOutput = remainingArgs.shift();
-  if (remainingArgs.length > 0) throw new Error("Too many arguments");
-
-  const outputPath = explicitOutput || positionalOutput || null;
+  const relation = values["--retype"];
+  const { libraries, useSpecs } = parseCompileOptions(rest);
+  const input = resolveProgramInput(rest, { allowStdinSource: true });
+  if (rest.length > 1) throw new Error("Too many arguments");
 
   let llvm;
   if (input.kind === "kvm") {
@@ -111,12 +84,5 @@ try {
     llvm = res.llvm;
   }
 
-  if (outputPath == null) {
-    stdout.write(llvm);
-  } else {
-    fs.writeFileSync(outputPath, llvm, "utf8");
-  }
-} catch (error) {
-  console.error(error.stack || error.message || String(error));
-  exit(1);
-}
+  writeOutput(values["--output"] || rest[0] || null, llvm);
+});

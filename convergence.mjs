@@ -1,5 +1,6 @@
 import { prettyFilter, patterns2filters } from "./pretty.mjs";
 import { getCompressed } from "./typing.mjs";
+import { childExps, lineRange } from "./expressions.mjs";
 
 export function signature(relDef) {
   const typePatternGraph = relDef.typePatternGraph;
@@ -10,25 +11,7 @@ export function signature(relDef) {
 
 export function relDefToString(relDef) {
   const start = new Date().getTime();
-  const dumpPatterns = (rel) => {
-    switch (rel.op) {
-      case "product":
-        return [].concat(rel.patterns, ...rel.product.map(({exp}) => dumpPatterns(exp)));
-      case "union":
-        return [].concat(rel.patterns, ...rel.union.map(exp => dumpPatterns(exp)));
-      case "comp":
-        return [].concat(rel.patterns, ...rel.comp.map(exp => dumpPatterns(exp)));
-      case "ref":
-      case "identity":
-      case "dot":
-      case "div":
-      case "vid":
-      case "code":
-      case "filter":
-        return [...rel.patterns]; 
-    }
-    throw new Error("NOT EXPECTED OP:", JSON.stringify(rel, null, 2));
-  };
+  const dumpPatterns = (rel) => [...rel.patterns, ...childExps(rel).flatMap(dumpPatterns)];
   
   const result = JSON.stringify(dumpPatterns(relDef.def).map((x) => {
     const { pattern, fields, type} = relDef.typePatternGraph.get_pattern(x);
@@ -50,28 +33,7 @@ export function compactRel(relDef, name = "") {
 
   const remapRel = (rel) => {
     rel.patterns = [renumbering[rel.patterns[0]], renumbering[rel.patterns[1]]];
-    switch (rel.op) {
-      case "product":
-        rel.product.forEach(({ exp }) => remapRel(exp));
-        break;
-      case "union":
-        rel.union.forEach(exp => remapRel(exp));
-        break;
-      case "comp":
-        rel.comp.forEach(exp => remapRel(exp));
-        break;
-      case "ref":
-      case "identity":
-      case "dot":
-      case "div":
-      case "vid":  
-      case "code":
-      case "filter":
-        break;
-      default:
-        console.error("NOT EXPECTED OP:", JSON.stringify(rel, null, 2));
-        break;
-    };
+    childExps(rel).forEach(remapRel);
   };
   remapRel(def);
   const newVarRefs = varRefs.map(x => {
@@ -98,7 +60,7 @@ function processReference(relName, relDef, rels, varRel, index) {
     relDef.typePatternGraph.unify(`ref:input ${relName}(${varName})`, varRel.inputPatternId, cloned[varInputPatternId]);
     relDef.typePatternGraph.unify("ref:output", varRel.outputPatternId, cloned[varOutputPatternId]);
   } catch (e) {
-    e.message = `Type Error in definition of '${relName}' at call to '${varName}': lines ${varRel.start?.line}:${varRel.start?.column}...${varRel.end?.line}:${varRel.end?.column}):\n - ${e.message}`;
+    e.message = `Type Error in definition of '${relName}' at call to '${varName}': ${lineRange(varRel)}):\n - ${e.message}`;
     throw e;
   }
   const tookMs = new Date().getTime() - start;

@@ -78,6 +78,13 @@ function fmtMs(ms) {
   return `${(ms / 1000).toFixed(2)} s`;
 }
 
+/** Mean parse, compute, print and total times of samples of the first three. */
+function meanTimes(samples) {
+  const [parseMs, computeMs, printMs] = [0, 1, 2].map((phase) =>
+    samples.reduce((sum, sample) => sum + sample[phase], 0) / samples.length);
+  return { parseMs, computeMs, printMs, totalMs: parseMs + computeMs + printMs };
+}
+
 // 1. JS BigInt baseline
 function benchBigInt(iters = 500) {
   let expected;
@@ -86,9 +93,7 @@ function benchBigInt(iters = 500) {
     for (let s = 0; s < STEPS; s++) x = x * x;
     expected = x.toString(10);
   }
-  let parseMs = 0;
-  let computeMs = 0;
-  let printMs = 0;
+  const samples = [];
   for (let i = 0; i < iters; i++) {
     const t0 = performance.now();
     let x = BigInt(INPUT);
@@ -98,18 +103,9 @@ function benchBigInt(iters = 500) {
     const out = x.toString(10);
     const t3 = performance.now();
     if (out.length !== expected.length) throw new Error("BigInt mismatch");
-    parseMs += t1 - t0;
-    computeMs += t2 - t1;
-    printMs += t3 - t2;
+    samples.push([t1 - t0, t2 - t1, t3 - t2]);
   }
-  return {
-    name: "JS BigInt",
-    parseMs: parseMs / iters,
-    computeMs: computeMs / iters,
-    printMs: printMs / iters,
-    totalMs: (parseMs + computeMs + printMs) / iters,
-    output: expected
-  };
+  return { name: "JS BigInt", ...meanTimes(samples), output: expected };
 }
 
 const bigRes = benchBigInt();
@@ -131,71 +127,26 @@ const intPattern = parseIntVal("0").pattern;
 
 const results = [bigRes];
 
-async function benchInProcess(name, runFn, iters) {
-  // Warmup & conformance check
-  {
-    const val = parseIntVal(INPUT);
-    const outStr = printIntVal(runFn(val));
-    if (outStr !== bigRes.output) throw new Error(`${name}: output mismatch`);
-  }
-  let parseMs = 0;
-  let computeMs = 0;
-  let printMs = 0;
-  for (let i = 0; i < iters; i++) {
-    const t0 = performance.now();
-    const val = parseIntVal(INPUT);
-    const t1 = performance.now();
-    const outVal = runFn(val);
-    const t2 = performance.now();
-    const outStr = printIntVal(outVal);
-    const t3 = performance.now();
-    if (outStr !== bigRes.output) throw new Error(`${name}: output mismatch`);
-    parseMs += t1 - t0;
-    computeMs += t2 - t1;
-    printMs += t3 - t2;
-  }
-  return {
-    name,
-    parseMs: parseMs / iters,
-    computeMs: computeMs / iters,
-    printMs: printMs / iters,
-    totalMs: (parseMs + computeMs + printMs) / iters
-  };
-}
+const identity = (value) => value;
 
-async function benchWireServer(name, server, iters) {
-  // Warmup & conformance check
-  {
-    const val = parseIntVal(INPUT);
-    const wire = encodeToWire(val, val.pattern);
-    const outWire = await server.request(wire);
-    const outStr = printIntVal(decodeWire(outWire).value);
-    if (outStr !== bigRes.output) throw new Error(`${name}: output mismatch`);
-  }
-  let parseMs = 0;
-  let computeMs = 0;
-  let printMs = 0;
-  for (let i = 0; i < iters; i++) {
+/** Times `runFn`; `encode` and `decode` turn K values into its input and its output into one. */
+async function benchEngine(name, iters, runFn, encode = identity, decode = identity) {
+  const runOnce = async () => {
     const t0 = performance.now();
-    const val = parseIntVal(INPUT);
-    const wire = encodeToWire(val, val.pattern);
+    const input = encode(parseIntVal(INPUT));
     const t1 = performance.now();
-    const outWire = await server.request(wire);
+    const output = await runFn(input);
     const t2 = performance.now();
-    const outStr = printIntVal(decodeWire(outWire).value);
+    const outStr = printIntVal(decode(output));
     const t3 = performance.now();
     if (outStr !== bigRes.output) throw new Error(`${name}: output mismatch`);
-    parseMs += t1 - t0;
-    computeMs += t2 - t1;
-    printMs += t3 - t2;
-  }
-  return {
-    name,
-    parseMs: parseMs / iters,
-    computeMs: computeMs / iters,
-    printMs: printMs / iters,
-    totalMs: (parseMs + computeMs + printMs) / iters
+    return [t1 - t0, t2 - t1, t3 - t2];
   };
+
+  await runOnce(); // Warmup & conformance check
+  const samples = [];
+  for (let i = 0; i < iters; i++) samples.push(await runOnce());
+  return { name, ...meanTimes(samples) };
 }
 
 // Prepare LLVM/kVM relation object if needed
@@ -215,7 +166,6 @@ if (BACKENDS.some((b) => b === "llvm" || b === "kvm")) {
 for (const backend of BACKENDS) {
   try {
     if (backend === "llvm") {
-      const label = "K LLVM (-O3)";
       const exe = path.join(cacheDir, `sqN_${backend}`);
       compileObjectToExecutable(prepared.object, exe, {
         clangOpt: "-O3",
@@ -225,19 +175,22 @@ for (const backend of BACKENDS) {
         env: { ...process.env, K_ARENA_CAPACITY_MB: "4096" }
       });
       try {
-        results.push(await benchWireServer(label, srv, ITERS));
+        results.push(await benchEngine(
+          "K LLVM (-O3)",
+          ITERS,
+          (wire) => srv.request(wire),
+          (value) => encodeToWire(value, value.pattern),
+          (wire) => decodeWire(wire).value
+        ));
       } finally {
         await srv.close();
       }
     } else if (backend === "wasm") {
-      const label = "K Wasm";
       const artifact = await compileWasmArtifact(sqNAlias, {
         libraries: [intLib]
       });
       const inst = await instantiateWasmArtifact(artifact);
-      results.push(
-        await benchInProcess(label, (val) => inst.executeValue(val), ITERS)
-      );
+      results.push(await benchEngine("K Wasm", ITERS, (val) => inst.executeValue(val)));
     } else if (backend === "kvm") {
       const kvmContext = {
         rels: preparedState.rels,
@@ -245,15 +198,11 @@ for (const backend of BACKENDS) {
         options: { envelopeFree: true }
       };
       results.push(
-        await benchInProcess(
-          "K kVM",
-          (val) => executeKVM(prepared.kvmFunc, val, kvmContext),
-          Math.min(ITERS, 2)
-        )
+        await benchEngine("K kVM", Math.min(ITERS, 2), (val) => executeKVM(prepared.kvmFunc, val, kvmContext))
       );
     } else if (backend === "js") {
       const fn = k.compile(sqNAlias, { libraries: [intLib] });
-      results.push(await benchInProcess("K JS", fn, Math.min(ITERS, 2)));
+      results.push(await benchEngine("K JS", Math.min(ITERS, 2), fn));
     } else {
       console.warn(`[WARN] Unknown backend: ${backend}`);
     }

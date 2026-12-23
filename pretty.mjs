@@ -110,70 +110,73 @@ function prettyRel (exp) {
 };
 
 
-function patterns2filters(typePatternGraph, ...patternIds) {
-  const newTypePatternGraph = new TypePatternGraph(typePatternGraph.registerCodeDef, typePatternGraph.findCode);
-  const renamed = typePatternGraph.clone(patternIds, newTypePatternGraph);
-  const newPatternIds = patternIds.map((id) => newTypePatternGraph.find(renamed[id]));
-
-  // inDegree - all open patterns, i.e. (...), {...}, <...>, 
-  // with inDegree > 1 are variables  
-  const inDegree = newTypePatternGraph.patterns.nodes.map((x) => 0);
-  newPatternIds.forEach( id => inDegree[id]++);
-  newTypePatternGraph.edges.forEach( outEdges => 
-    Object.values( outEdges ).forEach( destMap =>
-      Object.values(destMap).forEach( dst =>  
-        inDegree[dst]++ ) 
+// Copies the patterns reachable from patternIds into a graph of their own; inDegree counts
+// the edges, and the uses as a root, of each pattern in it.
+function isolatePatterns(typePatternGraph, patternIds) {
+  const graph = new TypePatternGraph(typePatternGraph.registerCodeDef, typePatternGraph.findCode);
+  const renamed = typePatternGraph.clone(patternIds, graph);
+  const roots = patternIds.map((id) => graph.find(renamed[id]));
+  const inDegree = graph.patterns.nodes.map(() => 0);
+  roots.forEach((id) => inDegree[id]++);
+  graph.edges.forEach((outEdges) =>
+    Object.values(outEdges).forEach((destMap) =>
+      Object.values(destMap).forEach((dst) => inDegree[dst]++)
     )
   );
+  return { graph, renamed, roots, inDegree };
+}
 
-  // variables - variables which will have to be added as extra filters
-  const variables = inDegree.reduce( (variables, degree, i) => {
-    if (degree > 1) variables[i] = true;
-    return variables;
-  }, {});
+// The filter of a pattern; `child` makes the filter of an edge target.
+function patternFilter(graph, patternId, child) {
+  const pattern = graph.get_pattern(patternId);
+  const edges = graph.edges[patternId] || {};
+  const fields = () => Object.fromEntries(
+    Object.keys(edges).sort().map((key) => [key, child(Object.values(edges[key])[0])])
+  );
+  switch (pattern.pattern) {
+    case "type": {
+      const kind = graph.findCode(pattern.type)?.code;
+      return kind === "product" || kind === "union"
+        ? { type: kind, fields: fields() }
+        : { type: "code", code: pattern.type };
+    }
+    case "(...)":
+      return { type: null, open: true, fields: fields() };
+    case "{...}":
+      return { type: "product", open: true, fields: fields() };
+    case "<...>":
+      return { type: "union", open: true, fields: fields() };
+    case "{}":
+      return { type: "product", fields: fields() };
+    case "<>":
+      return { type: "union", fields: fields() };
+  }
+}
 
+// Patterns used more than once become variables, and so do the first maxParams "(...)" patterns.
+function buildFilters(typePatternGraph, patternIds, maxParams) {
+  const { graph, roots, inDegree } = isolatePatterns(typePatternGraph, patternIds);
   const filterVars = {};
-  const buildFilter = (path, patternId, i) => {
-    let named_filter = {};
-    const pattern = newTypePatternGraph.get_pattern(patternId);
-    if (variables[patternId]) {
-      if (filterVars[patternId]) 
-        return { type: 'name', name: filterVars[patternId] };
-      filterVars[patternId] = `X${Object.keys(filterVars).length}`;
-      named_filter = { name: filterVars[patternId] };
-    }
-    
-    const edges = newTypePatternGraph.edges[patternId] || {};
-    const fields = () => Object.fromEntries(Object.keys(edges).sort().map(key => [
-      key, buildFilter([...path, key], Object.values(edges[key])[0], i)
-    ]));
+  const canonicalParams = [];
 
-    switch (pattern.pattern) {
-      case 'type': {
-        const code = newTypePatternGraph.findCode(pattern.type);
-        if (code?.code === "product") {
-          return { type: 'product', fields: fields(), ...named_filter };
-        } else if (code?.code === "union") {
-          return { type: 'union', fields: fields(), ...named_filter };
-        }
-        return { type: "code", code: pattern.type, ...named_filter };
-      }
-      case '(...)':
-          return { type: null, open: true, fields: fields(), ...named_filter };
-      case '{...}': 
-        return { type: 'product', open: true, fields: fields(), ...named_filter };
-      case '<...>': 
-        return { type: 'union', open: true, fields: fields(), ...named_filter };
-      case  '{}':
-        return { type: 'product', fields: fields(), ...named_filter };
-      case '<>':
-        return { type: 'union', fields: fields(), ...named_filter };
-    }
+  const buildFilter = (patternId) => {
+    if (filterVars[patternId]) return { type: "name", name: filterVars[patternId] };
+    const isParam =
+      graph.get_pattern(patternId).pattern === "(...)" &&
+      canonicalParams.length < maxParams;
+    if (inDegree[patternId] <= 1 && !isParam) return patternFilter(graph, patternId, buildFilter);
+
+    const name = `X${Object.keys(filterVars).length}`;
+    filterVars[patternId] = name;
+    if (isParam) canonicalParams.push(name);
+    return { ...patternFilter(graph, patternId, buildFilter), name };
   };
 
-  const filters = newPatternIds.map( (id, i) => buildFilter([], id, i) );
-  return filters;
+  return { filters: roots.map(buildFilter), canonicalParams };
+}
 
+function patterns2filters(typePatternGraph, ...patternIds) {
+  return buildFilters(typePatternGraph, patternIds, 0).filters;
 }
 
 function patternGraphToCanonical(
@@ -181,102 +184,8 @@ function patternGraphToCanonical(
   rootId,
   expectedParamCount = null
 ) {
-  const newTypePatternGraph = new TypePatternGraph(
-    typePatternGraph.registerCodeDef,
-    typePatternGraph.findCode
-  );
-  const renamed = typePatternGraph.clone([rootId], newTypePatternGraph);
-  const newRootId = newTypePatternGraph.find(renamed[rootId]);
-
-  const inDegree = newTypePatternGraph.patterns.nodes.map(() => 0);
-  inDegree[newRootId]++;
-  newTypePatternGraph.edges.forEach((outEdges) =>
-    Object.values(outEdges).forEach((destMap) =>
-      Object.values(destMap).forEach((dst) => inDegree[dst]++)
-    )
-  );
-
-  const variables = inDegree.reduce((vars, degree, i) => {
-    const p = newTypePatternGraph.get_pattern(i);
-    if (degree > 1) {
-      vars[i] = true;
-    }
-    return vars;
-  }, {});
-
-  const filterVars = {};
-  const canonicalParams = [];
-  const maxParams =
-    expectedParamCount != null ? expectedParamCount : Infinity;
-
-  const buildFilter = (path, patternId) => {
-    let named_filter = {};
-    const pattern = newTypePatternGraph.get_pattern(patternId);
-    const isParam =
-      pattern.pattern === "(...)" &&
-      !filterVars[patternId] &&
-      canonicalParams.length < maxParams;
-
-    if (variables[patternId] || isParam) {
-      if (filterVars[patternId]) {
-        return { type: "name", name: filterVars[patternId] };
-      }
-      const varName = `X${Object.keys(filterVars).length}`;
-      filterVars[patternId] = varName;
-      named_filter = { name: varName };
-      if (
-        isParam ||
-        (pattern.pattern === "(...)" &&
-          canonicalParams.length < maxParams)
-      ) {
-        canonicalParams.push(varName);
-      }
-    }
-
-    const edges = newTypePatternGraph.edges[patternId] || {};
-    const fields = () => Object.fromEntries(Object.keys(edges).sort().map(key => [
-      key, buildFilter([...path, key], Object.values(edges[key])[0])
-    ]));
-
-    switch (pattern.pattern) {
-      case "type": {
-        const code = newTypePatternGraph.findCode(pattern.type);
-        if (code?.code === "product") {
-          return { type: "product", fields: fields(), ...named_filter };
-        } else if (code?.code === "union") {
-          return { type: "union", fields: fields(), ...named_filter };
-        }
-        return { type: "code", code: pattern.type, ...named_filter };
-      }
-      case "(...)":
-        return {
-          type: null,
-          open: true,
-          fields: fields(),
-          ...named_filter
-        };
-      case "{...}":
-        return {
-          type: "product",
-          open: true,
-          fields: fields(),
-          ...named_filter
-        };
-      case "<...>":
-        return {
-          type: "union",
-          open: true,
-          fields: fields(),
-          ...named_filter
-        };
-      case "{}":
-        return { type: "product", fields: fields(), ...named_filter };
-      case "<>":
-        return { type: "union", fields: fields(), ...named_filter };
-    }
-  };
-
-  const filter = buildFilter([], newRootId);
+  const { filters: [filter], canonicalParams } =
+    buildFilters(typePatternGraph, [rootId], expectedParamCount ?? Infinity);
   return { filter, canonicalParams };
 }
 
@@ -288,6 +197,8 @@ export default {
   patternGraphToCanonical
 };
 export {
+  isolatePatterns,
+  patternFilter,
   prettyCode,
   prettyRel,
   prettyFilter,

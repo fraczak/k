@@ -19,10 +19,14 @@ import {
   isUnitSchema,
   productFields,
   schemasEquivalent,
-  subPlist,
   unionTagInfo
 } from "./schema.mjs";
-import { BitDeque, BitStack } from "./bit-deque.mjs";
+import {
+  TABLE_STEP_OPS,
+  compressBitsWithMask,
+  decodeStackCode,
+  simulateKernelReferenceCFG
+} from "./kernel-sim.mjs";
 
 export function validateModule(mod, { verifyTables = true, maxVerifyEntries = 65536 } = {}) {
   const errors = [];
@@ -33,18 +37,16 @@ export function validateModule(mod, { verifyTables = true, maxVerifyEntries = 65
   }
 
   // Index declarations & check uniqueness
-  const schemaMap = new Map();
-  for (const s of mod.schemas || []) {
-    if (schemaMap.has(s.name)) errors.push(`Duplicate schema '${s.name}'`);
-    else schemaMap.set(s.name, s);
-  }
-
-  const procMap = new Map();
-  for (const p of mod.procs || []) {
-    if (procMap.has(p.name)) errors.push(`Duplicate proc '${p.name}'`);
-    else procMap.set(p.name, p);
-  }
-
+  const indexByName = (items, kind) => {
+    const byName = new Map();
+    for (const item of items || []) {
+      if (byName.has(item.name)) errors.push(`Duplicate ${kind} '${item.name}'`);
+      else byName.set(item.name, item);
+    }
+    return byName;
+  };
+  const schemaMap = indexByName(mod.schemas, "schema");
+  const procMap = indexByName(mod.procs, "proc");
   const kernelMap = new Map();
   for (const k of mod.kernels || []) {
     if (kernelMap.has(k.name) || procMap.has(k.name)) {
@@ -54,11 +56,7 @@ export function validateModule(mod, { verifyTables = true, maxVerifyEntries = 65
     }
   }
 
-  const tableMap = new Map();
-  for (const t of mod.tables || []) {
-    if (tableMap.has(t.name)) errors.push(`Duplicate table '${t.name}'`);
-    else tableMap.set(t.name, t);
-  }
+  const tableMap = indexByName(mod.tables, "table");
 
   if (mod.entry && !procMap.has(mod.entry) && !kernelMap.has(mod.entry)) {
     errors.push(`Entry '${mod.entry}' does not match any proc or kernel`);
@@ -156,6 +154,12 @@ export function validateModule(mod, { verifyTables = true, maxVerifyEntries = 65
     }
   }
 
+  // Check a declared schema and resolve it (to null outside mono modules)
+  function checkSchema(expr, pset, ctx) {
+    checkSchemaExpr(expr, pset, ctx);
+    return resolveMonoPlist(expr, ctx);
+  }
+
   // --- Rules 2, 3, 4: Procedures ---
   for (const proc of mod.procs || []) {
     if (isMono && proc.params && proc.params.length > 0) {
@@ -163,35 +167,29 @@ export function validateModule(mod, { verifyTables = true, maxVerifyEntries = 65
     }
     const pset = new Set(proc.params || []);
     const baseChanTypes = new Map();
-    const inputNames = new Set();
-    const outputNames = new Set();
-
-    for (const p of proc.inputs) {
-      if (baseChanTypes.has(p.name)) errors.push(`proc ${proc.name}: duplicate port '${p.name}'`);
-      checkSchemaExpr(p.schema, pset, `proc ${proc.name}(${p.name})`);
-      baseChanTypes.set(p.name, { expr: p.schema, plist: resolveMonoPlist(p.schema, `proc ${proc.name}(${p.name})`) });
-      inputNames.add(p.name);
-    }
-    for (const p of proc.outputs) {
-      if (baseChanTypes.has(p.name)) errors.push(`proc ${proc.name}: duplicate port '${p.name}'`);
-      checkSchemaExpr(p.schema, pset, `proc ${proc.name}->(${p.name})`);
-      baseChanTypes.set(p.name, { expr: p.schema, plist: resolveMonoPlist(p.schema, `proc ${proc.name}->(${p.name})`) });
-      outputNames.add(p.name);
-    }
+    const declarePorts = (ports, where) => {
+      for (const p of ports) {
+        if (baseChanTypes.has(p.name)) errors.push(`proc ${proc.name}: duplicate port '${p.name}'`);
+        baseChanTypes.set(p.name, checkSchema(p.schema, pset, `${where}(${p.name})`));
+      }
+      return new Set(ports.map((p) => p.name));
+    };
+    const inputNames = declarePorts(proc.inputs, `proc ${proc.name}`);
+    const outputNames = declarePorts(proc.outputs, `proc ${proc.name}->`);
 
     validateBlock(proc.body, {
       ctx: `proc ${proc.name}`,
       pset,
       outerChans: baseChanTypes,
-      requiredConsumes: new Set(inputNames),
-      requiredProduces: new Set(outputNames),
+      requiredConsumes: inputNames,
+      requiredProduces: outputNames,
       outerBarriers: new Set(),
       outerTokens: new Set()
     });
   }
 
   function validateBlock(stmts, { ctx, pset, outerChans, requiredConsumes, requiredProduces, outerBarriers, outerTokens }) {
-    const chanTypes = new Map(outerChans);
+    const chanTypes = new Map(outerChans); // varName -> plist (null outside mono modules)
     const localChans = new Set();
     const barriers = new Set(outerBarriers);
     const tokens = new Set(outerTokens);
@@ -200,16 +198,19 @@ export function validateModule(mod, { verifyTables = true, maxVerifyEntries = 65
     const consumed = new Map(); // varName -> stmtIndex[]
     const tokenToStmt = new Map(); // %tok -> stmtIndex
 
-    const markProd = (v, idx) => {
+    const mark = (uses, v, idx) => {
       if (!chanTypes.has(v)) errors.push(`${ctx}: undeclared channel '${v}'`);
-      if (!produced.has(v)) produced.set(v, []);
-      produced.get(v).push(idx);
+      if (!uses.has(v)) uses.set(v, []);
+      uses.get(v).push(idx);
     };
-    const markCons = (v, idx) => {
-      if (!chanTypes.has(v)) errors.push(`${ctx}: undeclared channel '${v}'`);
-      if (!consumed.has(v)) consumed.set(v, []);
-      consumed.get(v).push(idx);
+    const markProd = (v, idx) => mark(produced, v, idx);
+    const markCons = (v, idx) => mark(consumed, v, idx);
+
+    // Outside mono modules every plist is null and only names and arities are checked.
+    const expectSame = (p1, r1, p2, r2, message) => {
+      if (p1 && p2 && !schemasEquivalent(p1, r1, p2, r2)) errors.push(`${ctx}: ${message}`);
     };
+
     const checkFieldLabels = (stmt) => {
       const labels = new Set();
       for (const { label } of stmt.fields) {
@@ -218,14 +219,63 @@ export function validateModule(mod, { verifyTables = true, maxVerifyEntries = 65
       }
     };
 
+    // Check a `demux`/`mux` between the product channel `whole` and its field channels
+    const checkProduct = (s, whole, fieldChannel) => {
+      const pPl = resolveMonoPlist(s.schema, `${ctx} ${s.op}`);
+      expectSame(chanTypes.get(whole), 0, pPl, 0, `${s.op} schema does not match '${whole}'`);
+      if (!pPl) return;
+      const pf = productFields(pPl, 0);
+      if (!pf) {
+        errors.push(`${ctx}: ${s.op} schema on '${whole}' is not a product`);
+        return;
+      }
+      if (pf.length !== s.fields.length) {
+        errors.push(`${ctx}: ${s.op} field count mismatch on '${whole}'`);
+        return;
+      }
+      const byLabel = new Map(pf.map((x) => [x.label, x.targetId]));
+      for (const f of s.fields) {
+        if (!byLabel.has(f.label)) {
+          errors.push(`${ctx}: ${s.op} unknown field '${f.label}'`);
+        } else {
+          expectSame(
+            pPl, byLabel.get(f.label), chanTypes.get(f.name), 0,
+            `${s.op} field '${f.label}' ${fieldChannel(f)} schema mismatch`
+          );
+        }
+      }
+    };
+
+    // Check a `spawn`/`exec` call against the ports of its target
+    const checkCall = (s, target, portName) => {
+      const checkPorts = (args, ports, direction) => {
+        for (let i = 0; i < Math.min(args.length, ports.length); i++) {
+          expectSame(
+            chanTypes.get(args[i]), 0, resolveMonoPlist(ports[i].schema, `${ctx} ${s.op} ${s.target}`), 0,
+            `${s.op} ${s.target} ${direction} ${i}${portName(args[i])} schema mismatch`
+          );
+        }
+      };
+      checkPorts(s.inputs, target.inputs, "input");
+      checkPorts(s.outputs, target.outputs, "output");
+    };
+    const checkArity = (s, target) => {
+      if (s.inputs.length !== target.inputs.length || s.outputs.length !== target.outputs.length) {
+        errors.push(`${ctx}: ${s.op} ${s.target} port arity mismatch`);
+      }
+    };
+    const markPorts = (s, idx) => {
+      for (const inp of s.inputs) markCons(inp, idx);
+      for (const out of s.outputs) markProd(out, idx);
+    };
+
     // Pass A: collect declarations and producer/consumer counts
     for (let idx = 0; idx < stmts.length; idx++) {
       const s = stmts[idx];
       switch (s.op) {
         case "chan":
           if (chanTypes.has(s.name)) errors.push(`${ctx}: duplicate channel '${s.name}'`);
-          checkSchemaExpr(s.schema, pset, `${ctx} chan ${s.name}`);
-          chanTypes.set(s.name, { expr: s.schema, plist: resolveMonoPlist(s.schema, `${ctx} chan ${s.name}`) });
+          chanTypes.set(s.name, checkSchema(s.schema, pset, `${ctx} chan ${s.name}`));
           localChans.add(s.name);
           break;
         case "barrier":
@@ -238,170 +288,84 @@ export function validateModule(mod, { verifyTables = true, maxVerifyEntries = 65
           if (s.barrier && !barriers.has(s.barrier)) {
             errors.push(`${ctx}: drain references undeclared barrier '${s.barrier}'`);
           }
-          if (isMono) {
-            const cPl = chanTypes.get(s.src)?.plist;
-            const dPl = resolveMonoPlist(s.schema, `${ctx} drain ${s.src}`);
-            if (cPl && dPl && !schemasEquivalent(cPl, 0, dPl, 0)) {
-              errors.push(`${ctx}: drain schema mismatch on '${s.src}'`);
-            }
-          }
+          expectSame(
+            chanTypes.get(s.src), 0, resolveMonoPlist(s.schema, `${ctx} drain ${s.src}`), 0,
+            `drain schema mismatch on '${s.src}'`
+          );
           break;
         case "gate":
-          if (!barriers.has(s.barrier)) errors.push(`${ctx}: gate references undeclared barrier '${s.barrier}'`);
-          markCons(s.src, idx);
-          markProd(s.dst, idx);
-          if (isMono) {
-            const sPl = chanTypes.get(s.src)?.plist;
-            const dPl = chanTypes.get(s.dst)?.plist;
-            if (sPl && dPl && !schemasEquivalent(sPl, 0, dPl, 0)) {
-              errors.push(`${ctx}: gate schema mismatch '${s.src}' -> '${s.dst}'`);
-            }
-          }
-          break;
         case "splice":
+          if (s.op === "gate" && !barriers.has(s.barrier)) {
+            errors.push(`${ctx}: gate references undeclared barrier '${s.barrier}'`);
+          }
           markCons(s.src, idx);
           markProd(s.dst, idx);
-          if (isMono) {
-            const sPl = chanTypes.get(s.src)?.plist;
-            const dPl = chanTypes.get(s.dst)?.plist;
-            if (sPl && dPl && !schemasEquivalent(sPl, 0, dPl, 0)) {
-              errors.push(`${ctx}: splice schema mismatch '${s.src}' -> '${s.dst}'`);
-            }
-          }
+          expectSame(
+            chanTypes.get(s.src), 0, chanTypes.get(s.dst), 0, `${s.op} schema mismatch '${s.src}' -> '${s.dst}'`
+          );
           break;
+        case "project":
+          if (isMono) errors.push(`${ctx}: polymorphic 'project' is forbidden in mono module`);
+          // fall through: `project` names both schemas like `coerce`
         case "coerce":
-          checkSchemaExpr(s.srcSchema, pset, `${ctx} coerce src`);
-          checkSchemaExpr(s.dstSchema, pset, `${ctx} coerce dst`);
+          checkSchemaExpr(s.srcSchema, pset, `${ctx} ${s.op} src`);
+          checkSchemaExpr(s.dstSchema, pset, `${ctx} ${s.op} dst`);
           markCons(s.src, idx);
           markProd(s.dst, idx);
           break;
-        case "const_unit":
+        case "const_unit": {
           markProd(s.dst, idx);
-          if (isMono) {
-            const dPl = chanTypes.get(s.dst)?.plist;
-            if (dPl && !isUnitSchema(dPl, 0)) {
-              errors.push(`${ctx}: const_unit target '${s.dst}' is not 'unit'`);
-            }
+          const dPl = chanTypes.get(s.dst);
+          if (dPl && !isUnitSchema(dPl, 0)) {
+            errors.push(`${ctx}: const_unit target '${s.dst}' is not 'unit'`);
           }
           break;
+        }
         case "tee":
           if (s.dsts.length === 0) errors.push(`${ctx}: tee must have at least one output`);
           markCons(s.src, idx);
           for (const d of s.dsts) {
             markProd(d, idx);
-            if (isMono) {
-              const sPl = chanTypes.get(s.src)?.plist;
-              const dPl = chanTypes.get(d)?.plist;
-              if (sPl && dPl && !schemasEquivalent(sPl, 0, dPl, 0)) {
-                errors.push(`${ctx}: tee output '${d}' schema does not match '${s.src}'`);
-              }
-            }
+            expectSame(
+              chanTypes.get(s.src), 0, chanTypes.get(d), 0, `tee output '${d}' schema does not match '${s.src}'`
+            );
           }
           break;
         case "wrap":
+        case "match": {
           markCons(s.src, idx);
           markProd(s.dst, idx);
-          if (isMono) {
-            const sPl = chanTypes.get(s.src)?.plist;
-            const dPl = chanTypes.get(s.dst)?.plist;
-            if (dPl) {
-              const info = unionTagInfo(dPl, 0, s.tag);
-              if (!info) {
-                errors.push(`${ctx}: wrap |${s.tag} not valid for union '${s.dst}'`);
-              } else if (sPl && !schemasEquivalent(sPl, 0, dPl, info.targetId)) {
-                errors.push(`${ctx}: wrap |${s.tag} payload '${s.src}' does not match variant target`);
-              }
-            }
+          const isWrap = s.op === "wrap";
+          const [unionVar, payloadVar] = isWrap ? [s.dst, s.src] : [s.src, s.dst];
+          const unionPl = chanTypes.get(unionVar);
+          if (!unionPl) break;
+          const info = unionTagInfo(unionPl, 0, s.tag);
+          const what = isWrap ? `wrap |${s.tag}` : `match /${s.tag}`;
+          if (!info) {
+            errors.push(`${ctx}: ${what} not valid for union '${unionVar}'`);
+          } else {
+            expectSame(
+              unionPl, info.targetId, chanTypes.get(payloadVar), 0,
+              isWrap
+                ? `${what} payload '${s.src}' does not match variant target`
+                : `${what} output '${s.dst}' does not match variant payload`
+            );
           }
           break;
-        case "match":
-          markCons(s.src, idx);
-          markProd(s.dst, idx);
-          if (isMono) {
-            const sPl = chanTypes.get(s.src)?.plist;
-            const dPl = chanTypes.get(s.dst)?.plist;
-            if (sPl) {
-              const info = unionTagInfo(sPl, 0, s.tag);
-              if (!info) {
-                errors.push(`${ctx}: match /${s.tag} not valid for union '${s.src}'`);
-              } else if (dPl && !schemasEquivalent(sPl, info.targetId, dPl, 0)) {
-                errors.push(`${ctx}: match /${s.tag} output '${s.dst}' does not match variant payload`);
-              }
-            }
-          }
-          break;
+        }
         case "demux":
           checkSchemaExpr(s.schema, pset, `${ctx} demux`);
           checkFieldLabels(s);
           markCons(s.src, idx);
           for (const f of s.fields) markProd(f.name, idx);
-          if (isMono) {
-            const sPl = chanTypes.get(s.src)?.plist;
-            const pPl = resolveMonoPlist(s.schema, `${ctx} demux`);
-            if (sPl && pPl && !schemasEquivalent(sPl, 0, pPl, 0)) {
-              errors.push(`${ctx}: demux schema does not match '${s.src}'`);
-            }
-            if (pPl) {
-              const pf = productFields(pPl, 0);
-              if (!pf) {
-                errors.push(`${ctx}: demux schema on '${s.src}' is not a product`);
-              } else if (pf.length !== s.fields.length) {
-                errors.push(`${ctx}: demux field count mismatch on '${s.src}'`);
-              } else {
-                const byLabel = new Map(pf.map((x) => [x.label, x.targetId]));
-                for (const f of s.fields) {
-                  if (!byLabel.has(f.label)) {
-                    errors.push(`${ctx}: demux unknown field '${f.label}'`);
-                  } else {
-                    const cPl = chanTypes.get(f.name)?.plist;
-                    if (cPl && !schemasEquivalent(pPl, byLabel.get(f.label), cPl, 0)) {
-                      errors.push(`${ctx}: demux field '${f.label}' -> '${f.name}' schema mismatch`);
-                    }
-                  }
-                }
-              }
-            }
-          }
+          checkProduct(s, s.src, (f) => `-> '${f.name}'`);
           break;
         case "mux":
           checkSchemaExpr(s.schema, pset, `${ctx} mux`);
           checkFieldLabels(s);
           for (const f of s.fields) markCons(f.name, idx);
           markProd(s.dst, idx);
-          if (isMono) {
-            const dPl = chanTypes.get(s.dst)?.plist;
-            const pPl = resolveMonoPlist(s.schema, `${ctx} mux`);
-            if (dPl && pPl && !schemasEquivalent(dPl, 0, pPl, 0)) {
-              errors.push(`${ctx}: mux schema does not match '${s.dst}'`);
-            }
-            if (pPl) {
-              const pf = productFields(pPl, 0);
-              if (!pf) {
-                errors.push(`${ctx}: mux schema on '${s.dst}' is not a product`);
-              } else if (pf.length !== s.fields.length) {
-                errors.push(`${ctx}: mux field count mismatch on '${s.dst}'`);
-              } else {
-                const byLabel = new Map(pf.map((x) => [x.label, x.targetId]));
-                for (const f of s.fields) {
-                  if (!byLabel.has(f.label)) {
-                    errors.push(`${ctx}: mux unknown field '${f.label}'`);
-                  } else {
-                    const cPl = chanTypes.get(f.name)?.plist;
-                    if (cPl && !schemasEquivalent(cPl, 0, pPl, byLabel.get(f.label))) {
-                      errors.push(`${ctx}: mux field '${f.label}' (${f.name}) schema mismatch`);
-                    }
-                  }
-                }
-              }
-            }
-          }
-          break;
-        case "project":
-          if (isMono) errors.push(`${ctx}: polymorphic 'project' is forbidden in mono module`);
-          checkSchemaExpr(s.srcSchema, pset, `${ctx} project src`);
-          checkSchemaExpr(s.dstSchema, pset, `${ctx} project dst`);
-          markCons(s.src, idx);
-          markProd(s.dst, idx);
+          checkProduct(s, s.dst, (f) => `(${f.name})`);
           break;
         case "guard":
           if (isMono) errors.push(`${ctx}: polymorphic 'guard' is forbidden in mono module`);
@@ -414,29 +378,12 @@ export function validateModule(mod, { verifyTables = true, maxVerifyEntries = 65
           if (!target) {
             errors.push(`${ctx}: spawn references unknown proc '${s.target}'`);
           } else {
-            if (s.inputs.length !== target.inputs.length || s.outputs.length !== target.outputs.length) {
-              errors.push(`${ctx}: spawn ${s.target} port arity mismatch`);
-            }
+            checkArity(s, target);
             if ((s.schemaArgs || []).length !== (target.params || []).length) {
               errors.push(`${ctx}: spawn ${s.target} schema argument arity mismatch`);
             }
             for (const a of s.schemaArgs || []) checkSchemaExpr(a, pset, `${ctx} spawn ${s.target}`);
-            if (isMono) {
-              for (let i = 0; i < Math.min(s.inputs.length, target.inputs.length); i++) {
-                const aPl = chanTypes.get(s.inputs[i])?.plist;
-                const tPl = resolveMonoPlist(target.inputs[i].schema, `${ctx} spawn ${s.target}`);
-                if (aPl && tPl && !schemasEquivalent(aPl, 0, tPl, 0)) {
-                  errors.push(`${ctx}: spawn ${s.target} input ${i} ('${s.inputs[i]}') schema mismatch`);
-                }
-              }
-              for (let i = 0; i < Math.min(s.outputs.length, target.outputs.length); i++) {
-                const aPl = chanTypes.get(s.outputs[i])?.plist;
-                const tPl = resolveMonoPlist(target.outputs[i].schema, `${ctx} spawn ${s.target}`);
-                if (aPl && tPl && !schemasEquivalent(aPl, 0, tPl, 0)) {
-                  errors.push(`${ctx}: spawn ${s.target} output ${i} ('${s.outputs[i]}') schema mismatch`);
-                }
-              }
-            }
+            checkCall(s, target, (name) => ` ('${name}')`);
           }
           if (s.after && !tokens.has(s.after)) {
             errors.push(`${ctx}: spawn after references unknown token '${s.after}'`);
@@ -446,8 +393,7 @@ export function validateModule(mod, { verifyTables = true, maxVerifyEntries = 65
             tokens.add(s.token);
             tokenToStmt.set(s.token, idx);
           }
-          for (const inp of s.inputs) markCons(inp, idx);
-          for (const out of s.outputs) markProd(out, idx);
+          markPorts(s, idx);
           break;
         }
         case "exec": {
@@ -455,28 +401,10 @@ export function validateModule(mod, { verifyTables = true, maxVerifyEntries = 65
           if (!target) {
             errors.push(`${ctx}: exec references unknown kernel '${s.target}'`);
           } else {
-            if (s.inputs.length !== target.inputs.length || s.outputs.length !== target.outputs.length) {
-              errors.push(`${ctx}: exec ${s.target} port arity mismatch`);
-            }
-            if (isMono) {
-              for (let i = 0; i < Math.min(s.inputs.length, target.inputs.length); i++) {
-                const aPl = chanTypes.get(s.inputs[i])?.plist;
-                const tPl = resolveMonoPlist(target.inputs[i].schema, `${ctx} exec ${s.target}`);
-                if (aPl && tPl && !schemasEquivalent(aPl, 0, tPl, 0)) {
-                  errors.push(`${ctx}: exec ${s.target} input ${i} schema mismatch`);
-                }
-              }
-              for (let i = 0; i < Math.min(s.outputs.length, target.outputs.length); i++) {
-                const aPl = chanTypes.get(s.outputs[i])?.plist;
-                const tPl = resolveMonoPlist(target.outputs[i].schema, `${ctx} exec ${s.target}`);
-                if (aPl && tPl && !schemasEquivalent(aPl, 0, tPl, 0)) {
-                  errors.push(`${ctx}: exec ${s.target} output ${i} schema mismatch`);
-                }
-              }
-            }
+            checkArity(s, target);
+            checkCall(s, target, () => "");
           }
-          for (const inp of s.inputs) markCons(inp, idx);
-          for (const out of s.outputs) markProd(out, idx);
+          markPorts(s, idx);
           break;
         }
         case "switch": {
@@ -487,64 +415,48 @@ export function validateModule(mod, { verifyTables = true, maxVerifyEntries = 65
           // first branch (supporting both terminal and mid-block / nested switches!).
           const firstBody = s.arms.length > 0 ? s.arms[0].body : (s.defaultBody || []);
           const { cons: swCons, prod: swProd } = collectSwitchOuterIO(firstBody, chanTypes);
+          const validateArm = (body, armName) => validateBlock(body, {
+            ctx: `${ctx} switch.${armName}`,
+            pset,
+            outerChans: chanTypes,
+            requiredConsumes: swCons,
+            requiredProduces: swProd,
+            outerBarriers: barriers,
+            outerTokens: tokens
+          });
 
           for (let a = 0; a < s.arms.length; a++) {
             const arm = s.arms[a];
             if (arm.patterns.length !== s.inputs.length) {
               errors.push(`${ctx}: switch arm ${a} pattern arity mismatch`);
-            } else if (isMono) {
-              for (let j = 0; j < arm.patterns.length; j++) {
-                const pat = arm.patterns[j];
-                if (pat.kind === "tag") {
-                  const pl = chanTypes.get(s.inputs[j])?.plist;
-                  if (pl && !unionTagInfo(pl, 0, pat.tag)) {
-                    errors.push(`${ctx}: switch arm ${a} tag /${pat.tag} invalid for '${s.inputs[j]}'`);
-                  }
+            } else {
+              arm.patterns.forEach((pat, j) => {
+                const pl = pat.kind === "tag" && chanTypes.get(s.inputs[j]);
+                if (pl && !unionTagInfo(pl, 0, pat.tag)) {
+                  errors.push(`${ctx}: switch arm ${a} tag /${pat.tag} invalid for '${s.inputs[j]}'`);
                 }
-              }
+              });
             }
-            validateBlock(arm.body, {
-              ctx: `${ctx} switch.case[${a}]`,
-              pset,
-              outerChans: chanTypes,
-              requiredConsumes: swCons,
-              requiredProduces: swProd,
-              outerBarriers: barriers,
-              outerTokens: tokens
-            });
+            validateArm(arm.body, `case[${a}]`);
           }
-          if (s.defaultBody) {
-            validateBlock(s.defaultBody, {
-              ctx: `${ctx} switch.default`,
-              pset,
-              outerChans: chanTypes,
-              requiredConsumes: swCons,
-              requiredProduces: swProd,
-              outerBarriers: barriers,
-              outerTokens: tokens
-            });
-          }
+          if (s.defaultBody) validateArm(s.defaultBody, "default");
           for (const v of swCons) markCons(v, idx);
           for (const v of swProd) markProd(v, idx);
           break;
         }
         case "spec": {
-          const specIn = new Set(s.inputs);
-          const specOut = new Set(s.outputs);
-          for (const inp of s.inputs) markCons(inp, idx);
-          for (const out of s.outputs) markProd(out, idx);
-          for (let b = 0; b < s.branches.length; b++) {
-            const br = s.branches[b];
-            const branchChans = new Map();
-            for (const v of [...s.inputs, ...s.outputs]) {
-              if (chanTypes.has(v)) branchChans.set(v, chanTypes.get(v));
-            }
+          markPorts(s, idx);
+          const branchChans = new Map();
+          for (const v of [...s.inputs, ...s.outputs]) {
+            if (chanTypes.has(v)) branchChans.set(v, chanTypes.get(v));
+          }
+          for (const br of s.branches) {
             validateBlock(br.body, {
               ctx: `${ctx} spec.branch[${br.index}]`,
               pset,
               outerChans: branchChans,
-              requiredConsumes: specIn,
-              requiredProduces: specOut,
+              requiredConsumes: new Set(s.inputs),
+              requiredProduces: new Set(s.outputs),
               outerBarriers: new Set(),
               outerTokens: new Set()
             });
@@ -555,21 +467,22 @@ export function validateModule(mod, { verifyTables = true, maxVerifyEntries = 65
     }
 
     // Check SPSC linearity counts
+    const useCount = (uses, v) => (uses.get(v) || []).length;
     for (const v of requiredConsumes) {
-      const c = (consumed.get(v) || []).length;
-      const p = (produced.get(v) || []).length;
+      const c = useCount(consumed, v);
+      const p = useCount(produced, v);
       if (c !== 1) errors.push(`${ctx}: input channel '${v}' must be consumed exactly once (found ${c})`);
       if (p !== 0) errors.push(`${ctx}: input channel '${v}' must not be produced locally (found ${p})`);
     }
     for (const v of requiredProduces) {
-      const p = (produced.get(v) || []).length;
-      const c = (consumed.get(v) || []).length;
+      const p = useCount(produced, v);
+      const c = useCount(consumed, v);
       if (p !== 1) errors.push(`${ctx}: output channel '${v}' must be produced exactly once (found ${p})`);
       if (c !== 0) errors.push(`${ctx}: output channel '${v}' must not be consumed locally (found ${c})`);
     }
     for (const v of localChans) {
-      const p = (produced.get(v) || []).length;
-      const c = (consumed.get(v) || []).length;
+      const p = useCount(produced, v);
+      const c = useCount(consumed, v);
       if (p !== 1) errors.push(`${ctx}: local channel '${v}' must have exactly 1 producer (found ${p})`);
       if (c !== 1) errors.push(`${ctx}: local channel '${v}' must have exactly 1 consumer (found ${c})`);
     }
@@ -626,19 +539,13 @@ export function validateModule(mod, { verifyTables = true, maxVerifyEntries = 65
   // --- Rule 5: Kernel Discipline ---
   for (const k of mod.kernels || []) {
     const ctx = `kernel ${k.name}`;
-    const portChans = new Map();
-    const inSet = new Set();
-    const outSet = new Set();
-    for (const p of k.inputs) {
-      checkSchemaExpr(p.schema, new Set(), `${ctx}(${p.name})`);
-      portChans.set(p.name, resolveMonoPlist(p.schema, `${ctx}(${p.name})`));
-      inSet.add(p.name);
-    }
-    for (const p of k.outputs) {
-      checkSchemaExpr(p.schema, new Set(), `${ctx}->(${p.name})`);
-      portChans.set(p.name, resolveMonoPlist(p.schema, `${ctx}->(${p.name})`));
-      outSet.add(p.name);
-    }
+    const noParams = new Set();
+    const checkPorts = (ports, where) => {
+      for (const p of ports) checkSchema(p.schema, noParams, `${where}(${p.name})`);
+      return new Set(ports.map((p) => p.name));
+    };
+    const inSet = checkPorts(k.inputs, ctx);
+    const outSet = checkPorts(k.outputs, `${ctx}->`);
     const regMap = new Map();
     for (const r of k.regs || []) {
       if (r.states < 1) errors.push(`${ctx}: reg '${r.name}' must have >= 1 state`);
@@ -655,121 +562,118 @@ export function validateModule(mod, { verifyTables = true, maxVerifyEntries = 65
       errors.push(`${ctx}: missing required 'entry' block`);
     }
 
-    const checkBlockRef = (lbl, where) => {
-      if (!blockMap.has(lbl)) errors.push(`${ctx} ${where}: unknown target block '${lbl}'`);
-    };
-
     for (const b of k.blocks || []) {
+      const at = `${ctx}.${b.label}`;
+      const checkBlockRef = (lbl, op) => {
+        if (!blockMap.has(lbl)) errors.push(`${ctx} ${b.label}.${op}: unknown target block '${lbl}'`);
+      };
+      const checkInput = (s) => {
+        if (!inSet.has(s.src)) errors.push(`${at}: ${s.op} unknown input '${s.src}'`);
+      };
+      const checkOutput = (s) => {
+        if (!outSet.has(s.dst)) errors.push(`${at}: ${s.op} unknown output '${s.dst}'`);
+      };
+      const checkTransfer = (s) => {
+        if (!inSet.has(s.src) || !outSet.has(s.dst)) errors.push(`${at}: ${s.op} invalid port`);
+      };
+      const checkReg = (reg, prefix = "") => {
+        if (!regMap.has(reg)) errors.push(`${at}: ${prefix}unknown reg '${reg}'`);
+      };
+      const checkStack = (stack) => {
+        if (!stackSet.has(stack)) errors.push(`${at}: unknown stack '${stack}'`);
+      };
+      const checkLiteral = (s) => {
+        if (s.bits.length !== s.width) errors.push(`${at}: ${s.op} literal width ${s.bits.length} != ${s.width}`);
+      };
+
       for (const s of b.stmts) {
         switch (s.op) {
           case "peek_bits":
-            if (!inSet.has(s.src)) errors.push(`${ctx}.${b.label}: peek_bits unknown input '${s.src}'`);
-            if (s.width < 1 || s.width > 32) errors.push(`${ctx}.${b.label}: invalid peek_bits width ${s.width}`);
-            checkBlockRef(s.onEof, `${b.label}.peek_bits`);
+            checkInput(s);
+            if (s.width < 1 || s.width > 32) errors.push(`${at}: invalid peek_bits width ${s.width}`);
+            checkBlockRef(s.onEof, s.op);
             break;
           case "shift_bits":
-            if (!inSet.has(s.src)) errors.push(`${ctx}.${b.label}: shift_bits unknown input '${s.src}'`);
+            checkInput(s);
             break;
           case "shift_tag":
-            if (!inSet.has(s.src)) errors.push(`${ctx}.${b.label}: shift_tag unknown input '${s.src}'`);
-            checkSchemaExpr(s.nextSchema, new Set(), `${ctx}.${b.label}.shift_tag`);
+            checkInput(s);
+            checkSchemaExpr(s.nextSchema, noParams, `${at}.shift_tag`);
             break;
           case "push_bits":
           case "unshift_bits":
-            if (!outSet.has(s.dst)) errors.push(`${ctx}.${b.label}: ${s.op} unknown output '${s.dst}'`);
-            if (s.bits.length !== s.width) {
-              errors.push(`${ctx}.${b.label}: ${s.op} literal width ${s.bits.length} != ${s.width}`);
-            }
+            checkOutput(s);
+            checkLiteral(s);
             break;
           case "set_reg":
-            if (!regMap.has(s.reg)) errors.push(`${ctx}.${b.label}: unknown reg '${s.reg}'`);
-            else if (s.value < 0 || s.value >= regMap.get(s.reg).states) {
-              errors.push(`${ctx}.${b.label}: reg '${s.reg}' value ${s.value} out of bounds`);
+            checkReg(s.reg);
+            if (regMap.has(s.reg) && (s.value < 0 || s.value >= regMap.get(s.reg).states)) {
+              errors.push(`${at}: reg '${s.reg}' value ${s.value} out of bounds`);
             }
             break;
           case "stack_push":
-            if (!stackSet.has(s.stack)) errors.push(`${ctx}.${b.label}: unknown stack '${s.stack}'`);
-            if (s.bits.length !== s.width) {
-              errors.push(`${ctx}.${b.label}: stack_push literal width ${s.bits.length} != ${s.width}`);
-            }
+            checkStack(s.stack);
+            checkLiteral(s);
             break;
           case "stack_pop":
-            if (!stackSet.has(s.stack)) errors.push(`${ctx}.${b.label}: unknown stack '${s.stack}'`);
-            checkBlockRef(s.onEmpty, `${b.label}.stack_pop`);
+            checkStack(s.stack);
+            checkBlockRef(s.onEmpty, s.op);
             break;
           case "stack_clear":
-            if (!stackSet.has(s.stack)) errors.push(`${ctx}.${b.label}: unknown stack '${s.stack}'`);
+            checkStack(s.stack);
             break;
           case "drain_guard":
-            if (!inSet.has(s.src)) errors.push(`${ctx}.${b.label}: drain_guard unknown input '${s.src}'`);
-            checkSchemaExpr(s.schema, new Set(), `${ctx}.${b.label}.drain_guard`);
+            checkInput(s);
+            checkSchemaExpr(s.schema, noParams, `${at}.drain_guard`);
             break;
           case "dpda_copy":
-            if (!inSet.has(s.src) || !outSet.has(s.dst)) {
-              errors.push(`${ctx}.${b.label}: dpda_copy invalid port`);
-            }
-            checkSchemaExpr(s.schema, new Set(), `${ctx}.${b.label}.dpda_copy`);
+            checkTransfer(s);
+            checkSchemaExpr(s.schema, noParams, `${at}.dpda_copy`);
             break;
           case "dpda_coerce":
-            if (!inSet.has(s.src) || !outSet.has(s.dst)) {
-              errors.push(`${ctx}.${b.label}: dpda_coerce invalid port`);
-            }
-            checkSchemaExpr(s.srcSchema, new Set(), `${ctx}.${b.label}.dpda_coerce src`);
-            checkSchemaExpr(s.dstSchema, new Set(), `${ctx}.${b.label}.dpda_coerce dst`);
+            checkTransfer(s);
+            checkSchemaExpr(s.srcSchema, noParams, `${at}.dpda_coerce src`);
+            checkSchemaExpr(s.dstSchema, noParams, `${at}.dpda_coerce dst`);
             break;
           case "splice":
-            if (!inSet.has(s.src) || !outSet.has(s.dst)) {
-              errors.push(`${ctx}.${b.label}: splice invalid port`);
-            }
+            checkTransfer(s);
             break;
           case "close":
-            if (!outSet.has(s.dst)) errors.push(`${ctx}.${b.label}: close unknown output '${s.dst}'`);
-            break;
           case "yield":
-            if (!outSet.has(s.dst)) errors.push(`${ctx}.${b.label}: yield unknown output '${s.dst}'`);
+            checkOutput(s);
             break;
         }
       }
 
       const t = b.term;
       if (!t) {
-        errors.push(`${ctx}.${b.label}: missing block terminator`);
+        errors.push(`${at}: missing block terminator`);
         continue;
       }
       switch (t.op) {
         case "goto":
-          checkBlockRef(t.target, `${b.label}.goto`);
-          break;
-        case "retire":
-        case "fail":
+          checkBlockRef(t.target, t.op);
           break;
         case "handoff":
           if (!procMap.has(t.target) && !kernelMap.has(t.target)) {
-            errors.push(`${ctx}.${b.label}: handoff unknown target '${t.target}'`);
+            errors.push(`${at}: handoff unknown target '${t.target}'`);
           }
           break;
         case "switch_bits":
-          for (const c of t.cases) checkBlockRef(c.target, `${b.label}.switch_bits`);
-          if (t.defaultTarget) checkBlockRef(t.defaultTarget, `${b.label}.switch_bits`);
+          for (const c of t.cases) checkBlockRef(c.target, t.op);
+          if (t.defaultTarget) checkBlockRef(t.defaultTarget, t.op);
           break;
         case "switch_reg":
-          if (!regMap.has(t.reg)) errors.push(`${ctx}.${b.label}: switch_reg unknown reg '${t.reg}'`);
-          for (const c of t.cases) checkBlockRef(c.target, `${b.label}.switch_reg`);
+          checkReg(t.reg, "switch_reg ");
+          for (const c of t.cases) checkBlockRef(c.target, t.op);
           break;
         case "table_step":
-          if (!tableMap.has(t.table)) errors.push(`${ctx}.${b.label}: unknown table '${t.table}'`);
-          if (!regMap.has(t.reg)) errors.push(`${ctx}.${b.label}: unknown reg '${t.reg}'`);
-          for (const lbl of Object.values(t.exits)) checkBlockRef(lbl, `${b.label}.table_step`);
-          break;
         case "stack_table_step":
-          if (!tableMap.has(t.table)) errors.push(`${ctx}.${b.label}: unknown table '${t.table}'`);
-          if (!regMap.has(t.reg)) errors.push(`${ctx}.${b.label}: unknown reg '${t.reg}'`);
-          if (!stackSet.has(t.stack)) errors.push(`${ctx}.${b.label}: unknown stack '${t.stack}'`);
-          for (const lbl of Object.values(t.exits)) checkBlockRef(lbl, `${b.label}.stack_table_step`);
-          break;
         case "fsm_table_step":
-          if (!tableMap.has(t.table)) errors.push(`${ctx}.${b.label}: unknown table '${t.table}'`);
-          for (const lbl of Object.values(t.exits)) checkBlockRef(lbl, `${b.label}.fsm_table_step`);
+          if (!tableMap.has(t.table)) errors.push(`${at}: unknown table '${t.table}'`);
+          if (t.op !== "fsm_table_step") checkReg(t.reg);
+          if (t.op === "stack_table_step") checkStack(t.stack);
+          for (const lbl of Object.values(t.exits)) checkBlockRef(lbl, t.op);
           break;
       }
     }
@@ -818,21 +722,11 @@ export function validateModule(mod, { verifyTables = true, maxVerifyEntries = 65
 export function verifyTableBisimulation(table, kernel) {
   const blockMap = new Map(kernel.blocks.map((b) => [b.label, b]));
   // Locate the table_step / stack_table_step terminator referencing this table
-  let dispatchBlock = null;
-  let dispatchTerm = null;
-  for (const b of kernel.blocks) {
-    if (
-      (b.term.op === "table_step" || b.term.op === "stack_table_step" || b.term.op === "fsm_table_step") &&
-      b.term.table === table.name
-    ) {
-      dispatchBlock = b;
-      dispatchTerm = b.term;
-      break;
-    }
-  }
-  if (!dispatchTerm) {
+  const dispatchBlock = kernel.blocks.find((b) => TABLE_STEP_OPS.has(b.term.op) && b.term.table === table.name);
+  if (!dispatchBlock) {
     return `kernel ${kernel.name} never dispatches ${table.name}`;
   }
+  const dispatchTerm = dispatchBlock.term;
   const slowLabel = dispatchTerm.exits.short;
   if (!slowLabel || !blockMap.has(slowLabel)) {
     return `kernel ${kernel.name} dispatch for ${table.name} has no 'short' CFG fallback block`;
@@ -842,448 +736,203 @@ export function verifyTableBisimulation(table, kernel) {
   for (const [k, lbl] of Object.entries(dispatchTerm.exits)) {
     if (k !== "short" && k !== "fail") exitLabelToId.set(lbl, Number(k));
   }
-  const failLabel = dispatchTerm.exits.fail;
+  const cfg = {
+    kernel,
+    blockMap,
+    loopHeader: dispatchBlock.label,
+    slowLabel,
+    regName: dispatchTerm.reg,
+    exitLabelToId,
+    failLabel: dispatchTerm.exits.fail ?? null
+  };
 
-  if (table.kind === "chunk_table") {
-    const inputsSpec = table.props.inputs || [];
-    const widths = inputsSpec.map((inp) => inp.raw_bits);
-    const effWidths = inputsSpec.map((inp) => inp.eff_bits ?? inp.raw_bits);
-    const masks = inputsSpec.map((inp) => inp.compress?.mask ?? null);
-    const hasCompress = inputsSpec.some((inp) => inp.compress && inp.compress.ident !== "none");
-
-    const compressRaw = (rawVal, rawBits, mask) => {
-      if (mask == null) return rawVal;
-      let out = 0;
-      let bitPos = 0;
-      const m = mask >>> 0;
-      for (let i = 0; i < rawBits; i++) {
-        if ((m >>> i) & 1) {
-          out |= ((rawVal >>> i) & 1) << bitPos;
-          bitPos++;
-        }
-      }
-      return out;
-    };
-
-    const byIdx = new Map(table.entries.map((r) => [r.index, r.value]));
-
-    const verifyRow = (idx, startQ, portBits, entry) => {
-      const sim = simulateKernelChunk({
-        kernel,
-        blockMap,
-        loopHeader: dispatchBlock.label,
-        slowLabel,
-        regName: dispatchTerm.reg,
-        startQ,
-        inputNames: dispatchTerm.inputs,
-        inputBits: portBits,
-        inputWidths: widths,
-        outputNames: dispatchTerm.outputs,
-        exitLabelToId,
-        failLabel
-      });
-
-      const expectedKind = entry.kind?.ident ?? entry.kind;
-      // `NEED_MORE` conservatively delegates directly to the exact `slow_step` reference CFG!
-      if (expectedKind === "NEED_MORE") return null;
-      if (sim.kind !== expectedKind) {
-        return `entry ${idx} (q=${startQ}): table kind=${expectedKind}, CFG produced ${sim.kind}`;
-      }
-      if (expectedKind === "CONT") {
-        if ((entry.next_q ?? 0) !== sim.nextQ) {
-          return `entry ${idx}: table next_q=${entry.next_q}, CFG produced ${sim.nextQ}`;
-        }
-        const tblShifts = entry.shift || [];
-        for (let p = 0; p < widths.length; p++) {
-          if ((tblShifts[p] ?? 0) !== sim.shifts[p]) {
-            return `entry ${idx}: port ${p} table shift=${tblShifts[p]}, CFG produced ${sim.shifts[p]}`;
-          }
-        }
-        const tblEmit = entry.emit_word || [];
-        const tblEmitLen = entry.emit_len || [];
-        for (let o = 0; o < dispatchTerm.outputs.length; o++) {
-          const wantLen = tblEmitLen[o] ?? 0;
-          const wantWord = tblEmit[o] ?? 0;
-          if (wantLen !== sim.emitLens[o] || wantWord !== sim.emitWords[o]) {
-            return `entry ${idx}: out ${o} table emit=(${wantWord}, ${wantLen}b), CFG produced (${sim.emitWords[o]}, ${sim.emitLens[o]}b)`;
-          }
-        }
-      } else if (expectedKind === "EXIT") {
-        if ((entry.exit ?? 0) !== sim.exitId) {
-          return `entry ${idx}: table exit=${entry.exit}, CFG produced exit ${sim.exitId}`;
-        }
-        const tblShifts = entry.shift || [];
-        for (let p = 0; p < widths.length; p++) {
-          if ((tblShifts[p] ?? 0) !== sim.shifts[p]) {
-            return `entry ${idx}: exit port ${p} table shift=${tblShifts[p]}, CFG produced ${sim.shifts[p]}`;
-          }
-        }
-        const tblEmit = entry.emit_word || [];
-        const tblEmitLen = entry.emit_len || [];
-        for (let o = 0; o < dispatchTerm.outputs.length; o++) {
-          const wantLen = tblEmitLen[o] ?? 0;
-          const wantWord = tblEmit[o] ?? 0;
-          if (wantLen !== sim.emitLens[o] || wantWord !== sim.emitWords[o]) {
-            return `entry ${idx}: exit out ${o} table emit=(${wantWord}, ${wantLen}b), CFG produced (${sim.emitWords[o]}, ${sim.emitLens[o]}b)`;
-          }
-        }
-      }
+  switch (table.kind) {
+    case "chunk_table":
+      return verifyChunkTable(table, dispatchTerm, cfg);
+    case "fsm_table":
+      return verifyFsmTable(table, dispatchTerm, cfg);
+    case "stack_table":
+      return verifyStackTable(table, dispatchTerm, cfg);
+    default:
       return null;
-    };
+  }
+}
 
-    if (!hasCompress) {
-      for (const row of table.entries) {
-        let rem = row.index;
-        const portBits = new Array(widths.length);
-        for (let p = widths.length - 1; p >= 0; p--) {
-          const w = widths[p];
-          portBits[p] = rem & ((1 << w) - 1);
-          rem >>>= w;
-        }
-        const err = verifyRow(row.index, rem, portBits, row.value);
-        if (err) return err;
-      }
-      return null;
+function verifyChunkTable(table, dispatchTerm, cfg) {
+  const inputsSpec = table.props.inputs || [];
+  const widths = inputsSpec.map((inp) => inp.raw_bits);
+  const effWidths = inputsSpec.map((inp) => inp.eff_bits ?? inp.raw_bits);
+  const masks = inputsSpec.map((inp) => inp.compress?.mask ?? null);
+  const hasCompress = inputsSpec.some((inp) => inp.compress && inp.compress.ident !== "none");
+
+  const verifyRow = (idx, startQ, portBits, entry) => {
+    const sim = simulateKernelReferenceCFG({
+      ...cfg,
+      startQ,
+      inputNames: dispatchTerm.inputs,
+      inputBits: portBits,
+      inputWidths: widths,
+      outputNames: dispatchTerm.outputs
+    });
+
+    const expectedKind = entry.kind?.ident ?? entry.kind;
+    // `NEED_MORE` conservatively delegates directly to the exact `slow_step` reference CFG!
+    if (expectedKind === "NEED_MORE") return null;
+    if (sim.kind !== expectedKind) {
+      return `entry ${idx} (q=${startQ}): table kind=${expectedKind}, CFG produced ${sim.kind}`;
     }
-
-    // Compressed table verification: exhaustively check every raw bit combination when feasible!
-    const numStates = table.props.states || 1;
-    const rawSpace = numStates * widths.reduce((a, w) => a * (1 << w), 1);
-    if (rawSpace <= 16384 && masks.every((m, p) => m != null || (inputsSpec[p].compress?.ident === "none"))) {
-      let failure = null;
-      const walkRaw = (q, p, rawAcc) => {
-        if (failure) return;
-        if (p === widths.length) {
-          let cIdx = q;
-          for (let i = 0; i < widths.length; i++) {
-            const eff = compressRaw(rawAcc[i], widths[i], masks[i]);
-            cIdx = (cIdx << effWidths[i]) | eff;
-          }
-          const ent = byIdx.get(cIdx);
-          if (!ent) {
-            failure = `compressed index ${cIdx} missing from table`;
-            return;
-          }
-          failure = verifyRow(cIdx, q, rawAcc, ent);
-          return;
-        }
-        for (let r = 0; r < (1 << widths[p]); r++) {
-          rawAcc[p] = r;
-          walkRaw(q, p + 1, rawAcc);
-          if (failure) return;
-        }
-      };
-      for (let q = 0; q < numStates && !failure; q++) {
-        walkRaw(q, 0, new Array(widths.length));
+    if (expectedKind !== "CONT" && expectedKind !== "EXIT") return null;
+    if (expectedKind === "CONT" && (entry.next_q ?? 0) !== sim.nextQ) {
+      return `entry ${idx}: table next_q=${entry.next_q}, CFG produced ${sim.nextQ}`;
+    }
+    if (expectedKind === "EXIT" && (entry.exit ?? 0) !== sim.exitId) {
+      return `entry ${idx}: table exit=${entry.exit}, CFG produced exit ${sim.exitId}`;
+    }
+    const where = expectedKind === "EXIT" ? `entry ${idx}: exit` : `entry ${idx}:`;
+    const tblShifts = entry.shift || [];
+    for (let p = 0; p < widths.length; p++) {
+      if ((tblShifts[p] ?? 0) !== sim.shifts[p]) {
+        return `${where} port ${p} table shift=${tblShifts[p]}, CFG produced ${sim.shifts[p]}`;
       }
-      return failure;
+    }
+    for (let o = 0; o < dispatchTerm.outputs.length; o++) {
+      const wantLen = entry.emit_len?.[o] ?? 0;
+      const wantWord = entry.emit_word?.[o] ?? 0;
+      if (wantLen !== sim.emitLens[o] || wantWord !== sim.emitWords[o]) {
+        return `${where} out ${o} table emit=(${wantWord}, ${wantLen}b), CFG produced (${sim.emitWords[o]}, ${sim.emitLens[o]}b)`;
+      }
     }
     return null;
-  }
+  };
 
-  if (table.kind === "fsm_table") {
-    const wRaw = table.props.input_bits;
+  if (!hasCompress) {
     for (const row of table.entries) {
-      const sim = simulateKernelChunk({
-        kernel,
-        blockMap,
-        loopHeader: null,
-        slowLabel,
-        regName: null,
-        startQ: 0,
-        inputNames: [dispatchTerm.input],
-        inputBits: [row.index],
-        inputWidths: [wRaw],
-        outputNames: dispatchTerm.outputs,
-        exitLabelToId,
-        failLabel
-      });
-      const entry = row.value;
-      const expectedKind = entry.kind?.ident ?? entry.kind;
-      if (expectedKind === "NEED_MORE") continue;
-      if (sim.kind !== expectedKind) {
-        return `fsm entry ${row.index}: table kind=${expectedKind}, CFG produced ${sim.kind}`;
+      let rem = row.index;
+      const portBits = new Array(widths.length);
+      for (let p = widths.length - 1; p >= 0; p--) {
+        const w = widths[p];
+        portBits[p] = rem & ((1 << w) - 1);
+        rem >>>= w;
       }
-      if (expectedKind === "EXIT") {
-        if ((entry.exit ?? 0) !== sim.exitId) {
-          return `fsm entry ${row.index}: table exit=${entry.exit}, CFG produced ${sim.exitId}`;
-        }
-        if (((entry.shift || [])[0] ?? 0) !== sim.shifts[0]) {
-          return `fsm entry ${row.index}: shift mismatch`;
-        }
-      }
+      const err = verifyRow(row.index, rem, portBits, row.value);
+      if (err) return err;
     }
     return null;
   }
 
-  if (table.kind === "stack_table") {
-    const wStream = table.props.stream_bits;
-    const wStack = table.props.stack_bits ?? 0;
-    const stackEncoding = table.props.stack_encoding?.ident ?? table.props.stack_encoding ?? "bits";
-    const stackStride = stackEncoding === "depth_only" ? (wStack + 1) : ((1 << (wStack + 1)) - 1);
+  // Compressed table verification: exhaustively check every raw bit combination when feasible!
+  const byIdx = new Map(table.entries.map((r) => [r.index, r.value]));
+  const numStates = table.props.states || 1;
+  const rawSpace = numStates * widths.reduce((a, w) => a * (1 << w), 1);
+  const checkable = masks.every((m, p) => m != null || inputsSpec[p].compress?.ident === "none");
+  if (rawSpace > 16384 || !checkable) return null;
 
-    for (const row of table.entries) {
-      const stCode = row.index % stackStride;
-      const rem0 = Math.floor(row.index / stackStride);
-      const sBits = rem0 & ((1 << wStream) - 1);
-      const startQ = rem0 >>> wStream;
-
-      let depth = 0;
-      let topBits = 0;
-      if (stackEncoding === "depth_only") {
-        depth = stCode;
-        topBits = 0;
-      } else if (stCode > 0) {
-        let rem = stCode;
-        for (let d = 1; d <= wStack; d++) {
-          const count = 1 << d;
-          if (rem <= count) {
-            depth = d;
-            topBits = rem - 1;
-            break;
-          }
-          rem -= count;
-        }
+  const walkRaw = (q, p, rawAcc) => {
+    if (p === widths.length) {
+      let cIdx = q;
+      for (let i = 0; i < widths.length; i++) {
+        const eff = masks[i] == null ? rawAcc[i] : compressBitsWithMask(rawAcc[i], widths[i], masks[i]);
+        cIdx = (cIdx << effWidths[i]) | eff;
       }
-
-      const sim = simulateKernelChunk({
-        kernel,
-        blockMap,
-        loopHeader: dispatchBlock.label,
-        slowLabel,
-        regName: dispatchTerm.reg,
-        startQ,
-        inputNames: [dispatchTerm.input],
-        inputBits: [sBits],
-        inputWidths: [wStream],
-        outputNames: [dispatchTerm.output],
-        stackName: dispatchTerm.stack,
-        initStackBits: topBits,
-        initStackDepth: depth,
-        stackWindowTruncated: wStack > 0 && depth === wStack,
-        exitLabelToId,
-        failLabel
-      });
-
-      const entry = row.value;
-      const expectedKind = entry.kind?.ident ?? entry.kind;
-      if (expectedKind === "NEED_MORE") continue;
-      if (sim.kind !== expectedKind) {
-        return `stack entry ${row.index} (q=${startQ},s=${sBits},st=${stCode}): table kind=${expectedKind}, CFG produced ${sim.kind}`;
-      }
-      if (expectedKind === "CONT" || expectedKind === "EXIT") {
-        if ((entry.shift_stream ?? 0) !== sim.shifts[0]) {
-          return `stack entry ${row.index}: shift_stream=${entry.shift_stream}, CFG produced ${sim.shifts[0]}`;
-        }
-        if ((entry.pop_stack ?? 0) !== sim.popStack) {
-          return `stack entry ${row.index}: pop_stack=${entry.pop_stack}, CFG produced ${sim.popStack}`;
-        }
-        if ((entry.push_stack_len ?? 0) !== sim.pushStackLen || (entry.push_stack_word ?? 0) !== sim.pushStackWord) {
-          return `stack entry ${row.index}: push_stack=(${entry.push_stack_word},${entry.push_stack_len}b), CFG produced (${sim.pushStackWord},${sim.pushStackLen}b)`;
-        }
-        if ((entry.emit_len ?? 0) !== sim.emitLens[0] || (entry.emit_word ?? 0) !== sim.emitWords[0]) {
-          return `stack entry ${row.index}: emit=(${entry.emit_word},${entry.emit_len}b), CFG produced (${sim.emitWords[0]},${sim.emitLens[0]}b)`;
-        }
-        if (expectedKind === "CONT" && (entry.next_q ?? 0) !== sim.nextQ) {
-          return `stack entry ${row.index}: next_q=${entry.next_q}, CFG produced ${sim.nextQ}`;
-        }
-        if (expectedKind === "EXIT" && (entry.exit ?? 0) !== sim.exitId) {
-          return `stack entry ${row.index}: exit=${entry.exit}, CFG produced ${sim.exitId}`;
-        }
-      }
+      const ent = byIdx.get(cIdx);
+      return ent ? verifyRow(cIdx, q, rawAcc, ent) : `compressed index ${cIdx} missing from table`;
+    }
+    for (let r = 0; r < (1 << widths[p]); r++) {
+      rawAcc[p] = r;
+      const failure = walkRaw(q, p + 1, rawAcc);
+      if (failure) return failure;
     }
     return null;
+  };
+  for (let q = 0; q < numStates; q++) {
+    const failure = walkRaw(q, 0, new Array(widths.length));
+    if (failure) return failure;
   }
-
   return null;
 }
 
-function simulateKernelChunk({
-  kernel,
-  blockMap,
-  loopHeader,
-  slowLabel,
-  regName,
-  startQ,
-  inputNames,
-  inputBits,
-  inputWidths,
-  outputNames,
-  stackName = null,
-  initStackBits = 0,
-  initStackDepth = 0,
-  stackWindowTruncated = initStackDepth > 0,
-  exitLabelToId,
-  failLabel
-}) {
-  const inDqs = new Map();
-  const initialLens = new Map();
-  for (let p = 0; p < inputNames.length; p++) {
-    const dq = new BitDeque(p);
-    dq.pushBits(inputBits[p], inputWidths[p]);
-    inDqs.set(inputNames[p], dq);
-    initialLens.set(inputNames[p], inputWidths[p]);
-  }
-  const outDqs = new Map();
-  for (let o = 0; o < outputNames.length; o++) {
-    outDqs.set(outputNames[o], new BitDeque(100 + o));
-  }
-  const regs = new Map((kernel.regs || []).map((r) => [r.name, r.init]));
-  if (regName) regs.set(regName, startQ);
-  const stacks = new Map((kernel.stacks || []).map((s) => [s.name, new BitStack()]));
-  let totalPoppedFromInit = 0;
-  const pushedBits = [];
-  if (stackName && initStackDepth > 0) {
-    stacks.get(stackName).push(initStackBits, initStackDepth);
-  }
-
-  let curBlock = slowLabel;
-  let lastValid = null; // Snapshot at every clean return to `loopHeader`
-  const temps = new Map();
-
-  for (let stepBudget = 0; stepBudget < 256; stepBudget++) {
-    // Check if we landed directly on a known exit or fail block
-    if (exitLabelToId.has(curBlock)) {
-      const exitBlk = blockMap.get(curBlock);
-      const exitReadsReg = Boolean(
-        regName && exitBlk && exitBlk.term?.op === "switch_reg" && exitBlk.term.reg === regName
-      );
-      if (exitReadsReg && regs.get(regName) !== startQ) {
-        return lastValid || snapshotResult("NEED_MORE", {});
-      }
-      return snapshotResult("EXIT", { exitId: exitLabelToId.get(curBlock) });
-    }
-    if (curBlock === failLabel) {
-      return snapshotResult("FAIL", {});
-    }
-    if (loopHeader && curBlock === loopHeader) {
-      // Save progress after at least 1 loop iteration; keep stepping if more bits remain!
-      lastValid = snapshotResult("CONT", {});
-      curBlock = slowLabel;
-      continue;
-    }
-
-    const blk = blockMap.get(curBlock);
-    let jumped = false;
-    for (const s of blk.stmts) {
-      switch (s.op) {
-        case "peek_bits": {
-          const dq = inDqs.get(s.src);
-          if (s.offset + s.width > dq.length) {
-            // Ran out of bits in our finite window!
-            if (lastValid) return lastValid;
-            return snapshotResult("NEED_MORE", {});
-          }
-          temps.set(s.dst, dq.peekBitsAt(s.offset, s.width));
-          break;
-        }
-        case "shift_bits":
-        case "shift_tag": {
-          const dq = inDqs.get(s.src);
-          if (s.width > dq.length) {
-            if (lastValid) return lastValid;
-            return snapshotResult("NEED_MORE", {});
-          }
-          dq.shiftBits(s.width);
-          break;
-        }
-        case "push_bits":
-          outDqs.get(s.dst).pushBits(parseInt(s.bits, 2), s.width);
-          break;
-        case "unshift_bits":
-          outDqs.get(s.dst).unshiftBits(parseInt(s.bits, 2), s.width);
-          break;
-        case "set_reg":
-          regs.set(s.reg, s.value);
-          break;
-        case "stack_push": {
-          const val = parseInt(s.bits, 2);
-          stacks.get(s.stack).push(val, s.width);
-          if (s.stack === stackName) {
-            for (let b = 0; b < s.width; b++) pushedBits.push((val >>> b) & 1);
-          }
-          break;
-        }
-        case "stack_pop": {
-          const st = stacks.get(s.stack);
-          if (st.length < s.width) {
-            if (s.stack === stackName && stackWindowTruncated && totalPoppedFromInit >= initStackDepth) {
-              return lastValid || snapshotResult("NEED_MORE", {});
-            }
-            curBlock = s.onEmpty;
-            jumped = true;
-          } else {
-            temps.set(s.dst, st.pop(s.width));
-            if (s.stack === stackName) {
-              for (let b = 0; b < s.width; b++) {
-                if (pushedBits.length > 0) pushedBits.pop();
-                else totalPoppedFromInit++;
-              }
-            }
-          }
-          break;
-        }
-        case "stack_clear":
-          stacks.get(s.stack).clear();
-          if (s.stack === stackName) pushedBits.length = 0;
-          break;
-        case "drain_guard":
-          // Unit drain in a finite lookahead window requires no extra bits for `unit`
-          break;
-        case "yield":
-          break;
-        default:
-          if (lastValid) return lastValid;
-          return snapshotResult("NEED_MORE", {});
-      }
-      if (jumped) break;
-    }
-    if (jumped) continue;
-
-    const t = blk.term;
-    if (t.op === "goto") {
-      curBlock = t.target;
-    } else if (t.op === "fail") {
-      return snapshotResult("FAIL", {});
-    } else if (t.op === "switch_bits") {
-      const val = temps.get(t.src);
-      let next = t.defaultTarget;
-      for (const c of t.cases) {
-        if (parseInt(c.bits, 2) === val) { next = c.target; break; }
-      }
-      curBlock = next;
-    } else if (t.op === "switch_reg") {
-      const val = regs.get(t.reg);
-      const found = t.cases.find((c) => c.value === val);
-      curBlock = found ? found.target : failLabel;
-    } else {
-      if (lastValid) return lastValid;
-      return snapshotResult("NEED_MORE", {});
-    }
-  }
-  return lastValid || snapshotResult("NEED_MORE", {});
-
-  function snapshotResult(kind, extra) {
-    const shifts = inputNames.map((n) => initialLens.get(n) - inDqs.get(n).length);
-    const emitLens = outputNames.map((n) => outDqs.get(n).length);
-    const emitWords = outputNames.map((n) => {
-      const dq = outDqs.get(n);
-      return dq.length > 0 ? dq.peekBits(dq.length) : 0;
+function verifyFsmTable(table, dispatchTerm, cfg) {
+  for (const row of table.entries) {
+    const sim = simulateKernelReferenceCFG({
+      ...cfg,
+      loopHeader: null,
+      regName: null,
+      startQ: 0,
+      inputNames: [dispatchTerm.input],
+      inputBits: [row.index],
+      inputWidths: [table.props.input_bits],
+      outputNames: dispatchTerm.outputs
     });
-    let pushStackWord = 0;
-    for (let i = 0; i < pushedBits.length; i++) {
-      if (pushedBits[i]) pushStackWord |= (1 << i);
+    const entry = row.value;
+    const expectedKind = entry.kind?.ident ?? entry.kind;
+    if (expectedKind === "NEED_MORE") continue;
+    if (sim.kind !== expectedKind) {
+      return `fsm entry ${row.index}: table kind=${expectedKind}, CFG produced ${sim.kind}`;
     }
-    return {
-      kind,
-      nextQ: regName ? regs.get(regName) : 0,
-      shifts,
-      emitWords,
-      emitLens,
-      popStack: totalPoppedFromInit,
-      pushStackWord: pushStackWord >>> 0,
-      pushStackLen: pushedBits.length,
-      ...extra
-    };
+    if (expectedKind === "EXIT") {
+      if ((entry.exit ?? 0) !== sim.exitId) {
+        return `fsm entry ${row.index}: table exit=${entry.exit}, CFG produced ${sim.exitId}`;
+      }
+      if (((entry.shift || [])[0] ?? 0) !== sim.shifts[0]) {
+        return `fsm entry ${row.index}: shift mismatch`;
+      }
+    }
   }
+  return null;
+}
+
+function verifyStackTable(table, dispatchTerm, cfg) {
+  const wStream = table.props.stream_bits;
+  const wStack = table.props.stack_bits ?? 0;
+  const stackEncoding = table.props.stack_encoding?.ident ?? table.props.stack_encoding ?? "bits";
+  const depthOnly = stackEncoding === "depth_only";
+  const stackStride = depthOnly ? (wStack + 1) : ((1 << (wStack + 1)) - 1);
+
+  for (const row of table.entries) {
+    const stCode = row.index % stackStride;
+    const rem0 = Math.floor(row.index / stackStride);
+    const sBits = rem0 & ((1 << wStream) - 1);
+    const startQ = rem0 >>> wStream;
+    const { depth, topBits } = depthOnly ? { depth: stCode, topBits: 0 } : decodeStackCode(stCode, wStack);
+
+    const sim = simulateKernelReferenceCFG({
+      ...cfg,
+      startQ,
+      inputNames: [dispatchTerm.input],
+      inputBits: [sBits],
+      inputWidths: [wStream],
+      outputNames: [dispatchTerm.output],
+      stackName: dispatchTerm.stack,
+      initStackBits: topBits,
+      initStackDepth: depth,
+      stackWindowTruncated: wStack > 0 && depth === wStack
+    });
+
+    const entry = row.value;
+    const expectedKind = entry.kind?.ident ?? entry.kind;
+    if (expectedKind === "NEED_MORE") continue;
+    if (sim.kind !== expectedKind) {
+      return `stack entry ${row.index} (q=${startQ},s=${sBits},st=${stCode}): table kind=${expectedKind}, CFG produced ${sim.kind}`;
+    }
+    if (expectedKind !== "CONT" && expectedKind !== "EXIT") continue;
+    if ((entry.shift_stream ?? 0) !== sim.shifts[0]) {
+      return `stack entry ${row.index}: shift_stream=${entry.shift_stream}, CFG produced ${sim.shifts[0]}`;
+    }
+    if ((entry.pop_stack ?? 0) !== sim.popStack) {
+      return `stack entry ${row.index}: pop_stack=${entry.pop_stack}, CFG produced ${sim.popStack}`;
+    }
+    if ((entry.push_stack_len ?? 0) !== sim.pushStackLen || (entry.push_stack_word ?? 0) !== sim.pushStackWord) {
+      return `stack entry ${row.index}: push_stack=(${entry.push_stack_word},${entry.push_stack_len}b), CFG produced (${sim.pushStackWord},${sim.pushStackLen}b)`;
+    }
+    if ((entry.emit_len ?? 0) !== sim.emitLens[0] || (entry.emit_word ?? 0) !== sim.emitWords[0]) {
+      return `stack entry ${row.index}: emit=(${entry.emit_word},${entry.emit_len}b), CFG produced (${sim.emitWords[0]},${sim.emitLens[0]}b)`;
+    }
+    if (expectedKind === "CONT" && (entry.next_q ?? 0) !== sim.nextQ) {
+      return `stack entry ${row.index}: next_q=${entry.next_q}, CFG produced ${sim.nextQ}`;
+    }
+    if (expectedKind === "EXIT" && (entry.exit ?? 0) !== sim.exitId) {
+      return `stack entry ${row.index}: exit=${entry.exit}, CFG produced ${sim.exitId}`;
+    }
+  }
+  return null;
 }

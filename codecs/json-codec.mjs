@@ -1,18 +1,12 @@
-import { Value, isProduct, isVariant } from "../Value.mjs";
+import { Value, composePattern, isProduct, isVariant } from "../Value.mjs";
 import { patternFromFilter } from "./runtime/codec-sdk.mjs";
 import { STRING_PATTERN_PROPERTY_LIST, textToStringValue, stringValueToText } from "./string-codec.mjs";
+import { UNIT, requireProduct } from "./runtime/unicode-string.mjs";
 import { FLOAT64_PATTERN, encodeNumberToValue, decodeValueToNumber } from "./ieee.mjs";
 
-const UNIT = Value.product({});
+const LITERALS = { null: null, true: true, false: false };
 const BOOL_PATTERN = patternFromFilter("?< {} false, {} true >");
 const NULL_PATTERN = patternFromFilter("?< {} null >");
-
-function requireProduct(value, where) {
-  if (!isProduct(value)) {
-    throw new Error(`${where}: expected Product`);
-  }
-  return value.product;
-}
 
 function fromJsonValue(value) {
   if (value === null) {
@@ -30,40 +24,14 @@ function fromJsonValue(value) {
   if (typeof value === "string") {
     return textToStringValue(value);
   }
-  if (Array.isArray(value)) {
-    return Value.product(
-      value.reduce((product, item, index) => {
-        product[String(index)] = fromJsonValue(item);
-        return product;
-      }, {})
-    );
-  }
-  if (value && typeof value === "object") {
-    return Value.product(
-      Object.keys(value).reduce((product, key) => {
-        product[key] = fromJsonValue(value[key]);
-        return product;
-      }, {})
-    );
+  if (typeof value === "object") {
+    const product = {};
+    for (const [key, item] of Object.entries(value)) {
+      product[key] = fromJsonValue(item);
+    }
+    return Value.product(product);
   }
   throw new Error(`Unsupported JSON value: ${value}`);
-}
-
-function composePattern(kind, entries) {
-  const result = [[kind, []]];
-
-  for (const [label, childPattern] of entries) {
-    const offset = result.length;
-    result[0][1].push([label, offset]);
-    for (const [childKind, childEdges] of childPattern) {
-      result.push([
-        childKind,
-        childEdges.map(([edgeLabel, target]) => [edgeLabel, target + offset])
-      ]);
-    }
-  }
-
-  return result;
 }
 
 function patternFromJsonValue(value) {
@@ -90,17 +58,9 @@ function patternFromJsonValue(value) {
 
 function toJsonValue(value) {
   if (isVariant(value)) {
-    if (value.tag === "null") {
-      requireProduct(value.value, "json.null");
-      return null;
-    }
-    if (value.tag === "true") {
-      requireProduct(value.value, "json.true");
-      return true;
-    }
-    if (value.tag === "false") {
-      requireProduct(value.value, "json.false");
-      return false;
+    if (Object.hasOwn(LITERALS, value.tag)) {
+      requireProduct(value.value, `json.${value.tag}`);
+      return LITERALS[value.tag];
     }
     return stringValueToText(value);
   }

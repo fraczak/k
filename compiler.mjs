@@ -5,6 +5,7 @@ import codes from "./codes.mjs";
 import { augment } from "./augmentation.mjs";
 import { assignCanonicalNames } from "./export.mjs";
 import { convergeScc, relDefToString } from "./convergence.mjs";
+import { libraryHash, libraryRels, parseUseSpecs } from "./libraries.mjs";
 
 function compileTypes(representatives, rels, options = {}) {
   // INPUT: 
@@ -20,8 +21,7 @@ function compileTypes(representatives, rels, options = {}) {
   const relAlias = {};
   if (options.libraries) {
     for (const lib of options.libraries) {
-      const lr = lib.rels || lib.defs?.rels || {};
-      for (const k of Object.keys(lr)) {
+      for (const k of Object.keys(libraryRels(lib))) {
         if (k.startsWith("@")) {
           relAlias[k] = k;
         }
@@ -34,21 +34,12 @@ function compileTypes(representatives, rels, options = {}) {
         }
       }
     } else {
-      const useSpecs = [...(options.useSpecs || options.use || [])];
-      for (const spec of useSpecs) {
-        const parts = spec.trim().split(/[\s,]+/);
-        for (const item of parts) {
-          if (!item) continue;
-          const [rawLib, rawLocal] = item.includes(":") ? item.split(":", 2) : [item, item];
-          if (/\[.*\]$/.test(rawLib.trim()) || /\[.*\]$/.test(rawLocal.trim())) continue;
-          const libName = rawLib.replace(/\[.*\]$/, "").trim();
-          const localName = rawLocal.replace(/\[.*\]$/, "").trim();
-          if (!rels[localName]?._library) continue;
-          for (const lib of options.libraries) {
-            const relHash = lib.relAlias?.[libName] || (libName.startsWith("@") ? libName : null);
-            if (relHash) {
-              relAlias[localName] = relHash;
-            }
+      for (const { libraryName, localName, isPattern } of parseUseSpecs(options.useSpecs || options.use || [])) {
+        if (isPattern || !rels[localName]?._library) continue;
+        for (const lib of options.libraries) {
+          const relHash = libraryHash(lib.relAlias, libraryName);
+          if (relHash) {
+            relAlias[localName] = relHash;
           }
         }
       }

@@ -1,7 +1,8 @@
 import assert from "assert";
 import { Value, edgeSubpattern, composePattern, withPattern, isProduct, isVariant, setOwnField } from "./Value.mjs"
 import { exportPatternGraph, intersectPropertyListPatterns } from "./codecs/runtime/codec.mjs";
-import { patternToPropertyList } from "./codecs/runtime/pattern-json.mjs";
+import { isClosedPlist, patternToPropertyList } from "./codecs/runtime/pattern-json.mjs";
+import { childExps, positionSuffix } from "./expressions.mjs";
 import { jsIntrinsicFunctions } from "./intrinsics.mjs";
 
 const builtin = jsIntrinsicFunctions;
@@ -18,13 +19,9 @@ function staticPattern(typePatternGraph, exp, index) {
   return exportedPattern(typePatternGraph, exp.patterns[index]);
 }
 
-function outputPattern(typePatternGraph, exp) {
-  return staticPattern(typePatternGraph, exp, 1);
-}
-
 function isSingletonPattern(pattern) {
   if (singletonCheckCache.has(pattern)) return singletonCheckCache.get(pattern);
-  const result = pattern.every(([kind]) => kind === "closed-product" || kind === "closed-union");
+  const result = isClosedPlist(pattern);
   singletonCheckCache.set(pattern, result);
   return result;
 }
@@ -90,150 +87,131 @@ function exportedPattern(typePatternGraph, patternId) {
   return graphCache.get(patternId);
 }
 
-function expLocation(exp) {
-  return exp.start ? ` (lines ${exp.start.line}:${exp.start.column}...${exp.end?.line}:${exp.end?.column})` : "";
-}
-
-function patternPreview(pattern) {
-  return JSON.stringify(pattern);
-}
-
-function constrainInput(value, typePatternGraph, exp) {
-  const constraint = staticPattern(typePatternGraph, exp, 0);
-  return constrainWithPattern(value, constraint, exp);
+function envelopeError(exp, subject, side, pattern, label, envelope) {
+  return new TypeError(
+    `Type Error in '${exp.op}'${positionSuffix(exp)}\n` +
+    ` - ${subject} envelope does not intersect expression ${side} pattern.\n` +
+    ` - ${side} pattern: ${JSON.stringify(pattern)}\n` +
+    ` - ${label} envelope: ${JSON.stringify(envelope)}`
+  );
 }
 
 function constrainWithPattern(value, constraint, exp) {
   if (!constraint) return value;
   const pattern = intersectPatterns(constraint, value.pattern);
-  if (!pattern) {
-    throw new TypeError(
-      `Type Error in '${exp.op}'${expLocation(exp)}\n` +
-      ` - Value envelope does not intersect expression input pattern.\n` +
-      ` - input pattern: ${patternPreview(constraint)}\n` +
-      ` - value envelope: ${patternPreview(value.pattern)}`
-    );
-  }
+  if (!pattern) throw envelopeError(exp, "Value", "input", constraint, "value", value.pattern);
   return withPattern(value, pattern);
 }
 
-function projectionPattern(staticOutputPattern, valuePattern, label, exp) {
-  const dynamicOutputPattern = edgeSubpattern(valuePattern, label);
+function constrainOutput(staticOutputPattern, dynamicOutputPattern, exp, subject, label) {
   const pattern = intersectPatterns(staticOutputPattern, dynamicOutputPattern);
   if (!pattern && staticOutputPattern && dynamicOutputPattern) {
-    throw new TypeError(
-      `Type Error in '${exp.op}'${expLocation(exp)}\n` +
-      ` - Projected value envelope does not intersect expression output pattern.\n` +
-      ` - output pattern: ${patternPreview(staticOutputPattern)}\n` +
-      ` - projected envelope: ${patternPreview(dynamicOutputPattern)}`
-    );
+    throw envelopeError(exp, subject, "output", staticOutputPattern, label, dynamicOutputPattern);
   }
   return pattern;
 }
 
-function compiledExp(findCode, exp, typePatternGraph) {
-  const cached = exp._compiledRun;
-  if (cached?.findCode === findCode && cached?.typePatternGraph === typePatternGraph && cached?.defs === run.defs) {
+function projectionPattern(staticOutputPattern, valuePattern, label, exp) {
+  return constrainOutput(staticOutputPattern, edgeSubpattern(valuePattern, label), exp, "Projected value", "projected");
+}
+
+// Compiles once for each `key`. The function can be used before `compile` returns, as recursion needs.
+function compileOnce(owner, slot, key, compile) {
+  const cached = owner[slot];
+  if (cached && Object.keys(key).every((name) => cached[name] === key[name])) {
     return cached.fn;
   }
 
   const compiled = {
-    findCode,
-    typePatternGraph,
-    defs: run.defs,
+    ...key,
     target: null,
     fn(value) {
       return compiled.target(value);
     }
   };
-  exp._compiledRun = compiled;
+  owner[slot] = compiled;
+  compiled.target = compile();
+  return compiled.fn;
+}
 
-  const inputPattern = staticPattern(typePatternGraph, exp, 0);
-  const staticOutputPattern = outputPattern(typePatternGraph, exp);
-  const constrain = (value) => {
-    if (value === undefined) return undefined;
-    return constrainWithPattern(value, inputPattern, exp);
+// Applies the functions one after the other, up to the first undefined result.
+function sequence(parts) {
+  return (value) => {
+    for (let i = 0, len = parts.length; i < len; i++) {
+      value = parts[i](value);
+      if (value === undefined) return undefined;
+    }
+    return value;
   };
-  const defined = (value) => value;
+}
 
-  let fn;
+function firstDefined(parts) {
+  return (value) => {
+    if (value === undefined) return undefined;
+    for (let i = 0, len = parts.length; i < len; i++) {
+      const result = parts[i](value);
+      if (result !== undefined) return result;
+    }
+    return undefined;
+  };
+}
+
+function ifDefined(fn) {
+  return (value) => value === undefined ? undefined : fn(value);
+}
+
+function unknownRef(name) {
+  return () => {
+    throw(`Unknown ref: '${name}'`);
+  };
+}
+
+function compiledExp(findCode, exp, typePatternGraph) {
+  return compileOnce(exp, "_compiledRun", { findCode, typePatternGraph, defs: run.defs }, () =>
+    compileExp(findCode, exp, typePatternGraph));
+}
+
+function compileExp(findCode, exp, typePatternGraph) {
+  const inputPattern = staticPattern(typePatternGraph, exp, 0);
+  const staticOutputPattern = staticPattern(typePatternGraph, exp, 1);
+  const constrain = ifDefined((value) => constrainWithPattern(value, inputPattern, exp));
+  const compileParts = (parts) => parts.map((part) => compiledExp(findCode, part, typePatternGraph));
+
   switch (exp.op) {
     case "code":
-      fn = (value) => {
+      return (value) => {
         value = constrain(value);
         if (value === undefined) return undefined;
         return verify(findCode, exp.code, value) ? value : undefined;
       };
-      break;
     case "identity":
-      fn = defined;
-      break;
+      return (value) => value;
     case "filter":
-      fn = constrain;
-      break;
-    case "ref":
-      {
-        const defn = run.defs.rels[exp.ref];
-        if (defn != undefined) {
-          const refFn = compiledRel(findCode, defn, exp.ref);
-          fn = (value) => {
-            return value === undefined ? undefined : refFn(value);
-          };
-        } else {
-          const builtin_func = builtin[exp.ref];
-          if (builtin_func != null) {
-            fn = (value) => {
-              value = constrain(value);
-              return value === undefined ? undefined : builtin_func(value);
-            };
-          } else {
-            fn = () => {
-              throw(`Unknown ref: '${exp.ref}'`);
-            };
-          }
-        }
-      }
-      break;
+      return constrain;
+    case "ref": {
+      const defn = run.defs.rels[exp.ref];
+      if (defn != undefined) return ifDefined(compiledRel(findCode, defn, exp.ref));
+      const intrinsic = builtin[exp.ref];
+      return intrinsic ? sequence([constrain, intrinsic]) : unknownRef(exp.ref);
+    }
     case "dot":
-      fn = (value) => {
+      return (value) => {
         if (!isProduct(value) || !Object.hasOwn(value.product, exp.dot)) return undefined;
         return withPattern(value.product[exp.dot], projectionPattern(staticOutputPattern, value.pattern, exp.dot, exp));
       };
-      break;
     case "div":
-      fn = (value) => {
+      return (value) => {
         if (value === undefined || value.tag !== exp.div) return undefined;
         return withPattern(value.value, projectionPattern(staticOutputPattern, value.pattern, exp.div, exp));
       };
-      break;
-    case "comp": {
-      const parts = exp.comp.map((part) => compiledExp(findCode, part, typePatternGraph));
-      fn = (value) => {
-        value = constrain(value);
-        for (let i = 0, len = parts.length; i < len; i++) {
-          value = parts[i](value);
-          if (value === undefined) return undefined;
-        }
-        return value;
-      };
-      break;
-    }
-    case "union": {
-      const parts = exp.union.map((part) => compiledExp(findCode, part, typePatternGraph));
-      fn = (value) => {
-        if (value === undefined) return undefined;
-        for (let i = 0, len = parts.length; i < len; i++) {
-          const result = parts[i](value);
-          if (result !== undefined) return result;
-        }
-        return undefined;
-      };
-      break;
-    }
+    case "comp":
+      return sequence([constrain, ...compileParts(exp.comp)]);
+    case "union":
+      return firstDefined(compileParts(exp.union));
     case "product": {
       const labels = exp.product.map(({ label }) => label);
-      const fieldFns = exp.product.map(({ exp: e }) => compiledExp(findCode, e, typePatternGraph));
-      fn = (value) => {
+      const fieldFns = compileParts(childExps(exp));
+      return (value) => {
         if (value === undefined) return undefined;
         const result = {};
         const patternEntries = [];
@@ -245,70 +223,41 @@ function compiledExp(findCode, exp, typePatternGraph) {
           patternEntries.push([label, r.pattern]);
         }
         const dynamicOutputPattern = composePattern("closed-product", patternEntries);
-        const pattern = staticOutputPattern && dynamicOutputPattern
-          ? intersectPatterns(staticOutputPattern, dynamicOutputPattern)
-          : staticOutputPattern || dynamicOutputPattern;
-        if (!pattern && staticOutputPattern && dynamicOutputPattern) {
-          throw new TypeError(
-            `Type Error in '${exp.op}'${expLocation(exp)}\n` +
-            ` - Product value envelope does not intersect expression output pattern.\n` +
-            ` - output pattern: ${patternPreview(staticOutputPattern)}\n` +
-            ` - product envelope: ${patternPreview(dynamicOutputPattern)}`
-          );
-        }
-        return Value.product(result, pattern);
+        return Value.product(
+          result,
+          constrainOutput(staticOutputPattern, dynamicOutputPattern, exp, "Product value", "product")
+        );
       };
-      break;
     }
     case "vid":
-      fn = (value) => {
-        if (value === undefined) return undefined;
-        return Value.variant(exp.vid, value, composePattern("open-union", [[exp.vid, value.pattern]]));
-      };
-      break;
+      return ifDefined((value) =>
+        Value.variant(exp.vid, value, composePattern("open-union", [[exp.vid, value.pattern]])));
     default:
       assert(false,`Unknown operation: '${exp.op}'`);
   }
-
-  compiled.target = fn;
-  return compiled.fn;
 }
 
 function compiledRel(findCode, relDef, name = "<anonymous>") {
-  const cached = relDef._compiledRunRel;
-  if (cached?.findCode === findCode && cached?.defs === run.defs) {
-    return cached.fn;
-  }
+  return compileOnce(relDef, "_compiledRunRel", { findCode, defs: run.defs }, () => {
+    const exp = relDef.def;
+    const typePatternGraph = relDef.typePatternGraph || null;
+    const inputPattern = staticPattern(typePatternGraph, exp, 0);
+    const staticOutputPattern = staticPattern(typePatternGraph, exp, 1);
+    const bodyFn = compiledExp(findCode, exp, typePatternGraph);
 
-  const compiled = {
-    findCode,
-    defs: run.defs,
-    target: null,
-    fn(value) {
-      return compiled.target(value);
-    }
-  };
-  relDef._compiledRunRel = compiled;
-
-  const exp = relDef.def;
-  const typePatternGraph = relDef.typePatternGraph || null;
-  const inputPattern = staticPattern(typePatternGraph, exp, 0);
-  const staticOutputPattern = outputPattern(typePatternGraph, exp);
-  const bodyFn = compiledExp(findCode, exp, typePatternGraph);
-
-  compiled.target = (value) => {
-    if (value === undefined) return undefined;
-    value = constrainWithPattern(value, inputPattern, exp);
-    const result = bodyFn(value);
-    if (result === undefined) return undefined;
-    try {
-      return constrainWithPattern(result, staticOutputPattern, exp);
-    } catch (error) {
-      error.message = `Type Error in output of '${name}'\n - ${error.message}`;
-      throw error;
-    }
-  };
-  return compiled.fn;
+    return (value) => {
+      if (value === undefined) return undefined;
+      value = constrainWithPattern(value, inputPattern, exp);
+      const result = bodyFn(value);
+      if (result === undefined) return undefined;
+      try {
+        return constrainWithPattern(result, staticOutputPattern, exp);
+      } catch (error) {
+        error.message = `Type Error in output of '${name}'\n - ${error.message}`;
+        throw error;
+      }
+    };
+  });
 }
 
 function assertConvergedRel(rel, name) {
@@ -320,93 +269,47 @@ function assertConvergedRel(rel, name) {
 
 function compiledConvergedExp(findCode, exp, typePatternGraph, options = {}) {
   const requireConverged = options.requireConverged === true;
-  const cached = exp._compiledConvergedRun;
-  if (
-    cached?.findCode === findCode &&
-    cached?.typePatternGraph === typePatternGraph &&
-    cached?.defs === run_converged.defs &&
-    cached?.requireConverged === requireConverged
-  ) {
-    return cached.fn;
-  }
+  const key = { findCode, typePatternGraph, defs: run_converged.defs, requireConverged };
+  return compileOnce(exp, "_compiledConvergedRun", key, () =>
+    compileConvergedExp(findCode, exp, typePatternGraph, options));
+}
 
-  const compiled = {
-    findCode,
-    typePatternGraph,
-    defs: run_converged.defs,
-    requireConverged,
-    target: null,
-    fn(value) {
-      return compiled.target(value);
-    }
-  };
-  exp._compiledConvergedRun = compiled;
+function compileConvergedExp(findCode, exp, typePatternGraph, options) {
+  const compileParts = (parts) =>
+    parts.map((part) => compiledConvergedExp(findCode, part, typePatternGraph, options));
 
-  let fn;
   switch (exp.op) {
     case "code":
     case "filter":
     case "identity":
-      fn = (value) => value;
-      break;
-    case "ref":
-      {
-        const defn = run_converged.defs?.rels?.[exp.ref];
-        if (defn != undefined) {
-          if (requireConverged) assertConvergedRel(defn, exp.ref);
-          const refFn = compiledConvergedExp(findCode, defn.def, defn.typePatternGraph, options);
-          fn = (value) => value === undefined ? undefined : refFn(value);
-        } else {
-          const builtin_func = builtin[exp.ref];
-          if (builtin_func != null) {
-            fn = (value) => value === undefined ? undefined : builtin_func(value);
-          } else {
-            fn = () => {
-              throw(`Unknown ref: '${exp.ref}'`);
-            };
-          }
-        }
+      return (value) => value;
+    case "ref": {
+      const defn = run_converged.defs?.rels?.[exp.ref];
+      if (defn == undefined) {
+        const intrinsic = builtin[exp.ref];
+        return intrinsic ? ifDefined(intrinsic) : unknownRef(exp.ref);
       }
-      break;
+      if (options.requireConverged === true) assertConvergedRel(defn, exp.ref);
+      return ifDefined(compiledConvergedExp(findCode, defn.def, defn.typePatternGraph, options));
+    }
     case "dot":
-      fn = (value) => {
+      return (value) => {
         if (value === undefined || !isProduct(value)) return undefined;
         return Object.hasOwn(value.product, exp.dot) ? value.product[exp.dot] : undefined;
       };
-      break;
     case "div":
-      fn = (value) => {
+      return (value) => {
         if (value === undefined || !isVariant(value) || value.tag !== exp.div) return undefined;
         return value.value;
       };
-      break;
-    case "comp": {
-      const parts = exp.comp.map((part) => compiledConvergedExp(findCode, part, typePatternGraph, options));
-      fn = (value) => {
-        for (let i = 0, len = parts.length; i < len; i++) {
-          value = parts[i](value);
-          if (value === undefined) return undefined;
-        }
-        return value;
-      };
-      break;
-    }
-    case "union": {
-      const parts = exp.union.map((part) => compiledConvergedExp(findCode, part, typePatternGraph, options));
-      fn = (value) => {
-        if (value === undefined) return undefined;
-        for (let i = 0, len = parts.length; i < len; i++) {
-          const result = parts[i](value);
-          if (result !== undefined) return result;
-        }
-        return undefined;
-      };
-      break;
-    }
+    case "comp":
+      return sequence(compileParts(exp.comp));
+    case "union":
+      return firstDefined(compileParts(exp.union));
     case "product": {
       const labels = exp.product.map(({ label }) => label);
-      const fieldFns = exp.product.map(({ exp: e }) => compiledConvergedExp(findCode, e, typePatternGraph, options));
-      fn = (value) => {
+      const fieldFns = compileParts(childExps(exp));
+      return (value) => {
         if (value === undefined) return undefined;
         const result = {};
         for (let i = 0, len = labels.length; i < len; i++) {
@@ -416,17 +319,12 @@ function compiledConvergedExp(findCode, exp, typePatternGraph, options = {}) {
         }
         return Value.product(result);
       };
-      break;
     }
     case "vid":
-      fn = (value) => value === undefined ? undefined : Value.variant(exp.vid, value);
-      break;
+      return ifDefined((value) => Value.variant(exp.vid, value));
     default:
       assert(false,`Unknown operation: '${exp.op}'`);
   }
-
-  compiled.target = fn;
-  return compiled.fn;
 }
 
 function verify(findCode, code, value) {
@@ -467,7 +365,7 @@ function run_converged(findCode, exp, value, typePatternGraph, options = {}) {
   const graph = typePatternGraph || null;
   const result = compiledConvergedExp(findCode, exp, graph, options)(value);
   if (result === undefined) return undefined;
-  return withPattern(result, outputPattern(graph, exp));
+  return withPattern(result, staticPattern(graph, exp, 1));
 }
 
 run.builtin = builtin;
@@ -477,4 +375,4 @@ run_converged.defs = null;
 const run_coverged = run_converged;
 
 export default run;
-export { run, run_rel, run_converged, run_coverged, constrainWithPattern, intersectPatterns, projectionPattern, verify };
+export { run, run_rel, run_converged, run_coverged, assertConvergedRel, constrainWithPattern, intersectPatterns, projectionPattern, verify };

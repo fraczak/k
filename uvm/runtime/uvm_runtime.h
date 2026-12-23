@@ -233,15 +233,30 @@ typedef struct {
   int32_t slot_hi;
 } USpecFrame;
 
-typedef struct UVMWireInstance {
-  /* Reusable chunked memory arena (persists across warm invocations) */
-  UChunk *chunks;
-  UChunk *cur_chunk;
-  UFreeSlot *pools[UVM_NUM_POOLS];
+typedef struct {
+  int32_t sid;
+  int32_t edge_idx;
+  uint32_t prev_active;
+  uint32_t start_bit;
+  uint8_t record_split;
+  uint8_t parent_split;
+} UScanFrame;
 
-  /* Scratch arena for per-run buffers (input/output/stacks) */
-  UChunk *scratch_chunks;
-  UChunk *cur_scratch;
+typedef struct {
+  UVal val;
+  int32_t sid;
+  uint8_t drop_on_pop;
+} UEmitItem;
+
+/* Chunked storage that keeps its chunks between runs; `cur` is the one to allocate from */
+typedef struct {
+  UChunk *chunks;
+  UChunk *cur;
+} UArena;
+
+typedef struct UVMWireInstance {
+  UArena heap;    /* objects and auxiliary stacks */
+  UArena scratch; /* per-run buffers (input/output/stacks) */
 
   /* Input & output wire buffers */
   uint8_t *input;
@@ -251,16 +266,11 @@ typedef struct UVMWireInstance {
   uint8_t *output;
   uint32_t output_bytes;
 
-#ifdef UVM_WIRE_PROVIDERS
-  UVMWireProviderStats provider_stats;
-  int provider_fault;
-  int provider_active;
-#ifndef __wasm__
+#if defined(UVM_WIRE_PROVIDERS) && !defined(__wasm__)
   UVMWireDispatch provider_dispatch;
   void *provider_context;
   void (*provider_context_free)(void *);
   int instance_running;
-#endif
 #endif
 
 #ifdef UVM_LIVE_VALUES
@@ -294,14 +304,20 @@ typedef struct UVMWireInstance {
   USplitEntry *split_cache;
   uint32_t split_epoch;
 
+  size_t   arena_reserved_bytes;
+  size_t   arena_max_bytes;
+
+  /* uvm_reset_arenas clears everything from here to the counters */
+  UFreeSlot *pools[UVM_NUM_POOLS];
+
   /* Reusable iterative auxiliary stacks */
   UVal *drop_stack;
   uint32_t drop_cap;
-  void *scan_stack;
+  UScanFrame *scan_stack;
   uint32_t scan_cap;
   uint32_t *active_bit;
   uint32_t active_cap;
-  void *emit_stack;
+  UEmitItem *emit_stack;
   uint32_t emit_cap;
 
   /* Continuation & value stacks for CONT_STACK procedures */
@@ -314,17 +330,20 @@ typedef struct UVMWireInstance {
   USpecFrame *spec_stack;
   uint32_t spec_cap;
   uint32_t spec_top;
+  int32_t  live_rc_objects;
 
-  /* Diagnostic & verification counters */
+  /* Diagnostic & verification counters, cleared before each run */
   uint32_t stat_heap_allocs;
   uint32_t stat_heap_reuses;
   uint32_t stat_packed_allocs;
   uint32_t stat_split_hits;
   uint32_t stat_cont_pushes;
   uint32_t stat_kernel_calls;
-  int32_t  live_rc_objects;
-  size_t   arena_reserved_bytes;
-  size_t   arena_max_bytes;
+#ifdef UVM_WIRE_PROVIDERS
+  UVMWireProviderStats provider_stats;
+  int provider_fault;
+  int provider_active;
+#endif
 } UVMRuntime;
 
 #ifdef UVM_LIVE_VALUES
@@ -341,7 +360,6 @@ static UChunk *uvm_raw_alloc_chunk(UVMRuntime *rt, size_t min_cap) {
   size_t cap = min_cap > 65536u ? ((min_cap + 4095u) & ~(size_t)4095u) : 65536u;
   size_t total = sizeof(UChunk) + 16u + cap;
 #ifdef __wasm__
-  (void)rt;
   extern unsigned char __heap_base;
   static uintptr_t wasm_top = 0;
   if (!wasm_top) wasm_top = ((uintptr_t)&__heap_base + 15u) & ~(uintptr_t)15u;
@@ -356,23 +374,17 @@ static UChunk *uvm_raw_alloc_chunk(UVMRuntime *rt, size_t min_cap) {
   }
   UChunk *ch = (UChunk *)wasm_top;
   wasm_top = end;
-  rt->arena_reserved_bytes += total;
 #else
-  if (rt->arena_max_bytes && (rt->arena_reserved_bytes > rt->arena_max_bytes || total > rt->arena_max_bytes - rt->arena_reserved_bytes)) {
-#ifdef UVM_LIVE_VALUES
-    if (rt->live_active) longjmp(rt->live_allocation_failure, 1);
-#endif
-    uvm_trap("arena byte limit exceeded");
-  }
-  UChunk *ch = (UChunk *)malloc(total);
+  int allowed = !rt->arena_max_bytes || (rt->arena_reserved_bytes <= rt->arena_max_bytes && total <= rt->arena_max_bytes - rt->arena_reserved_bytes);
+  UChunk *ch = allowed ? (UChunk *)malloc(total) : NULL;
   if (!ch) {
 #ifdef UVM_LIVE_VALUES
     if (rt->live_active) longjmp(rt->live_allocation_failure, 1);
 #endif
-    uvm_trap("malloc failed");
+    uvm_trap(allowed ? "malloc failed" : "arena byte limit exceeded");
   }
-  rt->arena_reserved_bytes += total;
 #endif
+  rt->arena_reserved_bytes += total;
   ch->next = NULL;
   ch->cap = cap;
   ch->used = 0;
@@ -383,45 +395,58 @@ static inline uint8_t *uvm_chunk_base(UChunk *ch) {
   return (uint8_t *)(((uintptr_t)(ch + 1) + 15u) & ~(uintptr_t)15u);
 }
 
-static void *uvm_arena_alloc_from(UVMRuntime *rt, UChunk **head_p, UChunk **cur_p, size_t size) {
+static void *uvm_arena_alloc(UVMRuntime *rt, UArena *arena, size_t size) {
   size = (size + 15u) & ~(size_t)15u;
   if (size == 0) size = 16u;
-  UChunk *cur = *cur_p;
-  if (!cur) {
-    if (!*head_p) *head_p = uvm_raw_alloc_chunk(rt, size);
-    cur = *head_p;
-    *cur_p = cur;
+  if (!arena->cur) {
+    if (!arena->chunks) arena->chunks = uvm_raw_alloc_chunk(rt, size);
+    arena->cur = arena->chunks;
   }
-  while (cur->cap - cur->used < size) {
-    if (!cur->next) {
-      cur->next = uvm_raw_alloc_chunk(rt, size);
-    }
-    cur = cur->next;
-    *cur_p = cur;
+  while (arena->cur->cap - arena->cur->used < size) {
+    if (!arena->cur->next) arena->cur->next = uvm_raw_alloc_chunk(rt, size);
+    arena->cur = arena->cur->next;
   }
-  void *ptr = uvm_chunk_base(cur) + cur->used;
-  cur->used += size;
+  void *ptr = uvm_chunk_base(arena->cur) + arena->cur->used;
+  arena->cur->used += size;
   return ptr;
 }
 
 static inline void *uvm_scratch_alloc(UVMRuntime *rt, size_t size) {
-  return uvm_arena_alloc_from(rt, &rt->scratch_chunks, &rt->cur_scratch, size);
+  return uvm_arena_alloc(rt, &rt->scratch, size);
+}
+
+static inline void uvm_empty_chunks(UChunk *ch) {
+  for (; ch; ch = ch->next) ch->used = 0u;
 }
 
 static inline UScratchMark uvm_scratch_mark(const UVMRuntime *rt) {
-  return (UScratchMark){ rt->cur_scratch, rt->cur_scratch ? rt->cur_scratch->used : 0u };
+  return (UScratchMark){ rt->scratch.cur, rt->scratch.cur ? rt->scratch.cur->used : 0u };
 }
 
 static inline void uvm_scratch_restore(UVMRuntime *rt, UScratchMark m) {
-  if (!m.chunk) {
-    for (UChunk *c = rt->scratch_chunks; c; c = c->next) c->used = 0u;
-    rt->cur_scratch = NULL;
-  } else {
-    m.chunk->used = m.used;
-    for (UChunk *c = m.chunk->next; c; c = c->next) c->used = 0u;
-    rt->cur_scratch = m.chunk;
-  }
+  uvm_empty_chunks(m.chunk ? m.chunk->next : rt->scratch.chunks);
+  if (m.chunk) m.chunk->used = m.used;
+  rt->scratch.cur = m.chunk;
 }
+
+static void *uvm_grow_array(
+  UVMRuntime *rt, UArena *arena, void *items, uint32_t len, uint32_t needed, uint32_t *cap, uint32_t first_cap, size_t size
+) {
+  uint32_t ncap = *cap ? *cap * 2u : first_cap;
+  while (ncap < needed) ncap *= 2u;
+  void *next = uvm_arena_alloc(rt, arena, (size_t)ncap * size);
+  if (len > 0u) memcpy(next, items, (size_t)len * size);
+  *cap = ncap;
+  return next;
+}
+
+/* Makes room for `needed` items in `items`, an array in `arena` that holds `len` of them and has room for `cap` */
+#define UVM_RESERVE(rt, arena, items, len, needed, cap, first_cap) \
+  do { \
+    if ((needed) > (cap)) { \
+      (items) = uvm_grow_array(rt, arena, items, len, needed, &(cap), first_cap, sizeof(*(items))); \
+    } \
+  } while (0)
 
 /* Pool size classes:
  *   0: 16B, 1: 24B->32B, 2: 32B, 3: 48B, 4: 64B, 5: 96B, 6: 128B,
@@ -461,7 +486,7 @@ static inline void *uvm_obj_alloc(UVMRuntime *rt, size_t bytes, uint16_t tag) {
     hdr = (UObjHeader *)slot;
   } else {
     size_t alloc_sz = cls < UVM_NUM_POOLS ? UVM_POOL_BYTES[cls] : ((bytes + 15u) & ~(size_t)15u);
-    hdr = (UObjHeader *)uvm_arena_alloc_from(rt, &rt->chunks, &rt->cur_chunk, alloc_sz);
+    hdr = (UObjHeader *)uvm_arena_alloc(rt, &rt->heap, alloc_sz);
   }
   hdr->rc = 1u;
   hdr->size_cls = cls;
@@ -484,11 +509,13 @@ static inline int uvm_is_rc(UVal v) {
   return ((v & 1ULL) == 0ULL) && (v != 0ULL);
 }
 
+/* The object of a refcounted value */
+static inline void *uvm_ptr(UVal v) {
+  return (void *)(uintptr_t)(v & ~(uint64_t)3ULL);
+}
+
 static inline UVal uval_dup(UVal v) {
-  if (((v & 1ULL) == 0ULL) && (v != 0ULL)) {
-    UObjHeader *hdr = (UObjHeader *)(uintptr_t)(v & ~(uint64_t)3ULL);
-    hdr->rc++;
-  }
+  if (uvm_is_rc(v)) ((UObjHeader *)uvm_ptr(v))->rc++;
   return v;
 }
 
@@ -498,23 +525,12 @@ static inline UVal uvm_move(UVal *slot) {
   return v;
 }
 
-static void uvm_push_drop_work(UVMRuntime *rt, uint32_t *sp, UVal v) {
-  if (*sp == rt->drop_cap) {
-    uint32_t ncap = rt->drop_cap ? rt->drop_cap * 2u : 256u;
-    UVal *next = (UVal *)uvm_arena_alloc_from(rt, &rt->chunks, &rt->cur_chunk, (size_t)ncap * sizeof(UVal));
-    if (*sp > 0) memcpy(next, rt->drop_stack, (size_t)(*sp) * sizeof(UVal));
-    rt->drop_stack = next;
-    rt->drop_cap = ncap;
-  }
-  rt->drop_stack[(*sp)++] = v;
-}
-
 /* Iterative tail-chasing Perceus drop (O(1) host call stack on deep lists/trees) */
 static void uval_drop_slow(UVMRuntime *rt, UVal cur) {
   uint32_t sp = 0;
   for (;;) {
-    while (((cur & 1ULL) == 0ULL) && (cur != 0ULL)) {
-      UObjHeader *hdr = (UObjHeader *)(uintptr_t)(cur & ~(uint64_t)3ULL);
+    while (uvm_is_rc(cur)) {
+      UObjHeader *hdr = (UObjHeader *)uvm_ptr(cur);
       if (--hdr->rc != 0u) break;
 
       if ((cur & 3ULL) == UTAG_PACKED) {
@@ -539,18 +555,13 @@ static void uval_drop_slow(UVMRuntime *rt, UVal cur) {
       /* TAG_HEAP (`UHeapNode`) */
       UHeapNode *hn = (UHeapNode *)hdr;
       uint32_t arity = hn->arity;
-      if (arity == 0u) {
-        uvm_obj_free_raw(rt, hdr);
-        break;
-      }
       /* Push children 0..arity-2 to worklist; chase final child `arity - 1` iteratively! */
       for (uint32_t i = 0; i + 1u < arity; i++) {
-        UVal ch = hn->fields[i];
-        if (((ch & 1ULL) == 0ULL) && (ch != 0ULL)) {
-          uvm_push_drop_work(rt, &sp, ch);
-        }
+        if (!uvm_is_rc(hn->fields[i])) continue;
+        UVM_RESERVE(rt, &rt->heap, rt->drop_stack, sp, sp + 1u, rt->drop_cap, 256u);
+        rt->drop_stack[sp++] = hn->fields[i];
       }
-      UVal last = hn->fields[arity - 1u];
+      UVal last = arity ? hn->fields[arity - 1u] : UVAL_FAIL;
       uvm_obj_free_raw(rt, hdr);
       cur = last;
     }
@@ -560,46 +571,34 @@ static void uval_drop_slow(UVMRuntime *rt, UVal cur) {
 }
 
 static inline void uval_drop(UVMRuntime *rt, UVal v) {
-  if (((v & 1ULL) == 0ULL) && (v != 0ULL)) {
-    UObjHeader *hdr = (UObjHeader *)(uintptr_t)(v & ~(uint64_t)3ULL);
-    if (hdr->rc > 1u) {
-      hdr->rc--;
-      return;
-    }
-    uval_drop_slow(rt, v);
-  }
+  if (!uvm_is_rc(v)) return;
+  UObjHeader *hdr = (UObjHeader *)uvm_ptr(v);
+  if (hdr->rc > 1u) hdr->rc--;
+  else uval_drop_slow(rt, v);
 }
 
 static inline void uvm_drop_slot(UVMRuntime *rt, UVal *slot) {
-  UVal v = *slot;
-  if (v) {
-    *slot = 0ULL;
-    uval_drop(rt, v);
-  }
+  uval_drop(rt, uvm_move(slot));
 }
 
 /* =========================================================================
  * 3. 64-Bit Big-Endian SWAR Bitstream Primitives
  * ========================================================================= */
 
+#if defined(__wasm__) || (defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))
+#define UVM_BE64(w) __builtin_bswap64(w)
+#else
+#define UVM_BE64(w) (w)
+#endif
+
 static inline uint64_t uvm_load_be64(const uint8_t *p) {
   uint64_t w;
   memcpy(&w, p, 8);
-#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
-  return __builtin_bswap64(w);
-#elif defined(__wasm__)
-  return __builtin_bswap64(w);
-#else
-  return w;
-#endif
+  return UVM_BE64(w);
 }
 
 static inline void uvm_store_be64(uint8_t *p, uint64_t v) {
-#if defined(__BYTE_ORDER__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)
-  v = __builtin_bswap64(v);
-#elif defined(__wasm__)
-  v = __builtin_bswap64(v);
-#endif
+  v = UVM_BE64(v);
   memcpy(p, &v, 8);
 }
 
@@ -664,6 +663,29 @@ static inline void uvm_write_bits_at(uint8_t *bytes, uint32_t bit_pos, uint64_t 
   }
 }
 
+/* Copies `len` bits; both buffers have guard bytes. */
+static void uvm_copy_bits(uint8_t *dst, uint32_t dst_pos, const uint8_t *src, uint32_t src_pos, uint32_t len) {
+  if (((dst_pos | src_pos) & 7u) == 0u) {
+    memcpy(dst + (dst_pos >> 3), src + (src_pos >> 3), (len + 7u) >> 3);
+    return;
+  }
+  while (len > 0u) {
+    uint32_t w = len < 56u ? len : 56u;
+    uvm_write_bits_at(dst, dst_pos, uvm_peek_msb64(src, src_pos), w);
+    dst_pos += w;
+    src_pos += w;
+    len -= w;
+  }
+}
+
+/* Whether the first bits of `bytes`, which holds `bits`, are the `header_bits` of `header` */
+static int uvm_starts_with(const uint8_t *bytes, uint32_t bits, const uint8_t *header, uint32_t header_bits) {
+  uint32_t full = header_bits >> 3;
+  uint32_t rem = header_bits & 7u;
+  if (bits < header_bits || memcmp(bytes, header, full) != 0) return 0;
+  return rem == 0u || ((bytes[full] ^ header[full]) >> (8u - rem)) == 0;
+}
+
 typedef struct {
   uint8_t *buf;
   uint32_t cap_bytes;
@@ -681,11 +703,13 @@ static void uvm_bw_init(UVMRuntime *rt, UBitWriter *bw, uint32_t init_cap) {
   bw->acc_bits = 0u;
 }
 
-static void uvm_bw_grow(UVMRuntime *rt, UBitWriter *bw, uint32_t min_cap) {
+/* Makes room for `extra` more bytes and what may follow them. */
+static inline void uvm_bw_reserve(UVMRuntime *rt, UBitWriter *bw, uint32_t extra) {
+  if (bw->byte_pos + extra + 16u <= bw->cap_bytes) return;
   uint32_t ncap = bw->cap_bytes * 2u;
-  while (ncap < min_cap) ncap *= 2u;
+  while (ncap < bw->byte_pos + extra + 64u) ncap *= 2u;
   uint8_t *nbuf = (uint8_t *)uvm_scratch_alloc(rt, (size_t)ncap + 24u);
-  if (bw->byte_pos > 0u) memcpy(nbuf, bw->buf, bw->byte_pos);
+  memcpy(nbuf, bw->buf, bw->byte_pos);
   bw->buf = nbuf;
   bw->cap_bytes = ncap;
 }
@@ -696,7 +720,7 @@ static inline void uvm_bw_write_msb(UVMRuntime *rt, UBitWriter *bw, uint64_t bit
   uint32_t ab = bw->acc_bits;
   bw->acc |= (bits_msb >> ab);
   if (ab + w >= 64u) {
-    if (bw->byte_pos + 16u > bw->cap_bytes) uvm_bw_grow(rt, bw, bw->byte_pos + 64u);
+    uvm_bw_reserve(rt, bw, 0u);
     uvm_store_be64(bw->buf + bw->byte_pos, bw->acc);
     bw->byte_pos += 8u;
     uint32_t rem = (ab + w) - 64u;
@@ -718,34 +742,26 @@ static void uvm_bw_copy_bits(UVMRuntime *rt, UBitWriter *bw, const uint8_t *src,
   /* Fast byte-aligned bulk memcpy when writer and source share bit alignment */
   if (len >= 128u && ((bw->acc_bits & 7u) == (start & 7u))) {
     uint32_t align_rem = (8u - (start & 7u)) & 7u;
-    if (align_rem > 0u) {
-      uvm_bw_write_msb(rt, bw, uvm_peek_msb64(src, start), align_rem);
-      start += align_rem;
-      len -= align_rem;
-    }
-    /* Flush partial whole bytes in `bw->acc` */
-    while (bw->acc_bits >= 8u) {
-      if (bw->byte_pos + 16u > bw->cap_bytes) uvm_bw_grow(rt, bw, bw->byte_pos + 64u);
-      bw->buf[bw->byte_pos++] = (uint8_t)(bw->acc >> 56);
-      bw->acc <<= 8;
-      bw->acc_bits -= 8u;
-    }
+    uvm_bw_write_msb(rt, bw, uvm_peek_msb64(src, start), align_rem);
+    start += align_rem;
+    len -= align_rem;
+    /* Flush whole bytes in `bw->acc` */
     uint32_t nbytes = len >> 3;
-    if (bw->byte_pos + nbytes + 16u > bw->cap_bytes) {
-      uvm_bw_grow(rt, bw, bw->byte_pos + nbytes + 64u);
-    }
+    uvm_bw_reserve(rt, bw, 8u + nbytes);
+    uvm_store_be64(bw->buf + bw->byte_pos, bw->acc);
+    bw->byte_pos += bw->acc_bits >> 3;
+    bw->acc = 0ULL;
+    bw->acc_bits = 0u;
     memcpy(bw->buf + bw->byte_pos, src + (start >> 3), nbytes);
     bw->byte_pos += nbytes;
     start += (nbytes << 3);
     len &= 7u;
   }
-  while (len >= 56u) {
-    uvm_bw_write_msb(rt, bw, uvm_peek_msb64(src, start), 56u);
-    start += 56u;
-    len -= 56u;
-  }
-  if (len > 0u) {
-    uvm_bw_write_msb(rt, bw, uvm_peek_msb64(src, start), len);
+  while (len > 0u) {
+    uint32_t w = len < 56u ? len : 56u;
+    uvm_bw_write_msb(rt, bw, uvm_peek_msb64(src, start), w);
+    start += w;
+    len -= w;
   }
 }
 
@@ -753,9 +769,7 @@ static uint32_t uvm_bw_finish_bytes(UVMRuntime *rt, UBitWriter *bw) {
   uint32_t total_bits = (bw->byte_pos << 3) + bw->acc_bits;
   if (bw->acc_bits > 0u) {
     uint32_t extra_bytes = (bw->acc_bits + 7u) >> 3;
-    if (bw->byte_pos + extra_bytes + 16u > bw->cap_bytes) {
-      uvm_bw_grow(rt, bw, bw->byte_pos + extra_bytes + 32u);
-    }
+    uvm_bw_reserve(rt, bw, extra_bytes);
     uvm_store_be64(bw->buf + bw->byte_pos, bw->acc);
     bw->byte_pos += extra_bytes;
     bw->acc = 0ULL;
@@ -794,32 +808,48 @@ static inline UVal uvm_make_packed_slice_share(UVMRuntime *rt, UPackedBuf *pb, u
   return uvm_make_packed_slice_adopt(rt, pb, start_bit, end_bit);
 }
 
+/* The `w` bits of `ord` and `len` bits of `src` in a new packed buffer; consumes `owner`, which may hold `src` */
+static UVal uvm_pack(
+  UVMRuntime *rt, UVal owner, uint32_t ord, uint32_t w, const uint8_t *src, uint32_t start, uint32_t len
+) {
+  uint32_t end = UVM_PACKED_HEADROOM_BITS + w + len;
+  UPackedBuf *pb = uvm_packed_buf_alloc(rt, (end + 63u) >> 3);
+  memset(pb->data, 0, (UVM_PACKED_HEADROOM_BITS + w + 63u) >> 3);
+  if (w > 0u) uvm_write_bits_at(pb->data, UVM_PACKED_HEADROOM_BITS, (uint64_t)ord << (64u - w), w);
+  uvm_copy_bits(pb->data, UVM_PACKED_HEADROOM_BITS + w, src, start, len);
+  uval_drop(rt, owner);
+  return uvm_make_packed_slice_adopt(rt, pb, UVM_PACKED_HEADROOM_BITS, end);
+}
+
 /* =========================================================================
  * 5. Header Verification, Ingress Validation, Split Cache & Word-Fast Skip
  * ========================================================================= */
 
-static inline void uvm_split_record(UVMRuntime *rt, uint32_t start_bit, int32_t sid, uint32_t end_bit) {
-  uint64_t key = (((uint64_t)start_bit << 32) | (uint32_t)sid) + 1ULL;
+static inline uint64_t uvm_split_key(uint32_t start_bit, int32_t sid) {
+  return (((uint64_t)start_bit << 32) | (uint32_t)sid) + 1ULL;
+}
+
+static inline USplitEntry *uvm_split_entry(UVMRuntime *rt, uint64_t key, uint32_t probe) {
   uint32_t h = (uint32_t)((key * 0x9E3779B97F4A7C15ULL) >> (64u - UVM_SPLIT_CACHE_BITS));
-  uint32_t epoch = rt->split_epoch;
+  return &rt->split_cache[(h + probe) & UVM_SPLIT_CACHE_MASK];
+}
+
+static inline void uvm_split_record(UVMRuntime *rt, uint32_t start_bit, int32_t sid, uint32_t end_bit) {
+  uint64_t key = uvm_split_key(start_bit, sid);
   for (uint32_t probe = 0; probe < 4u; probe++) {
-    USplitEntry *e = &rt->split_cache[(h + probe) & UVM_SPLIT_CACHE_MASK];
-    if (e->epoch != epoch || e->key == key) {
-      e->key = key;
-      e->end_bit = end_bit;
-      e->epoch = epoch;
+    USplitEntry *e = uvm_split_entry(rt, key, probe);
+    if (e->epoch != rt->split_epoch || e->key == key) {
+      *e = (USplitEntry){ key, end_bit, rt->split_epoch };
       return;
     }
   }
 }
 
 static inline int uvm_split_lookup(UVMRuntime *rt, uint32_t start_bit, int32_t sid, uint32_t *end_out) {
-  uint64_t key = (((uint64_t)start_bit << 32) | (uint32_t)sid) + 1ULL;
-  uint32_t h = (uint32_t)((key * 0x9E3779B97F4A7C15ULL) >> (64u - UVM_SPLIT_CACHE_BITS));
-  uint32_t epoch = rt->split_epoch;
+  uint64_t key = uvm_split_key(start_bit, sid);
   for (uint32_t probe = 0; probe < 4u; probe++) {
-    const USplitEntry *e = &rt->split_cache[(h + probe) & UVM_SPLIT_CACHE_MASK];
-    if (e->epoch != epoch) return 0;
+    const USplitEntry *e = uvm_split_entry(rt, key, probe);
+    if (e->epoch != rt->split_epoch) return 0;
     if (e->key == key) {
       *end_out = e->end_bit;
       rt->stat_split_hits++;
@@ -830,197 +860,148 @@ static inline int uvm_split_lookup(UVMRuntime *rt, uint32_t start_bit, int32_t s
 }
 
 typedef struct {
+  const uint8_t *bytes;
+  uint32_t end;
+  uint32_t pos;
+} UBitReader;
+
+/* Reads `w` (0..16) bits; UINT32_MAX if there are fewer. */
+static uint32_t uvm_read_bits(UBitReader *br, uint32_t w) {
+  if (br->pos + w > br->end) return UINT32_MAX;
+  uint32_t bits = uvm_peek_u32(br->bytes, br->pos, w);
+  br->pos += w;
+  return bits;
+}
+
+/* The six kinds of characters: a fixed part, and a choice with its own payload widths and the bits after it */
+static const struct {
+  uint8_t fixed_bits;
+  uint8_t choice_bits;
+  uint8_t num_choices;
+  uint8_t rest_bits[8];
+} UVM_CHAR_KINDS[6] = {
+  {  7, 0, 1, { 0 } },                          /* ascii */
+  {  0, 3, 8, { 11, 15, 15, 11, 8, 9, 9, 9 } }, /* bmp_common: hi (tag + payload), lo (8 bits) */
+  {  0, 2, 3, { 12, 11, 8 } },                  /* bmp_private_use: hi (tag + payload), lo (8 bits) */
+  { 11, 0, 1, { 0 } },                          /* plane0 */
+  { 16, 0, 1, { 0 } },                          /* supplementary_plane1 */
+  { 16, 2, 4, { 1, 2, 3, 0 } }                  /* supplementary_planes2_16: lo, mid (8 bits each), plane */
+};
+
+/* Skips `string[] = list[unicode[]]` of `CORE_PATTERN_PROPERTY_LIST`; 0 if it is malformed. */
+static int uvm_skip_label(UBitReader *br) {
+  for (;;) {
+    uint32_t nil = uvm_read_bits(br, 1u);
+    if (nil != 0u) return nil == 1u;
+    uint32_t kind = uvm_read_bits(br, 3u);
+    if (kind >= 6u || uvm_read_bits(br, UVM_CHAR_KINDS[kind].fixed_bits) == UINT32_MAX) return 0;
+    uint32_t choice = uvm_read_bits(br, UVM_CHAR_KINDS[kind].choice_bits);
+    if (choice >= UVM_CHAR_KINDS[kind].num_choices) return 0;
+    if (uvm_read_bits(br, UVM_CHAR_KINDS[kind].rest_bits[choice]) == UINT32_MAX) return 0;
+  }
+}
+
+/* The tag whose wire encoding is the `len` bits at `pos`, or -1 */
+static int32_t uvm_find_tag(const uint8_t *bytes, uint32_t pos, uint32_t len) {
+  for (int32_t t = 0; t < UVM_NUM_TAGS; t++) {
+    if ((uint32_t)UVM_TAG_WIRES[t].bit_len != len) continue;
+    uint32_t i = 0u;
+    for (; i < len; i += 8u) {
+      uint32_t w = len - i < 8u ? len - i : 8u;
+      if (uvm_peek_u32(bytes, pos + i, w) != (uint32_t)(UVM_TAG_WIRES[t].bytes[i >> 3] >> (8u - w))) break;
+    }
+    if (i >= len) return t;
+  }
+  return -1;
+}
+
+typedef struct {
+  uint8_t kind;
+  int32_t count;
+  int32_t off;
+} UHeaderNode;
+
+typedef struct {
+  int32_t node;
   int32_t sid;
-  int32_t edge_idx;
-  uint32_t prev_active;
-  uint32_t start_bit;
-  uint8_t record_split;
-  uint8_t parent_split;
-} UScanFrame;
+} UHeaderPair;
+
+/* Reads one edge; 0 if it is malformed or has a label that no schema uses. */
+static int uvm_read_header_edge(UBitReader *br, USchemaEdge *edge) {
+  uint32_t label_start = br->pos;
+  if (!uvm_skip_label(br)) return 0;
+  edge->tag_id = uvm_find_tag(br->bytes, label_start, br->pos - label_start);
+  if (edge->tag_id < 0) return 0;
+  /* Target index: `bits[]` (`0`=00, `1`=01, `_`=10) LSB-first! */
+  edge->target = 0;
+  for (uint32_t shift = 0u; ; shift++) {
+    uint32_t digit = uvm_read_bits(br, 2u);
+    if (digit == 2u) return 1;
+    if (digit > 1u || shift >= 30u) return 0;
+    edge->target |= (int32_t)(digit << shift);
+  }
+}
 
 /* Only the compiled schema's header can bypass the structural comparison. */
 static int32_t uvm_verify_input_header(UVMRuntime *rt) {
   uint32_t in_bits = rt->input_bytes * 8u;
-  uint32_t hb = (uint32_t)UVM_IN_HDR_BITS;
-  if (in_bits >= hb) {
-    uint32_t full_bytes = hb >> 3;
-    uint32_t rem = hb & 7u;
-    uint8_t mask = (uint8_t)(0xFFu << (8u - rem));
-    if (memcmp(rt->input, UVM_IN_HDR_BYTES, full_bytes) == 0 &&
-        (rem == 0u || (rt->input[full_bytes] & mask) == (UVM_IN_HDR_BYTES[full_bytes] & mask))) {
-      return (int32_t)hb;
-    }
-  }
+  if (uvm_starts_with(rt->input, in_bits, UVM_IN_HDR_BYTES, (uint32_t)UVM_IN_HDR_BITS)) return UVM_IN_HDR_BITS;
 
   /* General fallback: parse `pattern[]` wire header and verify bisimulation with `UVM_IN_SCHEMA_ID`! */
   /* `pattern[] = list[< any, closed-product: list[edge], closed-union: list[edge], open-... >]` */
-  typedef struct { int32_t tag_id; int32_t target; } HEdge;
-  typedef struct { uint8_t kind; int32_t count; int32_t off; } HNode;
-  uint32_t pos = 0u;
-  uint32_t nodes_cap = 32u, nodes_len = 0u;
-  uint32_t edges_cap = 64u, edges_len = 0u;
-  HNode *nodes = (HNode *)uvm_scratch_alloc(rt, nodes_cap * sizeof(HNode));
-  HEdge *edges = (HEdge *)uvm_scratch_alloc(rt, edges_cap * sizeof(HEdge));
-
+  UBitReader br = { rt->input, in_bits, 0u };
+  UHeaderNode *nodes = NULL;
+  USchemaEdge *edges = NULL;
+  uint32_t nodes_cap = 0u, nodes_len = 0u;
+  uint32_t edges_cap = 0u, edges_len = 0u;
   for (;;) {
-    if (pos + 1u > in_bits) return -1;
-    uint32_t ltag = uvm_peek_u32(rt->input, pos, 1u);
-    pos += 1u;
-    if (ltag == 1u) break; /* nil (alphabetical: cons=0, nil=1) */
-    if (pos + 3u > in_bits) return -1;
-    uint32_t kord = uvm_peek_u32(rt->input, pos, 3u);
-    pos += 3u;
+    uint32_t nil = uvm_read_bits(&br, 1u); /* alphabetical: cons=0, nil=1 */
+    if (nil == 1u) break;
     /* core.k pattern node union tags: 0=any, 1=closed-product, 2=closed-union, 3=open-product, 4=open-union */
-    if (kord < 1u || kord > 4u) return -1;
+    uint32_t kord = uvm_read_bits(&br, 3u);
+    if (nil > 1u || kord < 1u || kord > 4u) return -1;
     /* Open wire witnesses have the same layout when their listed edges match. */
-    uint8_t nkind = (kord == 2u || kord == 4u) ? 1u : 0u;
-    int32_t e_off = (int32_t)edges_len;
-    int32_t e_cnt = 0;
-
-    for (;;) {
-      if (pos + 1u > in_bits) return -1;
-      uint32_t etag = uvm_peek_u32(rt->input, pos, 1u);
-      pos += 1u;
-      if (etag == 1u) break; /* nil */
-
-      /* Match interned tag wire encoding at `pos` */
-      uint32_t label_start = pos;
-      /* Skip `string[] = list[unicode[]]` in `CORE_PATTERN_PROPERTY_LIST` to find exact end of label */
-      for (;;) {
-        if (pos + 1u > in_bits) return -1;
-        uint32_t stag = uvm_peek_u32(rt->input, pos, 1u);
-        pos += 1u;
-        if (stag == 1u) break; /* nil */
-        if (pos + 3u > in_bits) return -1;
-        uint32_t uord = uvm_peek_u32(rt->input, pos, 3u);
-        pos += 3u;
-        if (uord == 0u) {
-          if (pos + 7u > in_bits) return -1;
-          pos += 7u;
-        } else if (uord == 1u) {
-          if (pos + 3u > in_bits) return -1;
-          uint32_t hord = uvm_peek_u32(rt->input, pos, 3u);
-          pos += 3u;
-          uint32_t hbits = (hord == 0u || hord == 3u) ? 3u
-                         : (hord == 1u || hord == 2u) ? 7u
-                         : (hord == 4u) ? 0u : 1u;
-          if (pos + hbits + 8u > in_bits) return -1;
-          pos += hbits + 8u;
-        } else if (uord == 2u) {
-          if (pos + 2u > in_bits) return -1;
-          uint32_t hord = uvm_peek_u32(rt->input, pos, 2u);
-          pos += 2u;
-          if (hord > 2u) return -1;
-          uint32_t hbits = (hord == 0u) ? 4u : (hord == 1u ? 3u : 0u);
-          if (pos + hbits + 8u > in_bits) return -1;
-          pos += hbits + 8u;
-        } else if (uord == 3u) {
-          if (pos + 11u > in_bits) return -1;
-          pos += 11u;
-        } else if (uord == 4u) {
-          if (pos + 16u > in_bits) return -1;
-          pos += 16u;
-        } else if (uord == 5u) {
-          if (pos + 18u > in_bits) return -1;
-          pos += 16u;
-          uint32_t pord = uvm_peek_u32(rt->input, pos, 2u);
-          pos += 2u;
-          uint32_t pbits = (pord == 0u) ? 1u : (pord == 1u ? 2u : (pord == 2u ? 3u : 0u));
-          if (pos + pbits > in_bits) return -1;
-          pos += pbits;
-        } else {
-          return -1;
-        }
-      }
-      uint32_t label_bits = pos - label_start;
-      int32_t matched_tid = -1;
-      for (int32_t t = 0; t < UVM_NUM_TAGS; t++) {
-        if ((uint32_t)UVM_TAG_WIRES[t].bit_len != label_bits) continue;
-        uint32_t fb = label_bits >> 3;
-        int eq = 1;
-        for (uint32_t bi = 0; bi < fb; bi++) {
-          if (uvm_peek_u32(rt->input, label_start + (bi << 3), 8u) != UVM_TAG_WIRES[t].bytes[bi]) { eq = 0; break; }
-        }
-        if (eq && (label_bits & 7u)) {
-          uint32_t rb = label_bits & 7u;
-          if (uvm_peek_u32(rt->input, label_start + (fb << 3), rb) != (uint32_t)(UVM_TAG_WIRES[t].bytes[fb] >> (8u - rb))) eq = 0;
-        }
-        if (eq) { matched_tid = t; break; }
-      }
-
-      /* Target index: `bits[]` (`0`=00, `1`=01, `_`=10) LSB-first! */
-      uint32_t tgt = 0u, tshift = 0u;
-      for (;;) {
-        if (pos + 2u > in_bits) return -1;
-        uint32_t d = uvm_peek_u32(rt->input, pos, 2u);
-        pos += 2u;
-        if (d == 2u) break;
-        if (d > 1u || tshift >= 30u) return -1;
-        tgt |= (d << tshift);
-        tshift++;
-      }
-
-      if (edges_len == edges_cap) {
-        uint32_t ncap = edges_cap * 2u;
-        HEdge *ne = (HEdge *)uvm_scratch_alloc(rt, ncap * sizeof(HEdge));
-        memcpy(ne, edges, edges_len * sizeof(HEdge));
-        edges = ne;
-        edges_cap = ncap;
-      }
-      edges[edges_len++] = (HEdge){ matched_tid, (int32_t)tgt };
-      e_cnt++;
+    UHeaderNode node = { (kord & 1u) == 0u, 0, (int32_t)edges_len };
+    while ((nil = uvm_read_bits(&br, 1u)) == 0u) {
+      UVM_RESERVE(rt, &rt->scratch, edges, edges_len, edges_len + 1u, edges_cap, 64u);
+      if (!uvm_read_header_edge(&br, &edges[edges_len++])) return -1;
+      node.count++;
     }
-
-    if (nodes_len == nodes_cap) {
-      uint32_t ncap = nodes_cap * 2u;
-      HNode *nn = (HNode *)uvm_scratch_alloc(rt, ncap * sizeof(HNode));
-      memcpy(nn, nodes, nodes_len * sizeof(HNode));
-      nodes = nn;
-      nodes_cap = ncap;
-    }
-    nodes[nodes_len++] = (HNode){ nkind, e_cnt, e_off };
+    if (nil > 1u) return -1;
+    UVM_RESERVE(rt, &rt->scratch, nodes, nodes_len, nodes_len + 1u, nodes_cap, 32u);
+    nodes[nodes_len++] = node;
   }
 
   if (nodes_len == 0u) return -1;
   for (uint32_t i = 0; i < edges_len; i++) {
-    if (edges[i].tag_id < 0 || (uint32_t)edges[i].target >= nodes_len) return -1;
+    if ((uint32_t)edges[i].target >= nodes_len) return -1;
   }
 
   /* Coinductive bisimulation check between `(nodes, 0)` and `(UVM_SCHEMAS, UVM_IN_SCHEMA_ID)` */
   size_t pair_words = (((size_t)nodes_len * (size_t)UVM_NUM_SCHEMAS) + 63u) >> 6;
   uint64_t *visited = (uint64_t *)uvm_scratch_alloc(rt, pair_words * sizeof(uint64_t));
   memset(visited, 0, pair_words * sizeof(uint64_t));
-  typedef struct { int32_t a; int32_t b; } HPair;
-  uint32_t qcap = 64u, qlen = 0u;
-  HPair *queue = (HPair *)uvm_scratch_alloc(rt, qcap * sizeof(HPair));
-  queue[qlen++] = (HPair){ 0, UVM_IN_SCHEMA_ID };
+  UHeaderPair *queue = NULL;
+  uint32_t qcap = 0u, qlen = 0u;
+  UHeaderPair cur = { 0, UVM_IN_SCHEMA_ID };
   visited[UVM_IN_SCHEMA_ID >> 6] |= (1ULL << (UVM_IN_SCHEMA_ID & 63));
-
-  while (qlen > 0u) {
-    HPair cur = queue[--qlen];
-    const HNode *hn = &nodes[cur.a];
-    const USchema *sn = &UVM_SCHEMAS[cur.b];
+  for (;;) {
+    const UHeaderNode *hn = &nodes[cur.node];
+    const USchema *sn = &UVM_SCHEMAS[cur.sid];
     if (hn->kind != sn->kind || hn->count != sn->num_edges) return -1;
     for (int32_t i = 0; i < hn->count; i++) {
-      const HEdge *he = &edges[hn->off + i];
+      const USchemaEdge *he = &edges[hn->off + i];
       const USchemaEdge *se = &UVM_SCHEMA_EDGES[sn->edges_off + i];
       if (he->tag_id != se->tag_id) return -1;
       size_t pidx = (size_t)he->target * (size_t)UVM_NUM_SCHEMAS + (size_t)se->target;
-      if (!(visited[pidx >> 6] & (1ULL << (pidx & 63u)))) {
-        visited[pidx >> 6] |= (1ULL << (pidx & 63u));
-        if (qlen == qcap) {
-          uint32_t ncap = qcap * 2u;
-          HPair *nq = (HPair *)uvm_scratch_alloc(rt, ncap * sizeof(HPair));
-          memcpy(nq, queue, qlen * sizeof(HPair));
-          queue = nq;
-          qcap = ncap;
-        }
-        queue[qlen++] = (HPair){ he->target, se->target };
-      }
+      if (visited[pidx >> 6] & (1ULL << (pidx & 63u))) continue;
+      visited[pidx >> 6] |= (1ULL << (pidx & 63u));
+      UVM_RESERVE(rt, &rt->scratch, queue, qlen, qlen + 1u, qcap, 64u);
+      queue[qlen++] = (UHeaderPair){ he->target, se->target };
     }
+    if (qlen == 0u) return (int32_t)br.pos;
+    cur = queue[--qlen];
   }
-
-  return (int32_t)pos;
 }
 
 /* Word-fast schema scan:
@@ -1035,13 +1016,10 @@ static uint32_t uvm_scan_payload(UVMRuntime *rt, const uint8_t *bytes, uint32_t 
   }
 
   if (validate && rt->active_cap < (uint32_t)UVM_NUM_SCHEMAS) {
-    uint32_t ncap = (uint32_t)UVM_NUM_SCHEMAS + 16u;
-    rt->active_bit = (uint32_t *)uvm_arena_alloc_from(rt, &rt->chunks, &rt->cur_chunk, (size_t)ncap * sizeof(uint32_t));
-    rt->active_cap = ncap;
-    for (uint32_t i = 0; i < ncap; i++) rt->active_bit[i] = UINT32_MAX;
+    UVM_RESERVE(rt, &rt->heap, rt->active_bit, 0u, (uint32_t)UVM_NUM_SCHEMAS, rt->active_cap, 16u);
+    memset(rt->active_bit, 0xff, (size_t)rt->active_cap * sizeof(uint32_t));
   }
 
-  UScanFrame *stk = (UScanFrame *)rt->scan_stack;
   uint32_t depth = 0u;
   int32_t sid = root_sid;
   uint8_t rec_split = 0u;
@@ -1054,100 +1032,62 @@ static uint32_t uvm_scan_payload(UVMRuntime *rt, const uint8_t *bytes, uint32_t 
     } else if (sn->is_bit_chain && !rec_split) {
       /* Tight register loop for `bits[]`-like self-looping bit chains! */
       uint32_t w = sn->width;
-      uint32_t smask = sn->self_mask;
-      uint32_t umask = sn->unit_mask;
-      for (;;) {
+      uint32_t bit_flag;
+      do {
         if (bit + w > bit_limit) goto fail;
-        uint32_t ord = uvm_peek_u32(bytes, bit, w);
+        bit_flag = 1u << uvm_peek_u32(bytes, bit, w);
         bit += w;
-        uint32_t bit_flag = 1u << ord;
-        if (smask & bit_flag) continue;
-        if (umask & bit_flag) break;
-        goto fail;
-      }
-    } else if (sn->kind == 1u) {
-      /* Union */
+      } while (sn->self_mask & bit_flag);
+      if (!(sn->unit_mask & bit_flag)) goto fail;
+    } else if (sn->kind == 1u || sn->num_edges > 0) {
       if (validate && rt->active_bit[sid] == bit) goto fail;
-      uint32_t w = sn->width;
-      if (bit + w > bit_limit) goto fail;
-      uint32_t ord = w ? uvm_peek_u32(bytes, bit, w) : 0u;
-      if ((int32_t)ord >= sn->num_edges) goto fail;
-
-      if (!validate && !rec_split) {
-        /* Tail-step directly into union arm without pushing a ScanFrame! */
-        bit += w;
-        sid = UVM_SCHEMA_EDGES[sn->edges_off + (int32_t)ord].target;
-        continue;
-      }
-
-      if (depth == rt->scan_cap) {
-        uint32_t ncap = rt->scan_cap ? rt->scan_cap * 2u : 256u;
-        UScanFrame *next = (UScanFrame *)uvm_arena_alloc_from(rt, &rt->chunks, &rt->cur_chunk, (size_t)ncap * sizeof(UScanFrame));
-        if (depth > 0u) memcpy(next, stk, (size_t)depth * sizeof(UScanFrame));
-        rt->scan_stack = stk = next;
-        rt->scan_cap = ncap;
-      }
-      uint32_t prev = validate ? rt->active_bit[sid] : UINT32_MAX;
-      if (validate) rt->active_bit[sid] = bit;
-      stk[depth++] = (UScanFrame){ sid, sn->num_edges, prev, bit, rec_split, 0u };
-      bit += w;
-      sid = UVM_SCHEMA_EDGES[sn->edges_off + (int32_t)ord].target;
-      rec_split = 0u;
-      continue;
-    } else {
-      /* Product */
-      if (sn->num_edges > 0) {
-        if (validate && rt->active_bit[sid] == bit) goto fail;
-        if (depth == rt->scan_cap) {
-          uint32_t ncap = rt->scan_cap ? rt->scan_cap * 2u : 256u;
-          UScanFrame *next = (UScanFrame *)uvm_arena_alloc_from(rt, &rt->chunks, &rt->cur_chunk, (size_t)ncap * sizeof(UScanFrame));
-          if (depth > 0u) memcpy(next, stk, (size_t)depth * sizeof(UScanFrame));
-          rt->scan_stack = stk = next;
-          rt->scan_cap = ncap;
-        }
-        uint32_t prev = validate ? rt->active_bit[sid] : UINT32_MAX;
+      /* A union that is only skipped needs no frame: its arm ends where it ends. */
+      if (sn->kind != 1u || validate || rec_split) {
+        UVM_RESERVE(rt, &rt->heap, rt->scan_stack, depth, depth + 1u, rt->scan_cap, 256u);
+        rt->scan_stack[depth++] = (UScanFrame){
+          sid, sn->kind == 1u ? sn->num_edges : 0, validate ? rt->active_bit[sid] : 0u, bit,
+          rec_split, validate == 1 && sn->needs_split
+        };
         if (validate) rt->active_bit[sid] = bit;
-        uint8_t psplit = validate == 1 ? sn->needs_split : 0u;
-        int32_t c0 = UVM_SCHEMA_EDGES[sn->edges_off].target;
-        uint8_t c0_rec = (psplit && sn->num_edges > 1 && UVM_SCHEMAS[c0].fixed_bits < 0) ? 1u : 0u;
-        stk[depth++] = (UScanFrame){ sid, 1, prev, bit, rec_split, psplit };
-        sid = c0;
-        rec_split = c0_rec;
+      }
+      if (sn->kind == 1u) {
+        if (bit + sn->width > bit_limit) goto fail;
+        uint32_t ord = uvm_peek_u32(bytes, bit, sn->width);
+        if ((int32_t)ord >= sn->num_edges) goto fail;
+        bit += sn->width;
+        sid = UVM_SCHEMA_EDGES[sn->edges_off + (int32_t)ord].target;
+        rec_split = 0u;
         continue;
       }
     }
 
-    /* Unwind completed frames */
-    while (depth > 0u) {
-      UScanFrame *top = &stk[depth - 1u];
+    /* Step to the next field of the innermost product, unwinding completed frames */
+    for (;;) {
+      if (depth == 0u) return bit;
+      UScanFrame *top = &rt->scan_stack[depth - 1u];
       const USchema *psn = &UVM_SCHEMAS[top->sid];
       if (top->edge_idx < psn->num_edges) {
-        int32_t idx = top->edge_idx++;
-        int32_t csid = UVM_SCHEMA_EDGES[psn->edges_off + idx].target;
-        sid = csid;
-        rec_split = (top->parent_split && (idx + 1 < psn->num_edges) && UVM_SCHEMAS[csid].fixed_bits < 0) ? 1u : 0u;
-        goto next_iter;
+        sid = UVM_SCHEMA_EDGES[psn->edges_off + top->edge_idx++].target;
+        rec_split = top->parent_split && top->edge_idx < psn->num_edges && UVM_SCHEMAS[sid].fixed_bits < 0;
+        break;
       }
-      if (validate) {
-        rt->active_bit[top->sid] = top->prev_active;
-        if (top->record_split) {
-          uvm_split_record(rt, top->start_bit, top->sid, bit);
-        }
-      }
+      if (validate) rt->active_bit[top->sid] = top->prev_active;
+      if (top->record_split) uvm_split_record(rt, top->start_bit, top->sid, bit);
       depth--;
     }
-    return bit;
-  next_iter:;
   }
 
 fail:
-  if (validate) {
-    while (depth > 0u) {
-      UScanFrame *top = &stk[--depth];
-      rt->active_bit[top->sid] = top->prev_active;
-    }
+  while (validate && depth > 0u) {
+    const UScanFrame *top = &rt->scan_stack[--depth];
+    rt->active_bit[top->sid] = top->prev_active;
   }
   return UINT32_MAX;
+}
+
+/* Whether `end` is where a payload can end: only zero bits up to the end of the last byte follow. */
+static int uvm_ends_at(const uint8_t *bytes, uint32_t end, uint32_t limit) {
+  return end != UINT32_MAX && limit - end < 8u && uvm_peek_u32(bytes, end, limit - end) == 0u;
 }
 
 static inline uint32_t uvm_split_lookup_or_scan(UVMRuntime *rt, uint32_t start_bit, int32_t csid) {
@@ -1191,22 +1131,11 @@ static uint32_t uvm_scan_imm_len(uint64_t bits_msb, int32_t root_sid) {
       continue;
     } else if (sn->num_edges > 0) {
       stk_sid[sp] = sid;
-      stk_idx[sp] = 1;
-      sp++;
-      sid = UVM_SCHEMA_EDGES[sn->edges_off].target;
-      continue;
+      stk_idx[sp++] = 0;
     }
-    while (sp > 0) {
-      int32_t psid = stk_sid[sp - 1];
-      const USchema *psn = &UVM_SCHEMAS[psid];
-      if (stk_idx[sp - 1] < psn->num_edges) {
-        sid = UVM_SCHEMA_EDGES[psn->edges_off + (stk_idx[sp - 1]++)].target;
-        goto next_imm;
-      }
-      sp--;
-    }
-    return consumed;
-  next_imm:;
+    while (sp > 0 && stk_idx[sp - 1] == UVM_SCHEMAS[stk_sid[sp - 1]].num_edges) sp--;
+    if (sp == 0) return consumed;
+    sid = UVM_SCHEMA_EDGES[UVM_SCHEMAS[stk_sid[sp - 1]].edges_off + stk_idx[sp - 1]++].target;
   }
 }
 
@@ -1249,106 +1178,73 @@ static inline uint32_t uvm_peek_tag_ord(UVMRuntime *rt, UVal v, int32_t union_si
   if (low == UTAG_SPAN) {
     return uvm_peek_u32(rt->input, uvm_span_start(v), w);
   }
-  const UPackedSlice *ps = (const UPackedSlice *)(uintptr_t)(v & ~(uint64_t)3ULL);
+  const UPackedSlice *ps = (const UPackedSlice *)uvm_ptr(v);
   return uvm_peek_u32(ps->buf->data, ps->start_bit, w);
+}
+
+/* The `w` bits of `ord` followed by the first `len` of `bits_msb` */
+static inline UVal uvm_imm_prepend(uint32_t ord, uint32_t w, uint64_t bits_msb, uint32_t len) {
+  return uvm_make_imm(w ? (((uint64_t)ord << (64u - w)) | (bits_msb >> w)) : bits_msb, len + w);
+}
+
+/* A node that takes over `count` fields */
+static inline UVal uvm_make_node(UVMRuntime *rt, uint16_t tag, uint32_t count, const UVal *fields) {
+  UHeapNode *hn = (UHeapNode *)uvm_obj_alloc(rt, sizeof(UHeapNode) + (size_t)count * sizeof(UVal), tag);
+  hn->arity = count;
+  for (uint32_t i = 0; i < count; i++) hn->fields[i] = fields[i];
+  rt->stat_heap_allocs++;
+  return (UVal)(uintptr_t)hn;
+}
+
+/* Consumes one reference to `hn` and hands out its first `count` fields */
+static inline void uvm_take_fields(UVMRuntime *rt, UHeapNode *hn, uint32_t count, UVal *out_fields) {
+  if (hn->hdr.rc == 1u) {
+    for (uint32_t i = 0; i < count; i++) out_fields[i] = hn->fields[i];
+    uvm_obj_free_raw(rt, &hn->hdr);
+  } else {
+    hn->hdr.rc--;
+    for (uint32_t i = 0; i < count; i++) out_fields[i] = uval_dup(hn->fields[i]);
+  }
 }
 
 /* Consumes `child` and wraps under `ord` of `union_sid` */
 static UVal uvm_wrap(UVMRuntime *rt, UVal child, int32_t union_sid, uint32_t ord) {
   const USchema *sn = &UVM_SCHEMAS[union_sid];
   uint32_t w = sn->width;
+  uint64_t low = child & 3ULL;
 
-  if (sn->repr == UREPR_IMM) {
-    uint32_t clen = uvm_imm_len(child);
-    uint64_t cbits = uvm_imm_bits_msb(child);
-    uint64_t nbits = w ? (((uint64_t)ord << (64u - w)) | (cbits >> w)) : cbits;
-    return uvm_make_imm(nbits, clen + w);
+  if (sn->repr == UREPR_IMM || (sn->repr == UREPR_PACKED && low == UTAG_IMM)) {
+    uint32_t len = uvm_imm_len(child);
+    uint64_t bits = uvm_imm_bits_msb(child);
+    if (sn->repr == UREPR_IMM || len + w <= 56u) return uvm_imm_prepend(ord, w, bits, len);
+    /* Spill from TAG_IMM to TAG_PACKED with 256-bit front headroom! */
+    uint8_t bytes[24] = { 0 };
+    uvm_store_be64(bytes, bits);
+    return uvm_pack(rt, child, ord, w, bytes, 0u, len);
   }
 
-  if (sn->repr == UREPR_PACKED) {
-    uint64_t clow = child & 3ULL;
-    if (clow == UTAG_IMM) {
-      uint32_t clen = uvm_imm_len(child);
-      uint64_t cbits = uvm_imm_bits_msb(child);
-      if (clen + w <= 56u) {
-        uint64_t nbits = w ? (((uint64_t)ord << (64u - w)) | (cbits >> w)) : cbits;
-        return uvm_make_imm(nbits, clen + w);
-      }
-      /* Spill from TAG_IMM to TAG_PACKED with 256-bit front headroom! */
-      uint32_t total_bits = clen + w;
-      uint32_t cap_bytes = (UVM_PACKED_HEADROOM_BITS + total_bits + 63u) >> 3;
-      UPackedBuf *pb = uvm_packed_buf_alloc(rt, cap_bytes);
-      uint32_t sbit = UVM_PACKED_HEADROOM_BITS;
-      memset(pb->data, 0, cap_bytes);
-      if (w > 0u) uvm_write_bits_at(pb->data, sbit, (uint64_t)ord << (64u - w), w);
-      if (clen > 0u) uvm_write_bits_at(pb->data, sbit + w, cbits, clen);
-      return uvm_make_packed_slice_adopt(rt, pb, sbit, sbit + total_bits);
+  if (sn->repr == UREPR_PACKED && low == UTAG_PACKED) {
+    UPackedSlice *ps = (UPackedSlice *)uvm_ptr(child);
+    if (w == 0u) return child;
+    /* O(1) in-place prepend when unique owner and headroom available! */
+    if (ps->hdr.rc == 1u && ps->buf->hdr.rc == 1u && ps->start_bit >= w) {
+      ps->start_bit -= w;
+      uvm_write_bits_at(ps->buf->data, ps->start_bit, (uint64_t)ord << (64u - w), w);
+      return child;
     }
-
-    if (clow == UTAG_PACKED) {
-      UPackedSlice *ps = (UPackedSlice *)(uintptr_t)(child & ~(uint64_t)3ULL);
-      if (w == 0u) return child;
-      /* O(1) in-place prepend when unique owner and headroom available! */
-      if (ps->hdr.rc == 1u && ps->buf->hdr.rc == 1u && ps->start_bit >= w) {
-        ps->start_bit -= w;
-        uvm_write_bits_at(ps->buf->data, ps->start_bit, (uint64_t)ord << (64u - w), w);
-        return child;
-      }
-      uint32_t clen = ps->end_bit - ps->start_bit;
-      uint32_t total_bits = clen + w;
-      uint32_t headroom = UVM_PACKED_HEADROOM_BITS;
-      uint32_t cap_bytes = (headroom + total_bits + 63u) >> 3;
-      UPackedBuf *pb = uvm_packed_buf_alloc(rt, cap_bytes);
-      memset(pb->data, 0, ((headroom + w + 63u) >> 3));
-      uvm_write_bits_at(pb->data, headroom, (uint64_t)ord << (64u - w), w);
-      /* Word-copy `clen` bits to `headroom + w` */
-      uint32_t dst_pos = headroom + w, src_pos = ps->start_bit, rem = clen;
-      while (rem >= 56u) {
-        uvm_write_bits_at(pb->data, dst_pos, uvm_peek_msb64(ps->buf->data, src_pos), 56u);
-        dst_pos += 56u;
-        src_pos += 56u;
-        rem -= 56u;
-      }
-      if (rem > 0u) uvm_write_bits_at(pb->data, dst_pos, uvm_peek_msb64(ps->buf->data, src_pos), rem);
-      uval_drop(rt, child);
-      return uvm_make_packed_slice_adopt(rt, pb, headroom, headroom + total_bits);
-    }
-
-    if (clow == UTAG_SPAN) {
-      int32_t child_sid = UVM_SCHEMA_EDGES[sn->edges_off + (int32_t)ord].target;
-      uint32_t s = uvm_span_start(child);
-      uint32_t e = uvm_resolve_span_end(rt, s, uvm_span_end(child), child_sid);
-      uint32_t clen = e - s;
-      if (clen + w <= 56u) {
-        uint64_t cbits = clen ? uvm_peek_msb64(rt->input, s) : 0ULL;
-        uint64_t nbits = w ? (((uint64_t)ord << (64u - w)) | (cbits >> w)) : cbits;
-        return uvm_make_imm(nbits, clen + w);
-      }
-      if (w == 0u) return child;
-      uint32_t total_bits = clen + w;
-      uint32_t headroom = UVM_PACKED_HEADROOM_BITS;
-      uint32_t cap_bytes = (headroom + total_bits + 63u) >> 3;
-      UPackedBuf *pb = uvm_packed_buf_alloc(rt, cap_bytes);
-      memset(pb->data, 0, ((headroom + w + 63u) >> 3));
-      uvm_write_bits_at(pb->data, headroom, (uint64_t)ord << (64u - w), w);
-      uint32_t dst_pos = headroom + w, src_pos = s, rem = clen;
-      while (rem >= 56u) {
-        uvm_write_bits_at(pb->data, dst_pos, uvm_peek_msb64(rt->input, src_pos), 56u);
-        dst_pos += 56u;
-        src_pos += 56u;
-        rem -= 56u;
-      }
-      if (rem > 0u) uvm_write_bits_at(pb->data, dst_pos, uvm_peek_msb64(rt->input, src_pos), rem);
-      return uvm_make_packed_slice_adopt(rt, pb, headroom, headroom + total_bits);
-    }
+    return uvm_pack(rt, child, ord, w, ps->buf->data, ps->start_bit, ps->end_bit - ps->start_bit);
   }
 
-  /* STRUCT representation: allocate 1-field UHeapNode (24B -> 32B pool) */
-  UHeapNode *hn = (UHeapNode *)uvm_obj_alloc(rt, sizeof(UHeapNode) + sizeof(UVal), (uint16_t)ord);
-  hn->arity = 1u;
-  hn->fields[0] = child;
-  rt->stat_heap_allocs++;
-  return (UVal)(uintptr_t)hn;
+  if (sn->repr == UREPR_PACKED && low == UTAG_SPAN) {
+    int32_t child_sid = UVM_SCHEMA_EDGES[sn->edges_off + (int32_t)ord].target;
+    uint32_t start = uvm_span_start(child);
+    uint32_t len = uvm_resolve_span_end(rt, start, uvm_span_end(child), child_sid) - start;
+    if (len + w <= 56u) return uvm_imm_prepend(ord, w, len ? uvm_peek_msb64(rt->input, start) : 0ULL, len);
+    return w ? uvm_pack(rt, child, ord, w, rt->input, start, len) : child;
+  }
+
+  /* STRUCT representation: a node with one field */
+  return uvm_make_node(rt, (uint16_t)ord, 1u, &child);
 }
 
 /* Consumes `v`, checks `ord == expected_ord`, returns payload under `target_sid` (or `UVAL_FAIL`) */
@@ -1360,47 +1256,32 @@ static UVal uvm_match(UVMRuntime *rt, UVal v, int32_t union_sid, uint32_t expect
   uint32_t w = UVM_SCHEMAS[union_sid].width;
   uint64_t low = v & 3ULL;
 
-  if (low == UTAG_IMM) {
-    uint32_t len = uvm_imm_len(v);
-    uint64_t bits = uvm_imm_bits_msb(v);
-    return uvm_make_imm(w ? (bits << w) : bits, len - w);
-  }
+  if (low == UTAG_IMM) return uvm_make_imm(uvm_imm_bits_msb(v) << w, uvm_imm_len(v) - w);
 
   if (low == UTAG_SPAN) {
     uint32_t s = uvm_span_start(v) + w;
     if (s > rt->payload_end) s = rt->payload_end;
-    uint32_t e = uvm_span_end(v);
-    return uvm_slice_to_val(rt, rt->input, 1, NULL, s, e, target_sid);
+    return uvm_slice_to_val(rt, rt->input, 1, NULL, s, uvm_span_end(v), target_sid);
   }
 
   if (low == UTAG_PACKED) {
-    UPackedSlice *ps = (UPackedSlice *)(uintptr_t)(v & ~(uint64_t)3ULL);
-    uint32_t ns = ps->start_bit + w;
-    uint32_t ne = ps->end_bit;
-    if (UVM_SCHEMAS[target_sid].repr == UREPR_IMM) {
-      UVal imm = uvm_make_imm_from_bytes(ps->buf->data, ns, ne - ns);
-      uval_drop(rt, v);
-      return imm;
-    }
-    if (ps->hdr.rc == 1u) {
-      ps->start_bit = ns;
+    UPackedSlice *ps = (UPackedSlice *)uvm_ptr(v);
+    uint32_t start = ps->start_bit + w;
+    if (ps->hdr.rc == 1u && UVM_SCHEMAS[target_sid].repr != UREPR_IMM) {
+      ps->start_bit = start;
       return v;
     }
-    UVal shared = uvm_make_packed_slice_share(rt, ps->buf, ns, ne);
-    ps->hdr.rc--;
-    return shared;
+    UVal payload = uvm_slice_to_val(rt, ps->buf->data, 0, ps->buf, start, ps->end_bit, target_sid);
+    uval_drop(rt, v);
+    return payload;
   }
 
   /* TAG_HEAP */
   UHeapNode *hn = (UHeapNode *)(uintptr_t)v;
   if (!(hn->hdr.tag & UOBJ_FUSED_FLAG)) {
-    UVal child = hn->fields[0];
-    if (hn->hdr.rc == 1u) {
-      uvm_obj_free_raw(rt, &hn->hdr);
-      return child;
-    }
-    hn->hdr.rc--;
-    return uval_dup(child);
+    UVal child;
+    uvm_take_fields(rt, hn, 1u, &child);
+    return child;
   }
 
   /* Standalone match on a fused variant-tuple (`tag = ord | UOBJ_FUSED_FLAG`) */
@@ -1408,46 +1289,27 @@ static UVal uvm_match(UVMRuntime *rt, UVal v, int32_t union_sid, uint32_t expect
     hn->hdr.tag = UOBJ_TUPLE;
     return v;
   }
-  uint32_t m = hn->arity;
-  UHeapNode *copy = (UHeapNode *)uvm_obj_alloc(rt, sizeof(UHeapNode) + (size_t)m * sizeof(UVal), UOBJ_TUPLE);
-  copy->arity = m;
-  for (uint32_t i = 0; i < m; i++) copy->fields[i] = uval_dup(hn->fields[i]);
   hn->hdr.rc--;
-  rt->stat_heap_allocs++;
-  return (UVal)(uintptr_t)copy;
+  for (uint32_t i = 0; i < hn->arity; i++) uval_dup(hn->fields[i]);
+  return uvm_make_node(rt, UOBJ_TUPLE, hn->arity, hn->fields);
 }
 
 static inline UVal uvm_mux(UVMRuntime *rt, int32_t prod_sid, uint32_t count, const UVal *fields) {
   if (count == 0u) return UVAL_UNIT;
-  const USchema *sn = &UVM_SCHEMAS[prod_sid];
-  if (sn->repr == UREPR_IMM) {
-    uint64_t acc = 0ULL;
-    uint32_t len = 0u;
-    for (uint32_t i = 0; i < count; i++) {
-      uint32_t flen = uvm_imm_len(fields[i]);
-      if (flen > 0u) {
-        acc |= (uvm_imm_bits_msb(fields[i]) >> len);
-        len += flen;
-      }
-    }
-    return uvm_make_imm(acc, len);
+  if (UVM_SCHEMAS[prod_sid].repr != UREPR_IMM) return uvm_make_node(rt, UOBJ_TUPLE, count, fields);
+  uint64_t acc = 0ULL;
+  uint32_t len = 0u;
+  for (uint32_t i = 0; i < count; i++) {
+    uint32_t flen = uvm_imm_len(fields[i]);
+    if (flen == 0u) continue;
+    acc |= uvm_imm_bits_msb(fields[i]) >> len;
+    len += flen;
   }
-
-  UHeapNode *hn = (UHeapNode *)uvm_obj_alloc(rt, sizeof(UHeapNode) + (size_t)count * sizeof(UVal), UOBJ_TUPLE);
-  hn->arity = count;
-  for (uint32_t i = 0; i < count; i++) hn->fields[i] = fields[i];
-  rt->stat_heap_allocs++;
-  return (UVal)(uintptr_t)hn;
+  return uvm_make_imm(acc, len);
 }
 
 static inline UVal uvm_wrap_mux(UVMRuntime *rt, uint32_t ord, uint32_t count, const UVal *fields) {
-  UHeapNode *hn = (UHeapNode *)uvm_obj_alloc(
-    rt, sizeof(UHeapNode) + (size_t)count * sizeof(UVal), (uint16_t)(ord | UOBJ_FUSED_FLAG)
-  );
-  hn->arity = count;
-  for (uint32_t i = 0; i < count; i++) hn->fields[i] = fields[i];
-  rt->stat_heap_allocs++;
-  return (UVal)(uintptr_t)hn;
+  return uvm_make_node(rt, (uint16_t)(ord | UOBJ_FUSED_FLAG), count, fields);
 }
 
 static void uvm_demux_slow(UVMRuntime *rt, UVal v, int32_t prod_sid, uint32_t count, UVal *out_fields) {
@@ -1467,7 +1329,7 @@ static void uvm_demux_slow(UVMRuntime *rt, UVal v, int32_t prod_sid, uint32_t co
   }
 
   int is_span = (low == UTAG_SPAN);
-  const UPackedSlice *ps = is_span ? NULL : (const UPackedSlice *)(uintptr_t)(v & ~(uint64_t)3ULL);
+  const UPackedSlice *ps = is_span ? NULL : (const UPackedSlice *)uvm_ptr(v);
   const uint8_t *bytes = is_span ? rt->input : ps->buf->data;
   UPackedBuf *pbuf = is_span ? NULL : ps->buf;
   uint32_t cur = is_span ? uvm_span_start(v) : ps->start_bit;
@@ -1475,16 +1337,9 @@ static void uvm_demux_slow(UVMRuntime *rt, UVal v, int32_t prod_sid, uint32_t co
 
   for (uint32_t i = 0; i < count; i++) {
     int32_t csid = edges[i].target;
-    uint32_t fend;
-    if (i + 1u == count) {
-      fend = end;
-    } else if (UVM_SCHEMAS[csid].fixed_bits >= 0) {
-      fend = cur + (uint32_t)UVM_SCHEMAS[csid].fixed_bits;
-      if (is_span && fend > rt->payload_end) fend = rt->payload_end;
-    } else if (is_span) {
-      fend = uvm_split_lookup_or_scan(rt, cur, csid);
-    } else {
-      fend = uvm_scan_payload(rt, bytes, cur, end, csid, 0);
+    uint32_t fend = end;
+    if (i + 1u < count) {
+      fend = is_span ? uvm_split_lookup_or_scan(rt, cur, csid) : uvm_scan_payload(rt, bytes, cur, end, csid, 0);
     }
     out_fields[i] = uvm_slice_to_val(rt, bytes, is_span, pbuf, cur, fend, csid);
     cur = fend;
@@ -1497,18 +1352,8 @@ static inline void uvm_demux(UVMRuntime *rt, UVal v, int32_t prod_sid, uint32_t 
     uval_drop(rt, v);
     return;
   }
-  if ((v & 3ULL) == UTAG_HEAP) {
-    UHeapNode *hn = (UHeapNode *)(uintptr_t)v;
-    if (hn->hdr.rc == 1u) {
-      for (uint32_t i = 0; i < count; i++) out_fields[i] = hn->fields[i];
-      uvm_obj_free_raw(rt, &hn->hdr);
-    } else {
-      hn->hdr.rc--;
-      for (uint32_t i = 0; i < count; i++) out_fields[i] = uval_dup(hn->fields[i]);
-    }
-    return;
-  }
-  uvm_demux_slow(rt, v, prod_sid, count, out_fields);
+  if ((v & 3ULL) == UTAG_HEAP) uvm_take_fields(rt, (UHeapNode *)(uintptr_t)v, count, out_fields);
+  else uvm_demux_slow(rt, v, prod_sid, count, out_fields);
 }
 
 static int uvm_match_demux_slow(
@@ -1533,13 +1378,7 @@ static inline int uvm_match_demux(
       return 0;
     }
     if (__builtin_expect((tag & UOBJ_FUSED_FLAG) != 0u, 1)) {
-      if (__builtin_expect(hn->hdr.rc == 1u, 1)) {
-        for (uint32_t i = 0; i < count; i++) out_fields[i] = hn->fields[i];
-        uvm_obj_free_raw(rt, &hn->hdr);
-      } else {
-        hn->hdr.rc--;
-        for (uint32_t i = 0; i < count; i++) out_fields[i] = uval_dup(hn->fields[i]);
-      }
+      uvm_take_fields(rt, hn, count, out_fields);
       return 1;
     }
   }
@@ -1550,14 +1389,7 @@ static inline int uvm_match_demux(
  * 7. Iterative Output Wire Serialization (`uvm_emit_val_to_bw`) & Coerce
  * ========================================================================= */
 
-typedef struct {
-  UVal val;
-  int32_t sid;
-  uint8_t drop_on_pop;
-} UEmitItem;
-
 static void uvm_emit_val_to_bw(UVMRuntime *rt, UBitWriter *bw, UVal root_val, int32_t root_sid, int consume_root) {
-  UEmitItem *stk = (UEmitItem *)rt->emit_stack;
   uint32_t sp = 0u;
   UVal cur = root_val;
   int32_t sid = root_sid;
@@ -1572,73 +1404,31 @@ static void uvm_emit_val_to_bw(UVMRuntime *rt, UBitWriter *bw, UVal root_val, in
       uint32_t e = uvm_resolve_span_end(rt, s, uvm_span_end(cur), sid);
       uvm_bw_copy_bits(rt, bw, rt->input, s, e);
     } else if (low == UTAG_PACKED) {
-      const UPackedSlice *ps = (const UPackedSlice *)(uintptr_t)(cur & ~(uint64_t)3ULL);
+      const UPackedSlice *ps = (const UPackedSlice *)uvm_ptr(cur);
       uvm_bw_copy_bits(rt, bw, ps->buf->data, ps->start_bit, ps->end_bit);
       if (own) uval_drop(rt, cur);
     } else {
       /* TAG_HEAP */
       UHeapNode *hn = (UHeapNode *)(uintptr_t)cur;
-      const USchema *sn = &UVM_SCHEMAS[sid];
-      if (sn->kind == 1u) {
-        uint32_t ord = (uint32_t)(hn->hdr.tag & 0x7FFFu);
-        if (sn->width > 0u) uvm_bw_write_u32(rt, bw, ord, sn->width);
-        int32_t csid = UVM_SCHEMA_EDGES[sn->edges_off + (int32_t)ord].target;
-
-        if (!(hn->hdr.tag & UOBJ_FUSED_FLAG)) {
-          UVal child = hn->fields[0];
-          if (own) {
-            if (hn->hdr.rc == 1u) {
-              uvm_obj_free_raw(rt, &hn->hdr);
-            } else {
-              hn->hdr.rc--;
-              own = 0;
-            }
-          }
-          cur = child;
-          sid = csid;
-          continue;
-        }
-        /* Fused variant-tuple: step directly into product fields of `csid`! */
-        sid = csid;
-        sn = &UVM_SCHEMAS[sid];
+      const USchemaEdge *edges = &UVM_SCHEMA_EDGES[UVM_SCHEMAS[sid].edges_off];
+      if (UVM_SCHEMAS[sid].kind == 1u) {
+        uint32_t ord = hn->hdr.tag & 0x7FFFu;
+        uvm_bw_write_u32(rt, bw, ord, UVM_SCHEMAS[sid].width);
+        edges += ord;
+        /* A fused variant-tuple holds the fields of its product */
+        if (hn->hdr.tag & UOBJ_FUSED_FLAG) edges = &UVM_SCHEMA_EDGES[UVM_SCHEMAS[edges->target].edges_off];
       }
-
-      /* Product `UHeapNode` (or unwrapped fused variant-tuple) */
-      uint32_t m = hn->arity;
-      if (m == 0u) {
-        if (own) uval_drop(rt, cur);
-      } else {
-        int free_now = (own && hn->hdr.rc == 1u);
-        int child_own = own;
-        if (own && !free_now) {
-          hn->hdr.rc--;
-          child_own = 0;
-        }
-        const USchemaEdge *edges = &UVM_SCHEMA_EDGES[sn->edges_off];
-        /* Push fields `m - 1` down to `1` onto `emit_stack`, tail-loop on field `0`! */
-        if (sp + m > rt->emit_cap) {
-          uint32_t ncap = rt->emit_cap ? rt->emit_cap * 2u : 256u;
-          while (ncap < sp + m) ncap *= 2u;
-          UEmitItem *next = (UEmitItem *)uvm_arena_alloc_from(rt, &rt->chunks, &rt->cur_chunk, (size_t)ncap * sizeof(UEmitItem));
-          if (sp > 0u) memcpy(next, stk, (size_t)sp * sizeof(UEmitItem));
-          rt->emit_stack = stk = next;
-          rt->emit_cap = ncap;
-        }
-        for (uint32_t i = m - 1u; i >= 1u; i--) {
-          stk[sp++] = (UEmitItem){ hn->fields[i], edges[i].target, (uint8_t)child_own };
-        }
-        UVal first = hn->fields[0];
-        int32_t first_sid = edges[0].target;
-        if (free_now) uvm_obj_free_raw(rt, &hn->hdr);
-        cur = first;
-        sid = first_sid;
-        own = child_own;
-        continue;
+      uint8_t is_last = own && hn->hdr.rc == 1u;
+      UVM_RESERVE(rt, &rt->heap, rt->emit_stack, sp, sp + hn->arity, rt->emit_cap, 256u);
+      for (uint32_t i = hn->arity; i > 0u; i--) {
+        rt->emit_stack[sp++] = (UEmitItem){ hn->fields[i - 1u], edges[i - 1u].target, is_last };
       }
+      if (is_last) uvm_obj_free_raw(rt, &hn->hdr);
+      else if (own) hn->hdr.rc--;
     }
 
     if (sp == 0u) return;
-    UEmitItem nxt = stk[--sp];
+    UEmitItem nxt = rt->emit_stack[--sp];
     cur = nxt.val;
     sid = nxt.sid;
     own = nxt.drop_on_pop;
@@ -1650,64 +1440,32 @@ static UVal uvm_coerce(UVMRuntime *rt, UVal v, int32_t src_sid, int32_t dst_sid)
   if (src_sid == dst_sid) return v;
   const USchema *ssn = &UVM_SCHEMAS[src_sid];
   const USchema *dsn = &UVM_SCHEMAS[dst_sid];
-  if (ssn->kind != dsn->kind) {
-    uval_drop(rt, v);
-    return UVAL_FAIL;
-  }
-  if (ssn->kind == 1u) {
+  const USchemaEdge *sedges = &UVM_SCHEMA_EDGES[ssn->edges_off];
+  const USchemaEdge *dedges = &UVM_SCHEMA_EDGES[dsn->edges_off];
+  if (ssn->kind == 1u && dsn->kind == 1u) {
     uint32_t sord = uvm_peek_tag_ord(rt, v, src_sid);
-    if ((int32_t)sord >= ssn->num_edges) {
-      uval_drop(rt, v);
+    for (int32_t dord = 0; (int32_t)sord < ssn->num_edges && dord < dsn->num_edges; dord++) {
+      if (dedges[dord].tag_id != sedges[sord].tag_id) continue;
+      UVal payload = uvm_match(rt, v, src_sid, sord, sedges[sord].target);
+      if (payload) payload = uvm_coerce(rt, payload, sedges[sord].target, dedges[dord].target);
+      return payload ? uvm_wrap(rt, payload, dst_sid, (uint32_t)dord) : UVAL_FAIL;
+    }
+  } else if (ssn->kind == dsn->kind && ssn->num_edges == dsn->num_edges) {
+    /* Product coercion */
+    uint32_t m = (uint32_t)ssn->num_edges;
+    UVal stack_fields[16];
+    UVal *fbuf = m <= 16u ? stack_fields : (UVal *)uvm_scratch_alloc(rt, (size_t)m * sizeof(UVal));
+    uvm_demux(rt, v, src_sid, m, fbuf);
+    for (uint32_t i = 0; i < m; i++) {
+      fbuf[i] = uvm_coerce(rt, fbuf[i], sedges[i].target, dedges[i].target);
+      if (fbuf[i]) continue;
+      while (++i < m) uval_drop(rt, fbuf[i]);
       return UVAL_FAIL;
     }
-    const USchemaEdge *sedge = &UVM_SCHEMA_EDGES[ssn->edges_off + (int32_t)sord];
-    int32_t dord = -1;
-    int32_t dtarget = -1;
-    for (int32_t j = 0; j < dsn->num_edges; j++) {
-      const USchemaEdge *dedge = &UVM_SCHEMA_EDGES[dsn->edges_off + j];
-      if (dedge->tag_id == sedge->tag_id) {
-        dord = j;
-        dtarget = dedge->target;
-        break;
-      }
-    }
-    if (dord < 0) {
-      uval_drop(rt, v);
-      return UVAL_FAIL;
-    }
-    UVal payload = uvm_match(rt, v, src_sid, sord, sedge->target);
-    if (!payload) return UVAL_FAIL;
-    UVal coerced = uvm_coerce(rt, payload, sedge->target, dtarget);
-    if (!coerced) return UVAL_FAIL;
-    return uvm_wrap(rt, coerced, dst_sid, (uint32_t)dord);
+    return uvm_mux(rt, dst_sid, m, fbuf);
   }
-
-  /* Product coercion */
-  if (ssn->num_edges != dsn->num_edges) {
-    uval_drop(rt, v);
-    return UVAL_FAIL;
-  }
-  uint32_t m = (uint32_t)ssn->num_edges;
-  if (m == 0u) {
-    uval_drop(rt, v);
-    return UVAL_UNIT;
-  }
-  UVal stack_fields[16];
-  UVal *fbuf = m <= 16u ? stack_fields : (UVal *)uvm_scratch_alloc(rt, (size_t)m * sizeof(UVal));
-  uvm_demux(rt, v, src_sid, m, fbuf);
-  for (uint32_t i = 0; i < m; i++) {
-    int32_t st = UVM_SCHEMA_EDGES[ssn->edges_off + i].target;
-    int32_t dt = UVM_SCHEMA_EDGES[dsn->edges_off + i].target;
-    if (st != dt) {
-      UVal cf = uvm_coerce(rt, fbuf[i], st, dt);
-      if (!cf) {
-        for (uint32_t j = i + 1u; j < m; j++) uval_drop(rt, fbuf[j]);
-        return UVAL_FAIL;
-      }
-      fbuf[i] = cf;
-    }
-  }
-  return uvm_mux(rt, dst_sid, m, fbuf);
+  uval_drop(rt, v);
+  return UVAL_FAIL;
 }
 
 /* =========================================================================
@@ -1721,8 +1479,7 @@ typedef struct {
   int is_input;     /* 1 if backed by rt->input (TAG_SPAN) */
   uint32_t pos;
   uint32_t end;
-  uint64_t imm_word; /* big-endian scratch word if orig_val was TAG_IMM */
-  uint8_t imm_bytes[24];
+  uint8_t imm_bytes[24]; /* the bits if orig_val was TAG_IMM */
 } UKernIn;
 
 typedef struct {
@@ -1746,29 +1503,24 @@ typedef struct {
 } UKernStack;
 
 static inline void uvm_kin_init(UVMRuntime *rt, UKernIn *ki, UVal v, int32_t sid) {
-  ki->orig_val = v;
   uint64_t low = v & 3ULL;
+  ki->orig_val = v;
+  ki->pbuf = NULL;
+  ki->is_input = low == UTAG_SPAN;
+  ki->pos = 0u;
   if (low == UTAG_IMM) {
-    uint32_t len = uvm_imm_len(v);
     memset(ki->imm_bytes, 0, sizeof(ki->imm_bytes));
     uvm_store_be64(ki->imm_bytes, uvm_imm_bits_msb(v));
     ki->bytes = ki->imm_bytes;
-    ki->pbuf = NULL;
-    ki->is_input = 0;
-    ki->pos = 0u;
-    ki->end = len;
+    ki->end = uvm_imm_len(v);
   } else if (low == UTAG_SPAN) {
-    uint32_t s = uvm_span_start(v);
     ki->bytes = rt->input;
-    ki->pbuf = NULL;
-    ki->is_input = 1;
-    ki->pos = s;
-    ki->end = uvm_resolve_span_end(rt, s, uvm_span_end(v), sid);
+    ki->pos = uvm_span_start(v);
+    ki->end = uvm_resolve_span_end(rt, ki->pos, uvm_span_end(v), sid);
   } else if (low == UTAG_PACKED) {
-    UPackedSlice *ps = (UPackedSlice *)(uintptr_t)(v & ~(uint64_t)3ULL);
+    UPackedSlice *ps = (UPackedSlice *)uvm_ptr(v);
     ki->bytes = ps->buf->data;
     ki->pbuf = ps->buf;
-    ki->is_input = 0;
     ki->pos = ps->start_bit;
     ki->end = ps->end_bit;
   } else {
@@ -1776,23 +1528,13 @@ static inline void uvm_kin_init(UVMRuntime *rt, UKernIn *ki, UVal v, int32_t sid
     UBitWriter bw;
     uvm_bw_init(rt, &bw, 128u);
     uvm_emit_val_to_bw(rt, &bw, v, sid, 0);
-    uint32_t nbits = uvm_bw_finish_bytes(rt, &bw);
+    ki->end = uvm_bw_finish_bytes(rt, &bw);
     ki->bytes = bw.buf;
-    ki->pbuf = NULL;
-    ki->is_input = 0;
-    ki->pos = 0u;
-    ki->end = nbits;
   }
 }
 
 static inline void uvm_kout_init(UKernOut *ko) {
-  ko->has_push = 0;
-  ko->unsh_buf = NULL;
-  ko->unsh_cap_bytes = 0u;
-  ko->unsh_start = 0u;
-  ko->unsh_end = 0u;
-  ko->final_val = UVAL_FAIL;
-  ko->closed = 0;
+  *ko = (UKernOut){ 0 };
 }
 
 static inline void uvm_kout_push_bits(UVMRuntime *rt, UKernOut *ko, uint32_t word, uint32_t w) {
@@ -1804,24 +1546,26 @@ static inline void uvm_kout_push_bits(UVMRuntime *rt, UKernOut *ko, uint32_t wor
   uvm_bw_write_u32(rt, &ko->push_bw, word, w);
 }
 
+/* `size` zero bytes and guard bytes after them */
+static uint8_t *uvm_scratch_zeroed(UVMRuntime *rt, uint32_t size) {
+  uint8_t *bytes = (uint8_t *)uvm_scratch_alloc(rt, (size_t)size + 24u);
+  memset(bytes, 0, (size_t)size + 24u);
+  return bytes;
+}
+
 static void uvm_kout_unshift_bits(UVMRuntime *rt, UKernOut *ko, uint32_t word, uint32_t w) {
   if (w == 0u) return;
   if (!ko->unsh_buf) {
-    uint32_t cap = 256u;
-    ko->unsh_buf = (uint8_t *)uvm_scratch_alloc(rt, (size_t)cap + 24u);
-    memset(ko->unsh_buf, 0, cap + 24u);
-    ko->unsh_cap_bytes = cap;
-    ko->unsh_start = (cap - 16u) * 8u; /* leave 128 bits tail room for small tail splice! */
+    ko->unsh_cap_bytes = 256u;
+    ko->unsh_buf = uvm_scratch_zeroed(rt, ko->unsh_cap_bytes);
+    ko->unsh_start = (ko->unsh_cap_bytes - 16u) * 8u; /* leave 128 bits tail room for small tail splice! */
     ko->unsh_end = ko->unsh_start;
   } else if (ko->unsh_start < w) {
-    uint32_t old_cap = ko->unsh_cap_bytes;
-    uint32_t new_cap = old_cap * 2u;
-    while ((new_cap - old_cap) * 8u < w + 256u) new_cap *= 2u;
-    uint8_t *nbuf = (uint8_t *)uvm_scratch_alloc(rt, (size_t)new_cap + 24u);
-    uint32_t delta_bytes = new_cap - old_cap;
-    memset(nbuf, 0, delta_bytes);
-    memcpy(nbuf + delta_bytes, ko->unsh_buf, old_cap);
-    memset(nbuf + new_cap, 0, 24u);
+    uint32_t new_cap = ko->unsh_cap_bytes * 2u;
+    while ((new_cap - ko->unsh_cap_bytes) * 8u < w + 256u) new_cap *= 2u;
+    uint32_t delta_bytes = new_cap - ko->unsh_cap_bytes;
+    uint8_t *nbuf = uvm_scratch_zeroed(rt, new_cap);
+    memcpy(nbuf + delta_bytes, ko->unsh_buf, ko->unsh_cap_bytes);
     ko->unsh_buf = nbuf;
     ko->unsh_cap_bytes = new_cap;
     ko->unsh_start += delta_bytes * 8u;
@@ -1832,82 +1576,45 @@ static void uvm_kout_unshift_bits(UVMRuntime *rt, UKernOut *ko, uint32_t word, u
 }
 
 static UVal uvm_raw_bits_to_val(UVMRuntime *rt, const uint8_t *bytes, uint32_t start, uint32_t end, int32_t out_sid) {
-  uint32_t len = end - start;
-  if (len <= 56u) {
-    return uvm_make_imm_from_bytes(bytes, start, len);
-  }
-  uint32_t headroom = UVM_PACKED_HEADROOM_BITS;
-  uint32_t cap_bytes = (headroom + len + 63u) >> 3;
-  UPackedBuf *pb = uvm_packed_buf_alloc(rt, cap_bytes);
-  memset(pb->data, 0, headroom >> 3);
-  if ((start & 7u) == 0u) {
-    uint32_t nbytes = (len + 7u) >> 3;
-    memcpy(pb->data + (headroom >> 3), bytes + (start >> 3), nbytes);
-  } else {
-    uint32_t dpos = headroom, spos = start, rem = len;
-    while (rem >= 56u) {
-      uvm_write_bits_at(pb->data, dpos, uvm_peek_msb64(bytes, spos), 56u);
-      dpos += 56u;
-      spos += 56u;
-      rem -= 56u;
-    }
-    if (rem > 0u) uvm_write_bits_at(pb->data, dpos, uvm_peek_msb64(bytes, spos), rem);
-  }
   (void)out_sid;
-  return uvm_make_packed_slice_adopt(rt, pb, headroom, headroom + len);
+  if (end - start <= 56u) return uvm_make_imm_from_bytes(bytes, start, end - start);
+  return uvm_pack(rt, UVAL_FAIL, 0u, 0u, bytes, start, end - start);
 }
 
-static void uvm_kout_finalize(UVMRuntime *rt, UKernOut *ko, UKernIn *spliced_in, int32_t out_sid) {
-  if (ko->closed) return;
-  ko->closed = 1;
+/* What is left of an input, without a copy where possible */
+static UVal uvm_kin_rest(UVMRuntime *rt, const UKernIn *ki, int32_t sid) {
+  int is_long = ki->end - ki->pos > 56u;
+  if (is_long && ki->is_input) return uvm_make_span(ki->pos, ki->end);
+  if (is_long && ki->pbuf) return uvm_make_packed_slice_share(rt, ki->pbuf, ki->pos, ki->end);
+  return uvm_raw_bits_to_val(rt, ki->bytes, ki->pos, ki->end, sid);
+}
 
+static UVal uvm_kout_value(UVMRuntime *rt, UKernOut *ko, const UKernIn *spliced_in, int32_t out_sid) {
   uint32_t push_len = ko->has_push ? ((ko->push_bw.byte_pos << 3) + ko->push_bw.acc_bits) : 0u;
   uint32_t unsh_len = ko->unsh_end - ko->unsh_start;
   uint32_t tail_len = spliced_in ? (spliced_in->end - spliced_in->pos) : 0u;
   uint32_t total = push_len + unsh_len + tail_len;
 
   /* Case 1: Pure zero-copy splice (`push_len == 0 && unsh_len == 0`)! */
-  if (push_len == 0u && unsh_len == 0u && spliced_in) {
-    if (total <= 56u) {
-      ko->final_val = uvm_make_imm_from_bytes(spliced_in->bytes, spliced_in->pos, total);
-      return;
-    }
-    if (spliced_in->is_input) {
-      ko->final_val = uvm_make_span(spliced_in->pos, spliced_in->end);
-      return;
-    }
-    if (spliced_in->pbuf) {
-      ko->final_val = uvm_make_packed_slice_share(rt, spliced_in->pbuf, spliced_in->pos, spliced_in->end);
-      return;
-    }
-    ko->final_val = uvm_raw_bits_to_val(rt, spliced_in->bytes, spliced_in->pos, spliced_in->end, out_sid);
-    return;
-  }
+  if (push_len == 0u && unsh_len == 0u && spliced_in) return uvm_kin_rest(rt, spliced_in, out_sid);
 
   /* Case 2: Only unshift + tiny tail (e.g. `_lsb_add` unshifting sum bits onto 2-bit `|_`)! */
-  if (push_len == 0u && unsh_len > 0u) {
-    if (tail_len == 0u) {
-      ko->final_val = uvm_raw_bits_to_val(rt, ko->unsh_buf, ko->unsh_start, ko->unsh_end, out_sid);
-      return;
-    }
-    if (tail_len <= 56u && (ko->unsh_end + tail_len <= ko->unsh_cap_bytes * 8u)) {
+  if (push_len == 0u && unsh_len > 0u && tail_len <= 56u && ko->unsh_end + tail_len <= ko->unsh_cap_bytes * 8u) {
+    if (tail_len > 0u) {
       uvm_write_bits_at(ko->unsh_buf, ko->unsh_end, uvm_peek_msb64(spliced_in->bytes, spliced_in->pos), tail_len);
       ko->unsh_end += tail_len;
-      ko->final_val = uvm_raw_bits_to_val(rt, ko->unsh_buf, ko->unsh_start, ko->unsh_end, out_sid);
-      return;
     }
+    return uvm_raw_bits_to_val(rt, ko->unsh_buf, ko->unsh_start, ko->unsh_end, out_sid);
   }
 
   /* Case 3: Small prefix pushed ahead of a unique TAG_PACKED buffer with headroom! */
-  if (unsh_len == 0u && push_len > 0u && push_len <= 56u && spliced_in && spliced_in->pbuf &&
-      (spliced_in->orig_val & 3ULL) == UTAG_PACKED) {
-    UPackedSlice *ps = (UPackedSlice *)(uintptr_t)(spliced_in->orig_val & ~(uint64_t)3ULL);
-    if (ps->hdr.rc == 1u && ps->buf->hdr.rc == 1u && spliced_in->pos >= push_len && total > 56u) {
+  if (unsh_len == 0u && push_len > 0u && push_len <= 56u && total > 56u && spliced_in && spliced_in->pbuf) {
+    const UPackedSlice *ps = (const UPackedSlice *)uvm_ptr(spliced_in->orig_val);
+    if (ps->hdr.rc == 1u && ps->buf->hdr.rc == 1u && spliced_in->pos >= push_len) {
       uvm_bw_finish_bytes(rt, &ko->push_bw);
       uint32_t new_start = spliced_in->pos - push_len;
       uvm_write_bits_at(ps->buf->data, new_start, uvm_peek_msb64(ko->push_bw.buf, 0u), push_len);
-      ko->final_val = uvm_make_packed_slice_share(rt, ps->buf, new_start, spliced_in->end);
-      return;
+      return uvm_make_packed_slice_share(rt, ps->buf, new_start, spliced_in->end);
     }
   }
 
@@ -1916,14 +1623,16 @@ static void uvm_kout_finalize(UVMRuntime *rt, UKernOut *ko, UKernIn *spliced_in,
     uvm_bw_init(rt, &ko->push_bw, ((total + 7u) >> 3) + 32u);
     ko->has_push = 1;
   }
-  if (unsh_len > 0u) {
-    uvm_bw_copy_bits(rt, &ko->push_bw, ko->unsh_buf, ko->unsh_start, ko->unsh_end);
-  }
-  if (tail_len > 0u) {
-    uvm_bw_copy_bits(rt, &ko->push_bw, spliced_in->bytes, spliced_in->pos, spliced_in->end);
-  }
+  uvm_bw_copy_bits(rt, &ko->push_bw, ko->unsh_buf, ko->unsh_start, ko->unsh_end);
+  if (spliced_in) uvm_bw_copy_bits(rt, &ko->push_bw, spliced_in->bytes, spliced_in->pos, spliced_in->end);
   uint32_t final_bits = uvm_bw_finish_bytes(rt, &ko->push_bw);
-  ko->final_val = uvm_raw_bits_to_val(rt, ko->push_bw.buf, 0u, final_bits, out_sid);
+  return uvm_raw_bits_to_val(rt, ko->push_bw.buf, 0u, final_bits, out_sid);
+}
+
+static void uvm_kout_finalize(UVMRuntime *rt, UKernOut *ko, UKernIn *spliced_in, int32_t out_sid) {
+  if (ko->closed) return;
+  ko->closed = 1;
+  ko->final_val = uvm_kout_value(rt, ko, spliced_in, out_sid);
 }
 
 static inline void uvm_kout_handoff_adopt(UVMRuntime *rt, UKernOut *ko, UVal tail_val, int32_t out_sid) {
@@ -1939,17 +1648,8 @@ static inline void uvm_kout_handoff_adopt(UVMRuntime *rt, UKernOut *ko, UVal tai
 }
 
 static UVal uvm_kslice_remaining(UVMRuntime *rt, const UKernIn *ki, int32_t sid) {
-  uint32_t len = ki->end - ki->pos;
-  if (len <= 56u || UVM_SCHEMAS[sid].repr == UREPR_IMM) {
-    return uvm_make_imm_from_bytes(ki->bytes, ki->pos, len);
-  }
-  if (ki->is_input) {
-    return uvm_make_span(ki->pos, ki->end);
-  }
-  if (ki->pbuf) {
-    return uvm_make_packed_slice_share(rt, ki->pbuf, ki->pos, ki->end);
-  }
-  return uvm_raw_bits_to_val(rt, ki->bytes, ki->pos, ki->end, sid);
+  if (UVM_SCHEMAS[sid].repr == UREPR_IMM) return uvm_make_imm_from_bytes(ki->bytes, ki->pos, ki->end - ki->pos);
+  return uvm_kin_rest(rt, ki, sid);
 }
 
 /* Kernel LIFO bit-stack helpers (`stack s : bits`) */
@@ -1962,11 +1662,11 @@ static inline void uvm_kstack_init(UKernStack *ks) {
 
 static inline void uvm_kstack_push(UVMRuntime *rt, UKernStack *ks, uint32_t word, uint32_t w) {
   if (w == 0u) return;
-  if (((ks->len_bits + w + 7u) >> 3) + 16u > ks->cap_bytes) {
+  uint32_t needed = ((ks->len_bits + w + 7u) >> 3) + 16u;
+  if (needed > ks->cap_bytes) {
     uint32_t ncap = ks->cap_bytes * 2u;
-    while (((ks->len_bits + w + 7u) >> 3) + 16u > ncap) ncap *= 2u;
-    uint8_t *nbuf = (uint8_t *)uvm_scratch_alloc(rt, (size_t)ncap + 16u);
-    memset(nbuf, 0, ncap + 16u);
+    while (needed > ncap) ncap *= 2u;
+    uint8_t *nbuf = uvm_scratch_zeroed(rt, ncap);
     memcpy(nbuf, ks->buf, (ks->len_bits + 7u) >> 3);
     ks->buf = nbuf;
     ks->cap_bytes = ncap;
@@ -1993,8 +1693,6 @@ static inline uint32_t uvm_kstack_pop(UKernStack *ks, uint32_t w) {
   return res;
 }
 
-/* Synchronous MWTR table loops!
- * Returns: 2 = goto short fallback, 3 = goto exit (`*exit_out`), 4 = fail */
 static inline uint32_t uvm_compress_bits(uint32_t val, int32_t width, uint32_t mask) {
   uint32_t out = 0u;
   int32_t bit_pos = 0;
@@ -2011,60 +1709,47 @@ static inline uint32_t uvm_load_u32_le(const uint8_t *p) {
   return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+static inline uint32_t uvm_table_peek(const UKernIn *in, int32_t raw_bits, int32_t mask) {
+  uint32_t bits = uvm_peek_u32(in->bytes, in->pos, (uint32_t)raw_bits);
+  return mask >= 0 ? uvm_compress_bits(bits, raw_bits, (uint32_t)mask) : bits;
+}
+
+static inline void uvm_table_emit(UVMRuntime *rt, UKernOut *out, int32_t unshift, const uint8_t *word, uint32_t w) {
+  if (!out || w == 0u) return;
+  if (unshift) uvm_kout_unshift_bits(rt, out, uvm_load_u32_le(word), w);
+  else uvm_kout_push_bits(rt, out, uvm_load_u32_le(word), w);
+}
+
+/* Synchronous MWTR table loops! Every 16-byte entry holds what to do next (0 = next state, 1 = exit,
+ * 2 = short fallback, 3 = fail), the next state or exit, the widths to shift and to emit, and the words to emit.
+ * Returns: 2 = goto short fallback, 3 = goto exit (`*exit_out`), 4 = fail */
 static int uvm_exec_chunk_table(
   UVMRuntime *rt, const UTableMeta *tm, int32_t *q_reg,
   UKernIn *in0, UKernIn *in1, UKernOut *out0, UKernOut *out1, int32_t *exit_out
 ) {
   int32_t q = q_reg ? *q_reg : 0;
-  const uint32_t raw0 = (uint32_t)tm->raw_bits0;
-  const uint32_t raw1 = (uint32_t)tm->raw_bits1;
-
-  for (;;) {
-    if (in0->end - in0->pos < raw0) {
-      if (q_reg) *q_reg = q;
-      return 2;
-    }
-    if (in1 && (in1->end - in1->pos < raw1)) {
-      if (q_reg) *q_reg = q;
-      return 2;
-    }
-    uint32_t r0 = raw0 ? uvm_peek_u32(in0->bytes, in0->pos, raw0) : 0u;
-    if (tm->mask0 >= 0) r0 = uvm_compress_bits(r0, tm->raw_bits0, (uint32_t)tm->mask0);
-    uint32_t idx = ((uint32_t)q << tm->eff_bits0) | r0;
-    if (in1) {
-      uint32_t r1 = raw1 ? uvm_peek_u32(in1->bytes, in1->pos, raw1) : 0u;
-      if (tm->mask1 >= 0) r1 = uvm_compress_bits(r1, tm->raw_bits1, (uint32_t)tm->mask1);
-      idx = (idx << tm->eff_bits1) | r1;
-    }
+  int result = 2;
+  while (in0->end - in0->pos >= (uint32_t)tm->raw_bits0 && (!in1 || in1->end - in1->pos >= (uint32_t)tm->raw_bits1)) {
+    uint32_t idx = ((uint32_t)q << tm->eff_bits0) | uvm_table_peek(in0, tm->raw_bits0, tm->mask0);
+    if (in1) idx = (idx << tm->eff_bits1) | uvm_table_peek(in1, tm->raw_bits1, tm->mask1);
     const uint8_t *e = tm->entries + ((size_t)idx << 4);
-    uint8_t kcode = e[0];
-    if (kcode == 2u) {
-      if (q_reg) *q_reg = q;
-      return 2;
+    if (e[0] >= 2u) {
+      result = e[0] == 2u ? 2 : 4;
+      break;
     }
-    if (kcode == 3u) return 4;
-
     in0->pos += e[2];
     if (in1) in1->pos += e[3];
-
-    if (out0 && e[4] > 0u) {
-      uint32_t ew0 = uvm_load_u32_le(e + 8);
-      if (tm->out_mode0) uvm_kout_unshift_bits(rt, out0, ew0, e[4]);
-      else uvm_kout_push_bits(rt, out0, ew0, e[4]);
-    }
-    if (out1 && e[5] > 0u) {
-      uint32_t ew1 = uvm_load_u32_le(e + 12);
-      if (tm->out_mode1) uvm_kout_unshift_bits(rt, out1, ew1, e[5]);
-      else uvm_kout_push_bits(rt, out1, ew1, e[5]);
-    }
-
-    if (kcode == 1u) {
-      if (q_reg) *q_reg = q;
+    uvm_table_emit(rt, out0, tm->out_mode0, e + 8, e[4]);
+    uvm_table_emit(rt, out1, tm->out_mode1, e + 12, e[5]);
+    if (e[0] == 1u) {
       *exit_out = e[1];
-      return 3;
+      result = 3;
+      break;
     }
     q = e[1];
   }
+  if (q_reg) *q_reg = q;
+  return result;
 }
 
 static int uvm_exec_stack_table(
@@ -2072,64 +1757,38 @@ static int uvm_exec_stack_table(
   UKernIn *in0, UKernStack *st, UKernOut *out0, int32_t *exit_out
 ) {
   int32_t q = q_reg ? *q_reg : 0;
-  const uint32_t raw0 = (uint32_t)tm->raw_bits0;
-
-  for (;;) {
-    if (in0->end - in0->pos < raw0) {
-      if (q_reg) *q_reg = q;
-      return 2;
-    }
-    uint32_t sb = raw0 ? uvm_peek_u32(in0->bytes, in0->pos, raw0) : 0u;
+  int result = 2;
+  while (in0->end - in0->pos >= (uint32_t)tm->raw_bits0) {
+    uint32_t sb = uvm_table_peek(in0, tm->raw_bits0, -1);
     uint32_t d = st->len_bits < (uint32_t)tm->w_stack ? st->len_bits : (uint32_t)tm->w_stack;
-    uint32_t st_code = 0u;
-    if (tm->mask0 == 1) {
-      st_code = d;
-    } else if (d > 0u) {
-      st_code = ((1u << d) - 1u) + uvm_kstack_peek_top(st, d);
-    }
-    uint32_t idx = ((((uint32_t)q << raw0) | sb) * (uint32_t)tm->stack_stride) + st_code;
+    /* `mask0` says that only the depth of the stack counts */
+    uint32_t st_code = tm->mask0 == 1 ? d : ((1u << d) - 1u) + uvm_kstack_peek_top(st, d);
+    uint32_t idx = (((uint32_t)q << tm->raw_bits0) | sb) * (uint32_t)tm->stack_stride + st_code;
     const uint8_t *e = tm->entries + ((size_t)idx << 4);
-    uint8_t kcode = e[0];
-    if (kcode == 2u) {
-      if (q_reg) *q_reg = q;
-      return 2;
+    if (e[0] >= 2u) {
+      result = e[0] == 2u ? 2 : 4;
+      break;
     }
-    if (kcode == 3u) return 4;
-
     in0->pos += e[2];
-    if (e[3] > 0u) uvm_kstack_pop(st, e[3]);
-    if (e[4] > 0u) uvm_kstack_push(rt, st, uvm_load_u32_le(e + 8), e[4]);
-    if (e[5] > 0u) {
-      uint32_t ew = uvm_load_u32_le(e + 12);
-      if (tm->out_mode0) uvm_kout_unshift_bits(rt, out0, ew, e[5]);
-      else uvm_kout_push_bits(rt, out0, ew, e[5]);
-    }
-    if (kcode == 1u) {
-      if (q_reg) *q_reg = q;
+    uvm_kstack_pop(st, e[3]);
+    uvm_kstack_push(rt, st, uvm_load_u32_le(e + 8), e[4]);
+    uvm_table_emit(rt, out0, tm->out_mode0, e + 12, e[5]);
+    if (e[0] == 1u) {
       *exit_out = e[1];
-      return 3;
+      result = 3;
+      break;
     }
     q = e[1];
   }
+  if (q_reg) *q_reg = q;
+  return result;
 }
 
 static int uvm_exec_fsm_table(
   UVMRuntime *rt, const UTableMeta *tm, UKernIn *in0,
   UKernOut *out0, UKernOut *out1, int32_t *exit_out
 ) {
-  const uint32_t raw0 = (uint32_t)tm->raw_bits0;
-  if (in0->end - in0->pos < raw0) return 2;
-  uint32_t idx = raw0 ? uvm_peek_u32(in0->bytes, in0->pos, raw0) : 0u;
-  const uint8_t *e = tm->entries + ((size_t)idx << 4);
-  uint8_t kcode = e[0];
-  if (kcode == 2u) return 2;
-  if (kcode == 3u) return 4;
-
-  in0->pos += e[2];
-  if (out0 && e[4] > 0u) uvm_kout_push_bits(rt, out0, uvm_load_u32_le(e + 8), e[4]);
-  if (out1 && e[5] > 0u) uvm_kout_push_bits(rt, out1, uvm_load_u32_le(e + 12), e[5]);
-  *exit_out = e[1];
-  return 3;
+  return uvm_exec_chunk_table(rt, tm, NULL, in0, NULL, out0, out1, exit_out);
 }
 
 /* =========================================================================
@@ -2137,23 +1796,11 @@ static int uvm_exec_fsm_table(
  * ========================================================================= */
 
 static void uvm_ensure_val_stack(UVMRuntime *rt, uint32_t needed) {
-  if (needed <= rt->val_cap) return;
-  uint32_t ncap = rt->val_cap ? rt->val_cap * 2u : 512u;
-  while (ncap < needed) ncap *= 2u;
-  UVal *next = (UVal *)uvm_arena_alloc_from(rt, &rt->chunks, &rt->cur_chunk, (size_t)ncap * sizeof(UVal));
-  if (rt->val_top > 0u) memcpy(next, rt->val_stack, (size_t)rt->val_top * sizeof(UVal));
-  rt->val_stack = next;
-  rt->val_cap = ncap;
+  UVM_RESERVE(rt, &rt->heap, rt->val_stack, rt->val_top, needed, rt->val_cap, 512u);
 }
 
 static inline void uvm_push_cont(UVMRuntime *rt, int32_t resume_pc, uint32_t caller_base, int32_t out_slot) {
-  if (rt->cont_top == rt->cont_cap) {
-    uint32_t ncap = rt->cont_cap ? rt->cont_cap * 2u : 256u;
-    UContFrame *next = (UContFrame *)uvm_arena_alloc_from(rt, &rt->chunks, &rt->cur_chunk, (size_t)ncap * sizeof(UContFrame));
-    if (rt->cont_top > 0u) memcpy(next, rt->cont_stack, (size_t)rt->cont_top * sizeof(UContFrame));
-    rt->cont_stack = next;
-    rt->cont_cap = ncap;
-  }
+  UVM_RESERVE(rt, &rt->heap, rt->cont_stack, rt->cont_top, rt->cont_top + 1u, rt->cont_cap, 256u);
   rt->cont_stack[rt->cont_top++] = (UContFrame){ resume_pc, (int32_t)caller_base, out_slot, 0 };
   rt->stat_cont_pushes++;
 }
@@ -2162,13 +1809,7 @@ static inline void uvm_push_spec(
   UVMRuntime *rt, int32_t fail_pc, uint32_t cont_depth, uint32_t val_top,
   uint32_t frame_base, int32_t slot_lo, int32_t slot_hi
 ) {
-  if (rt->spec_top == rt->spec_cap) {
-    uint32_t ncap = rt->spec_cap ? rt->spec_cap * 2u : 64u;
-    USpecFrame *next = (USpecFrame *)uvm_arena_alloc_from(rt, &rt->chunks, &rt->cur_chunk, (size_t)ncap * sizeof(USpecFrame));
-    if (rt->spec_top > 0u) memcpy(next, rt->spec_stack, (size_t)rt->spec_top * sizeof(USpecFrame));
-    rt->spec_stack = next;
-    rt->spec_cap = ncap;
-  }
+  UVM_RESERVE(rt, &rt->heap, rt->spec_stack, rt->spec_top, rt->spec_top + 1u, rt->spec_cap, 64u);
   rt->spec_stack[rt->spec_top++] = (USpecFrame){ fail_pc, cont_depth, val_top, frame_base, slot_lo, slot_hi };
 }
 
@@ -2198,22 +1839,13 @@ static UVal uvm_read_provider_output(
   UVMRuntime *rt, const uint8_t *raw, uint32_t size,
   const uint8_t *header, uint32_t header_bits, int32_t sid
 ) {
-  if (!raw || size > UVM_SPAN_MAX_BIT / 8u || size * 8u < header_bits) return UVAL_FAIL;
-  uint32_t full = header_bits >> 3;
-  uint32_t rem = header_bits & 7u;
-  uint8_t mask = (uint8_t)(0xffu << (8u - rem));
-  if (memcmp(raw, header, full) != 0 ||
-      (rem != 0u && (raw[full] & mask) != (header[full] & mask))) return UVAL_FAIL;
+  if (!raw || size > UVM_SPAN_MAX_BIT / 8u || !uvm_starts_with(raw, size * 8u, header, header_bits)) return UVAL_FAIL;
 
   /* The bit reader needs a guard, including for host-owned frames. */
-  uint8_t *bytes = (uint8_t *)uvm_scratch_alloc(rt, (size_t)size + 24u);
+  uint8_t *bytes = uvm_scratch_zeroed(rt, size);
   memcpy(bytes, raw, size);
-  memset(bytes + size, 0, 24u);
-  uint32_t limit = size * 8u;
-  uint32_t end = uvm_scan_payload(rt, bytes, header_bits, limit, sid, 2);
-  if (end == UINT32_MAX || limit - end >= 8u ||
-      uvm_peek_u32(bytes, end, limit - end) != 0u) return UVAL_FAIL;
-  return uvm_raw_bits_to_val(rt, bytes, header_bits, end, sid);
+  uint32_t end = uvm_scan_payload(rt, bytes, header_bits, size * 8u, sid, 2);
+  return uvm_ends_at(bytes, end, size * 8u) ? uvm_raw_bits_to_val(rt, bytes, header_bits, end, sid) : UVAL_FAIL;
 }
 
 static int32_t uvm_try_wire_provider(
@@ -2268,31 +1900,11 @@ static int32_t uvm_try_wire_provider(
 
 static void uvm_reset_arenas(UVMRuntime *rt) {
   /* Bump storage and freelists are reused between complete requests. */
-  for (UChunk *c = rt->chunks; c; c = c->next) c->used = 0u;
-  rt->cur_chunk = NULL;
-  for (uint32_t i = 0; i < UVM_NUM_POOLS; i++) rt->pools[i] = NULL;
-
-  for (UChunk *c = rt->scratch_chunks; c; c = c->next) c->used = 0u;
-  rt->cur_scratch = NULL;
-
-  rt->drop_stack = NULL;
-  rt->drop_cap = 0u;
-  rt->scan_stack = NULL;
-  rt->scan_cap = 0u;
-  rt->active_bit = NULL;
-  rt->active_cap = 0u;
-  rt->emit_stack = NULL;
-  rt->emit_cap = 0u;
-  rt->val_stack = NULL;
-  rt->val_cap = 0u;
-  rt->val_top = 0u;
-  rt->cont_stack = NULL;
-  rt->cont_cap = 0u;
-  rt->cont_top = 0u;
-  rt->spec_stack = NULL;
-  rt->spec_cap = 0u;
-  rt->spec_top = 0u;
-  rt->live_rc_objects = 0;
+  uvm_empty_chunks(rt->heap.chunks);
+  uvm_empty_chunks(rt->scratch.chunks);
+  rt->heap.cur = rt->scratch.cur = NULL;
+  size_t first = offsetof(UVMRuntime, pools);
+  memset((uint8_t *)rt + first, 0, offsetof(UVMRuntime, stat_heap_allocs) - first);
 }
 
 static uint8_t *uvm_prepare_runtime(UVMRuntime *rt, uint32_t size) {
@@ -2308,32 +1920,20 @@ static uint8_t *uvm_prepare_runtime(UVMRuntime *rt, uint32_t size) {
     UChunk *sc_ch = uvm_raw_alloc_chunk(rt, sc_bytes);
     rt->split_cache = (USplitEntry *)uvm_chunk_base(sc_ch);
 #else
-    rt->split_cache = (USplitEntry *)calloc(UVM_SPLIT_CACHE_SIZE, sizeof(USplitEntry));
+    rt->split_cache = (USplitEntry *)malloc(sc_bytes);
     if (!rt->split_cache) uvm_trap("split_cache calloc failed");
     rt->arena_reserved_bytes += sc_bytes;
 #endif
-    memset(rt->split_cache, 0, sc_bytes);
+    rt->split_epoch = UINT32_MAX;
+  }
+  if (++rt->split_epoch == 0u) {
+    memset(rt->split_cache, 0, (size_t)UVM_SPLIT_CACHE_SIZE * sizeof(USplitEntry));
     rt->split_epoch = 1u;
-  } else {
-    rt->split_epoch++;
-    if (rt->split_epoch == 0u) {
-      memset(rt->split_cache, 0, (size_t)UVM_SPLIT_CACHE_SIZE * sizeof(USplitEntry));
-      rt->split_epoch = 1u;
-    }
   }
 #endif
 
-  rt->stat_heap_allocs = 0u;
-  rt->stat_heap_reuses = 0u;
-  rt->stat_packed_allocs = 0u;
-  rt->stat_split_hits = 0u;
-  rt->stat_cont_pushes = 0u;
-  rt->stat_kernel_calls = 0u;
-#ifdef UVM_WIRE_PROVIDERS
-  rt->provider_stats = (UVMWireProviderStats){ 0u, 0u, 0u };
-  rt->provider_fault = 0;
-  rt->provider_active = 0;
-#endif
+  size_t counters = offsetof(UVMRuntime, stat_heap_allocs);
+  memset((uint8_t *)rt + counters, 0, sizeof(*rt) - counters);
 
   rt->input_bytes = size;
   rt->input = (uint8_t *)uvm_scratch_alloc(rt, (size_t)size + 24u);
@@ -2354,28 +1954,18 @@ static int uvm_run_runtime(UVMRuntime *rt, int trusted) {
   if (hdr_bits < 0) return 2;
 
   uint32_t in_total_bits = rt->input_bytes * 8u;
-  uint32_t end_bit;
-  uint32_t payload_end;
+  int32_t fixed_bits = UVM_SCHEMAS[UVM_IN_SCHEMA_ID].fixed_bits;
+  uint32_t end_bit = UVM_SPAN_LAZY_END;
   if (!trusted) {
     end_bit = uvm_scan_payload(rt, rt->input, (uint32_t)hdr_bits, in_total_bits, UVM_IN_SCHEMA_ID, 1);
-    if (end_bit == UINT32_MAX || in_total_bits - end_bit >= 8u) return 2;
-    uint32_t pad_bits = in_total_bits - end_bit;
-    if (pad_bits > 0u && uvm_peek_u32(rt->input, end_bit, pad_bits) != 0u) return 2;
-    payload_end = end_bit;
-  } else {
-    int32_t fb = UVM_SCHEMAS[UVM_IN_SCHEMA_ID].fixed_bits;
-    if (fb >= 0) {
-      end_bit = (uint32_t)hdr_bits + (uint32_t)fb;
-      if (end_bit > in_total_bits) return 2;
-      payload_end = end_bit;
-    } else {
-      end_bit = UVM_SPAN_LAZY_END;
-      payload_end = in_total_bits;
-    }
+    if (!uvm_ends_at(rt->input, end_bit, in_total_bits)) return 2;
+  } else if (fixed_bits >= 0) {
+    end_bit = (uint32_t)hdr_bits + (uint32_t)fixed_bits;
+    if (end_bit > in_total_bits) return 2;
   }
 
   rt->payload_start = (uint32_t)hdr_bits;
-  rt->payload_end = payload_end;
+  rt->payload_end = end_bit < in_total_bits ? end_bit : in_total_bits;
 
   UVal root_in = uvm_slice_to_val(rt, rt->input, 1, NULL, (uint32_t)hdr_bits, end_bit, UVM_IN_SCHEMA_ID);
   UVal result = uvm_eval_entry(rt, root_in);
@@ -2532,17 +2122,11 @@ UVMWireInstance *uvm_wire_registry_instance_new(
   for (uint32_t i = 0; i < slot_count; i++) {
     UBoundWireSlot *bound = &registry->slots[i];
     for (uint32_t j = 0; j < row_count; j++) {
-      if (uvm_wire_provider_matches(&slots[i], &rows[j], capabilities, capability_count)) bound->count++;
-    }
-    if (!bound->count) continue;
-    bound->providers = (UBoundWireProvider *)calloc(bound->count, sizeof(UBoundWireProvider));
-    if (!bound->providers) goto allocation_failed;
-    uint32_t next = 0u;
-    for (uint32_t j = 0; j < row_count; j++) {
       const UVMWireProvider *row = &rows[j];
-      if (uvm_wire_provider_matches(&slots[i], row, capabilities, capability_count)) {
-        bound->providers[next++] = (UBoundWireProvider){ row->guard, row->invoke, row->context };
-      }
+      if (!uvm_wire_provider_matches(&slots[i], row, capabilities, capability_count)) continue;
+      if (!bound->providers) bound->providers = (UBoundWireProvider *)calloc(row_count, sizeof(UBoundWireProvider));
+      if (!bound->providers) goto allocation_failed;
+      bound->providers[bound->count++] = (UBoundWireProvider){ row->guard, row->invoke, row->context };
     }
   }
   UVMWireInstance *instance = uvm_wire_instance_new(uvm_dispatch_wire_registry, registry);
@@ -2558,8 +2142,8 @@ allocation_failed:
 
 void uvm_wire_instance_free(UVMWireInstance *instance) {
   if (!instance || instance->instance_running) return;
-  uvm_free_chunks(instance->chunks);
-  uvm_free_chunks(instance->scratch_chunks);
+  uvm_free_chunks(instance->heap.chunks);
+  uvm_free_chunks(instance->scratch.chunks);
   free(instance->split_cache);
   if (instance->provider_context_free) instance->provider_context_free(instance->provider_context);
   free(instance);

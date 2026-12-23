@@ -14,9 +14,8 @@
  *      `(moduleKey, entry, MooreKey(S_in))`.
  */
 
-import { KTVMSchemaError, S, cloneAst, createModule } from "./ast.mjs";
+import { KTVMSchemaError, S, cloneAst, createModule, walkStmts } from "./ast.mjs";
 import {
-  compareLabels,
   compileSchemaExprToPlist,
   intersectSchemas,
   isClosedPlist,
@@ -46,21 +45,10 @@ function sanitizeSuffix(str) {
  */
 function analyzeProcAccesses(proc) {
   const accessedVars = new Set();
-  function walk(stmts) {
-    for (const s of stmts) {
-      if (s.op === "demux" || s.op === "project") {
-        accessedVars.add(s.src);
-      } else if (s.op === "mux") {
-        accessedVars.add(s.dst);
-      } else if (s.op === "switch") {
-        for (const arm of s.arms) walk(arm.body);
-        if (s.defaultBody) walk(s.defaultBody);
-      } else if (s.op === "spec") {
-        for (const br of s.branches) walk(br.body);
-      }
-    }
-  }
-  walk(proc.body);
+  walkStmts(proc.body, (s) => {
+    if (s.op === "demux" || s.op === "project") accessedVars.add(s.src);
+    else if (s.op === "mux") accessedVars.add(s.dst);
+  });
   return accessedVars;
 }
 
@@ -101,20 +89,28 @@ export function specializeKTVM(mod, entryName, inputPlistOrList, { useCache = tr
       return { ...SPECIALIZE_CACHE.get(cacheKey), cached: true };
     }
   }
+  const remember = (result) => {
+    if (cacheKey) SPECIALIZE_CACHE.set(cacheKey, result);
+    return result;
+  };
 
   const schemaDecls = new Map((mod.schemas || []).map((s) => [s.name, s]));
   const procMap = new Map((mod.procs || []).map((p) => [p.name, p]));
   const kernelMap = new Map((mod.kernels || []).map((k) => [k.name, k]));
 
-  // If already `mono`, just verify boundary compatibility and derive outputPlists!
-  if (mod.layer === "mono") {
-    const target = procMap.get(entry) || kernelMap.get(entry);
-    if (!target) throw new KTVMSchemaError(`Unknown entry '${entry}'`);
+  const checkInputCount = (target) => {
     if (target.inputs.length !== normalizedInputs.length) {
       throw new KTVMSchemaError(
         `Entry '${entry}' expects ${target.inputs.length} input(s), got ${normalizedInputs.length}`
       );
     }
+  };
+
+  // If already `mono`, just verify boundary compatibility and derive outputPlists!
+  if (mod.layer === "mono") {
+    const target = procMap.get(entry) || kernelMap.get(entry);
+    if (!target) throw new KTVMSchemaError(`Unknown entry '${entry}'`);
+    checkInputCount(target);
     for (let i = 0; i < target.inputs.length; i++) {
       const expected = compileSchemaExprToPlist(target.inputs[i].schema, schemaDecls, { allowOpen: false });
       if (!schemasEquivalent(expected, 0, normalizedInputs[i], 0)) {
@@ -124,16 +120,14 @@ export function specializeKTVM(mod, entryName, inputPlistOrList, { useCache = tr
     const outputPlists = target.outputs.map((o) =>
       mooreMinimize(compileSchemaExprToPlist(o.schema, schemaDecls, { allowOpen: false }), 0).plist
     );
-    const result = {
+    return remember({
       module: mod,
       entry,
       inputPlists: normalizedInputs,
       outputPlists,
       cached: false,
       accessProfiles: {}
-    };
-    if (cacheKey) SPECIALIZE_CACHE.set(cacheKey, result);
-    return result;
+    });
   }
 
   // --- Poly `kTVM-P` -> Mono `kTVM` Specialization ---
@@ -141,11 +135,7 @@ export function specializeKTVM(mod, entryName, inputPlistOrList, { useCache = tr
   if (!entryProc) {
     throw new KTVMSchemaError(`Unknown entry procedure '${entry}'`);
   }
-  if (entryProc.inputs.length !== normalizedInputs.length) {
-    throw new KTVMSchemaError(
-      `Entry '${entry}' expects ${entryProc.inputs.length} input(s), got ${normalizedInputs.length}`
-    );
-  }
+  checkInputCount(entryProc);
 
   // Step 1: Unify every input envelope against entry's contract to bind `$X`
   const entryBindings = new Map();
@@ -197,18 +187,21 @@ export function specializeKTVM(mod, entryName, inputPlistOrList, { useCache = tr
     return rec;
   }
 
+  // Replace each bound parameter `$X` with a synthetic named schema pointing to its concrete plist
+  function bindParams(expr, paramMap) {
+    const env = new Map();
+    for (const [pName, pPlist] of paramMap) env.set(pName, internConcretePlist(pPlist, pName.slice(1)).expr);
+    return substituteSchemaExpr(expr, env);
+  }
+
+  function allDecls() {
+    return new Map([...schemaDecls, ...emittedSchemaDecls.map((d) => [d.name, d])]);
+  }
+
   // Compile a schema AST expression under `paramMap: Map<$X, concretePlist>` to concrete plist
   function evalConcreteSchema(expr, paramMap, concreteFallback = null) {
-    // Replace each bound parameter `$X` with a synthetic named schema pointing to its concrete plist
-    const localDecls = new Map(schemaDecls);
-    const paramExprEnv = new Map();
-    for (const [pName, pPlist] of paramMap.entries()) {
-      const interned = internConcretePlist(pPlist, pName.slice(1));
-      for (const d of emittedSchemaDecls) localDecls.set(d.name, d);
-      paramExprEnv.set(pName, interned.expr);
-    }
-    const subst = substituteSchemaExpr(expr, paramExprEnv);
-    const pl = compileSchemaExprToPlist(subst, localDecls, { allowOpen: true });
+    const bound = bindParams(expr, paramMap);
+    const pl = compileSchemaExprToPlist(bound, paramMap.size > 0 ? allDecls() : schemaDecls, { allowOpen: true });
     if (isClosedPlist(pl)) {
       return mooreMinimize(pl, 0).plist;
     }
@@ -219,6 +212,11 @@ export function specializeKTVM(mod, entryName, inputPlistOrList, { useCache = tr
     throw new KTVMSchemaError(
       `Schema could not be closed statically during boundary specialization (fallback to kVM required)`
     );
+  }
+
+  /** The emitted name and plist of schema `expr` under `paramMap`. */
+  function internSchema(expr, paramMap, hint, concreteFallback = null) {
+    return internConcretePlist(evalConcreteSchema(expr, paramMap, concreteFallback), hint);
   }
 
   // Memoize specialized procedures by `(procName, paramKeys, inputKeys)`
@@ -263,22 +261,15 @@ export function specializeKTVM(mod, entryName, inputPlistOrList, { useCache = tr
     });
 
     const concreteOutputs = proc.outputs.map((out) => {
-      const pl = evalConcreteSchema(out.schema, paramBindings);
-      const rec = internConcretePlist(pl, out.name.slice(1));
+      const rec = internSchema(out.schema, paramBindings, out.name.slice(1));
       return { name: out.name, schema: rec.expr, plist: rec.plist };
     });
 
-    const specRecord = {
-      name: specName,
-      inputs: concreteInputs,
-      outputs: concreteOutputs
-    };
+    const specRecord = { name: specName, inputs: concreteInputs, outputs: concreteOutputs };
     specProcMemo.set(memoKey, specRecord);
 
     // Channel plist environment for rewriting statements
-    const chanPlistMap = new Map();
-    for (const p of concreteInputs) chanPlistMap.set(p.name, p.plist);
-    for (const p of concreteOutputs) chanPlistMap.set(p.name, p.plist);
+    const chanPlistMap = new Map([...concreteInputs, ...concreteOutputs].map((p) => [p.name, p.plist]));
 
     const newBody = rewriteBlock(proc.body, paramBindings, chanPlistMap);
 
@@ -302,25 +293,13 @@ export function specializeKTVM(mod, entryName, inputPlistOrList, { useCache = tr
       switch (s.op) {
         case "chan": {
           // Wait: if a local chan has an open/any schema, try direct eval; otherwise defer?
-          const pl = evalConcreteSchema(s.schema, paramBindings);
-          const rec = internConcretePlist(pl, s.name.slice(1));
+          const rec = internSchema(s.schema, paramBindings, s.name.slice(1));
           chanPlists.set(s.name, rec.plist);
           out.push({ op: "chan", name: s.name, schema: rec.expr });
           break;
         }
-        case "barrier":
-        case "gate":
-        case "splice":
-        case "const_unit":
-        case "tee":
-        case "wrap":
-        case "match":
-          out.push(cloneAst(s));
-          break;
         case "drain": {
-          const srcPl = chanPlists.get(s.src);
-          const pl = evalConcreteSchema(s.schema, paramBindings, srcPl);
-          const rec = internConcretePlist(pl, "d");
+          const rec = internSchema(s.schema, paramBindings, "d", chanPlists.get(s.src));
           out.push({ op: "drain", src: s.src, schema: rec.expr, barrier: s.barrier });
           break;
         }
@@ -338,25 +317,20 @@ export function specializeKTVM(mod, entryName, inputPlistOrList, { useCache = tr
           break;
         }
         case "demux": {
-          const pPl = evalConcreteSchema(s.schema, paramBindings, chanPlists.get(s.src));
-          const rec = internConcretePlist(pPl, "p");
+          const rec = internSchema(s.schema, paramBindings, "p", chanPlists.get(s.src));
           out.push({ op: "demux", src: s.src, schema: rec.expr, fields: cloneAst(s.fields) });
           break;
         }
         case "mux": {
-          const pPl = evalConcreteSchema(s.schema, paramBindings, chanPlists.get(s.dst));
-          const rec = internConcretePlist(pPl, "p");
+          const rec = internSchema(s.schema, paramBindings, "p", chanPlists.get(s.dst));
           out.push({ op: "mux", fields: cloneAst(s.fields), dst: s.dst, schema: rec.expr });
           break;
         }
         case "guard": {
           // Verify concrete channel schema satisfies guard `?$P`, then erase to `splice`!
           const srcPl = chanPlists.get(s.src);
-          const guardPl = compileSchemaExprToPlist(
-            substituteSchemaExpr(s.schema, buildParamExprMap(paramBindings)),
-            buildMergedDecls(),
-            { allowOpen: true }
-          );
+          const bound = bindParams(s.schema, paramBindings);
+          const guardPl = compileSchemaExprToPlist(bound, allDecls(), { allowOpen: true });
           const inter = intersectSchemas(guardPl, srcPl);
           if (!isClosedPlist(inter)) {
             throw new KTVMSchemaError(`Guard on '${s.src}' did not yield a closed schema`);
@@ -414,11 +388,9 @@ export function specializeKTVM(mod, entryName, inputPlistOrList, { useCache = tr
         case "spawn": {
           const targetProc = procMap.get(s.target);
           if (!targetProc) throw new KTVMSchemaError(`Unknown proc '${s.target}'`);
-          const childBindings = new Map();
-          for (let i = 0; i < (targetProc.params || []).length; i++) {
-            const argPl = evalConcreteSchema(s.schemaArgs[i], paramBindings);
-            childBindings.set(targetProc.params[i], argPl);
-          }
+          const childBindings = new Map(
+            (targetProc.params || []).map((p, i) => [p, evalConcreteSchema(s.schemaArgs[i], paramBindings)])
+          );
           const actualIns = s.inputs.map((v) => chanPlists.get(v));
           const specTarget = specializeProc(s.target, childBindings, actualIns);
           out.push({
@@ -432,24 +404,13 @@ export function specializeKTVM(mod, entryName, inputPlistOrList, { useCache = tr
           });
           break;
         }
-        case "exec":
-          out.push(cloneAst(s));
-          break;
         case "switch": {
           // Prune dead arms whose leading tag is absent from the concrete input union!
           const liveArms = [];
           for (const arm of s.arms) {
-            let reachable = true;
-            for (let j = 0; j < arm.patterns.length; j++) {
-              const pat = arm.patterns[j];
-              if (pat.kind === "tag") {
-                const pl = chanPlists.get(s.inputs[j]);
-                if (!unionTagInfo(pl, 0, pat.tag)) {
-                  reachable = false;
-                  break;
-                }
-              }
-            }
+            const reachable = arm.patterns.every((pat, j) =>
+              pat.kind !== "tag" || unionTagInfo(chanPlists.get(s.inputs[j]), 0, pat.tag)
+            );
             if (reachable) {
               liveArms.push({
                 patterns: cloneAst(arm.patterns),
@@ -457,27 +418,23 @@ export function specializeKTVM(mod, entryName, inputPlistOrList, { useCache = tr
               });
             }
           }
-          const newDefault = s.defaultBody
-            ? rewriteBlock(s.defaultBody, paramBindings, chanPlists)
-            : null;
           out.push({
             op: "switch",
             inputs: [...s.inputs],
             arms: liveArms,
-            defaultBody: newDefault
+            defaultBody: s.defaultBody ? rewriteBlock(s.defaultBody, paramBindings, chanPlists) : null
           });
           break;
         }
         case "spec": {
-          const newBranches = s.branches.map((br) => ({
-            index: br.index,
-            body: rewriteBlock(br.body, paramBindings, chanPlists)
-          }));
           out.push({
             op: "spec",
             inputs: [...s.inputs],
             outputs: [...s.outputs],
-            branches: newBranches
+            branches: s.branches.map((br) => ({
+              index: br.index,
+              body: rewriteBlock(br.body, paramBindings, chanPlists)
+            }))
           });
           break;
         }
@@ -486,20 +443,6 @@ export function specializeKTVM(mod, entryName, inputPlistOrList, { useCache = tr
       }
     }
     return out;
-  }
-
-  function buildParamExprMap(paramBindings) {
-    const env = new Map();
-    for (const [pName, pPlist] of paramBindings.entries()) {
-      env.set(pName, internConcretePlist(pPlist, pName.slice(1)).expr);
-    }
-    return env;
-  }
-
-  function buildMergedDecls() {
-    const m = new Map(schemaDecls);
-    for (const d of emittedSchemaDecls) m.set(d.name, d);
-    return m;
   }
 
   const rootSpec = specializeProc(entry, entryBindings, normalizedInputs);
@@ -518,19 +461,14 @@ export function specializeKTVM(mod, entryName, inputPlistOrList, { useCache = tr
     validateModule(monoModule);
   }
 
-  const result = {
+  return remember({
     module: monoModule,
     entry: rootSpec.name,
     inputPlists: rootSpec.inputs.map((i) => i.plist),
     outputPlists: rootSpec.outputs.map((o) => o.plist),
     cached: false,
     accessProfiles
-  };
-
-  if (cacheKey) {
-    SPECIALIZE_CACHE.set(cacheKey, result);
-  }
-  return result;
+  });
 }
 
 export function clearSpecializationCache() {

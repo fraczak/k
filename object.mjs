@@ -1,12 +1,18 @@
 import { annotate } from "./index.mjs";
-import run, { run_rel, run_converged } from "./run.mjs";
+import run, { assertConvergedRel, run_rel, run_converged } from "./run.mjs";
 import codes from "./codes.mjs";
 import { TypePatternGraph } from "./TypePatternGraph.mjs";
 import { patterns2filters, prettyRel } from "./pretty.mjs";
+import { childExps, mapChildExps, mapFields } from "./expressions.mjs";
+import { addCanonicalPatterns, libraryPatterns, libraryRels } from "./libraries.mjs";
 import {
   resolvePatternCanonicalInfo,
   buildUsePreamble,
-  canonicalBoundaryFilterSources
+  canonicalBoundaryFilterSources,
+  canonicalPatternEntry,
+  patternDefinition,
+  relationDefinition,
+  targetFromMeta
 } from "./canonical-pattern.mjs";
 
 const OBJECT_MAGIC = Buffer.from("KOBJ\n");
@@ -40,26 +46,18 @@ function serializeRelation(rel, typeDerivation = rel.typeDerivation) {
   };
 }
 
-function hydrateRelation(rel) {
-  return {
-    ...rel,
-    typePatternGraph: hydrateTypePatternGraph(rel.typePatternGraph)
-  };
+function serializeRelations({ rels, compileStats }) {
+  const typeDerivations = buildRelTypeDerivations(rels, compileStats);
+  return Object.fromEntries(
+    Object.entries(rels).map(([name, rel]) => [
+      name,
+      serializeRelation(rel, typeDerivations[name])
+    ])
+  );
 }
 
-function serializeAnnotated(annotated) {
-  const typeDerivations = buildRelTypeDerivations(annotated.rels, annotated.compileStats);
-  return {
-    rels: Object.fromEntries(
-      Object.entries(annotated.rels).map(([name, rel]) => [
-        name,
-        serializeRelation(rel, typeDerivations[name])
-      ])
-    ),
-    representatives: annotated.representatives,
-    relAlias: annotated.relAlias,
-    compileStats: annotated.compileStats
-  };
+function filterKeys(object, keep) {
+  return Object.fromEntries(Object.entries(object).filter(([key]) => keep(key)));
 }
 
 const NAME_RE = /^[a-zA-Z0-9_+-][a-zA-Z0-9_?!+-]*$/;
@@ -68,38 +66,33 @@ function isSourceName(name) {
   return NAME_RE.test(name) && !name.startsWith("@") && !name.startsWith(":");
 }
 
+const META_TYPES = ["code", "pattern", "rel"];
+
 function addOrigin(meta, hash, type, origin) {
   if (!hash) return;
   origin.type = type;
-  if (!meta[hash]) {
-    meta[hash] = { type, origins: [] };
-  } else if (meta[hash].type == null) {
-    meta[hash].type = type;
-  } else if (meta[hash].type !== type) {
-    if (
-      (meta[hash].type === "rel" && type === "pattern") ||
-      (meta[hash].type === "pattern" && type === "rel")
-    ) {
-      if (type === "rel") meta[hash].type = "rel";
-    } else {
+  const entry = (meta[hash] ??= { type, origins: [] });
+  if (entry.type !== type) {
+    if (entry.type === "code" || type === "code") {
       throw new Error(
         `Metadata type conflict for ${hash}: ` +
-        `${meta[hash].type} vs ${type}`
+        `${entry.type} vs ${type}`
       );
     }
+    entry.type = "rel";
   }
   if (type === "pattern" && origin.params) {
-    meta[hash].params = origin.params;
+    entry.params = origin.params;
   }
-  if (meta[hash].origins.some((existing) =>
+  if (entry.origins.some((existing) =>
     existing.source === origin.source &&
     existing.name === origin.name &&
     existing.compiledAt === origin.compiledAt &&
-    (existing.type || meta[hash].type) === type
+    (existing.type || entry.type) === type
   )) {
     return;
   }
-  meta[hash].origins.push(origin);
+  entry.origins.push(origin);
 }
 
 const TYPE_DERIVATION_STATUSES = new Set(["converged", "not-converged", "unknown"]);
@@ -118,171 +111,70 @@ function compileStatsByRelName(compileStats = {}) {
   return byName;
 }
 
-function samePatternId(typePatternGraph, left, right) {
-  return typePatternGraph.find(left) === typePatternGraph.find(right);
-}
-
 function isBoundaryFilter(exp, typePatternGraph, patternId) {
+  const root = typePatternGraph.find(patternId);
   return exp?.op === "filter" &&
     exp.patterns?.length === 2 &&
-    samePatternId(typePatternGraph, exp.patterns[0], patternId) &&
-    samePatternId(typePatternGraph, exp.patterns[1], patternId);
+    exp.patterns.every((id) => typePatternGraph.find(id) === root);
 }
 
-function stripRelationBoundaryFilters(exp, typePatternGraph = null) {
-  if (!exp) return exp;
-  if (typePatternGraph == null) {
-    return exp;
-  }
-  const [inputPattern, outputPattern] = exp.patterns || [];
-  if (inputPattern == null || outputPattern == null) return exp;
-
-  if (isBoundaryFilter(exp, typePatternGraph, inputPattern) && samePatternId(typePatternGraph, inputPattern, outputPattern)) {
-    return {
-      op: "identity",
-      patterns: [...exp.patterns],
-      ...(exp.start ? { start: exp.start } : {}),
-      ...(exp.end ? { end: exp.end } : {})
-    };
-  }
-
-  if (exp.op !== "comp") return exp;
-  let parts = exp.comp || [];
-  if (parts.length > 0 && isBoundaryFilter(parts[0], typePatternGraph, inputPattern)) {
-    parts = parts.slice(1);
-  }
-  if (parts.length > 0 && isBoundaryFilter(parts[parts.length - 1], typePatternGraph, outputPattern)) {
-    parts = parts.slice(0, -1);
-  }
-  if (parts.length === (exp.comp || []).length) return exp;
-  if (parts.length === 0) {
-    return {
-      op: "identity",
-      patterns: [...exp.patterns],
-      ...(exp.start ? { start: exp.start } : {}),
-      ...(exp.end ? { end: exp.end } : {})
-    };
-  }
-  if (parts.length === 1) return { ...parts[0], patterns: [...exp.patterns] };
-  return { ...exp, comp: parts };
-}
-
-function stripDebugFieldsFromFilter(filter) {
-  if (!filter) return filter;
-  const { start, end, fields, ...rest } = filter;
-  if (!fields) return rest;
+function sourceRange(node) {
   return {
-    ...rest,
-    fields: Object.fromEntries(
-      Object.entries(fields).map(([label, child]) => [label, stripDebugFieldsFromFilter(child)])
-    )
-  };
-}
-
-function stripDebugFieldsFromExp(exp) {
-  if (!exp) return exp;
-  const { start, end, ...rest } = exp;
-  switch (rest.op) {
-    case "filter":
-      return { ...rest, filter: stripDebugFieldsFromFilter(rest.filter) };
-    case "comp":
-      return { ...rest, comp: rest.comp.map(stripDebugFieldsFromExp) };
-    case "union":
-      return { ...rest, union: rest.union.map(stripDebugFieldsFromExp) };
-    case "product":
-      return {
-        ...rest,
-        product: rest.product.map(({ label, exp: child }) => ({
-          label,
-          exp: stripDebugFieldsFromExp(child)
-        }))
-      };
-    default:
-      return rest;
-  }
-}
-
-function stripDebugFieldsFromCode(code) {
-  if (!code) return code;
-  const { start, end, ...rest } = code;
-  return rest;
-}
-
-function stripDebugFieldsFromCodes(codeTable) {
-  return Object.fromEntries(
-    Object.entries(codeTable || {}).map(([hash, code]) => [hash, stripDebugFieldsFromCode(code)])
-  );
-}
-
-function firstFilterSourceRange(filter) {
-  if (!filter) return null;
-  if (filter.start || filter.end) {
-    return {
-      ...(filter.start ? { start: filter.start } : {}),
-      ...(filter.end ? { end: filter.end } : {})
-    };
-  }
-  for (const child of Object.values(filter.fields || {})) {
-    const range = firstFilterSourceRange(child);
-    if (range) return range;
-  }
-  return null;
-}
-
-function firstExpSourceRange(exp) {
-  if (!exp) return null;
-  if (exp.start || exp.end) {
-    return {
-      ...(exp.start ? { start: exp.start } : {}),
-      ...(exp.end ? { end: exp.end } : {})
-    };
-  }
-  switch (exp.op) {
-    case "filter":
-      return firstFilterSourceRange(exp.filter);
-    case "comp":
-      for (const child of exp.comp) {
-        const range = firstExpSourceRange(child);
-        if (range) return range;
-      }
-      return null;
-    case "union":
-      for (const child of exp.union) {
-        const range = firstExpSourceRange(child);
-        if (range) return range;
-      }
-      return null;
-    case "product":
-      for (const { exp: child } of exp.product) {
-        const range = firstExpSourceRange(child);
-        if (range) return range;
-      }
-      return null;
-    default:
-      return null;
-  }
-}
-
-function originFromSourceNode(source, name, compiledAt, node) {
-  return {
-    source,
-    name,
-    compiledAt,
     ...(node?.start ? { start: node.start } : {}),
     ...(node?.end ? { end: node.end } : {})
   };
 }
 
-function relationOrigin(source, name, compiledAt, rel) {
-  const printableDef = stripRelationBoundaryFilters(rel.def, rel.typePatternGraph);
-  const range = firstExpSourceRange(printableDef);
-  return {
-    source,
-    name,
-    compiledAt,
-    ...(range?.start ? { start: range.start } : {}),
-    ...(range?.end ? { end: range.end } : {})
-  };
+function stripRelationBoundaryFilters(exp, typePatternGraph = null) {
+  if (!exp || typePatternGraph == null) return exp;
+  const [inputPattern, outputPattern] = exp.patterns || [];
+  if (inputPattern == null || outputPattern == null) return exp;
+
+  const identity = () => ({ op: "identity", patterns: [...exp.patterns], ...sourceRange(exp) });
+  if (isBoundaryFilter(exp, typePatternGraph, inputPattern) && isBoundaryFilter(exp, typePatternGraph, outputPattern)) {
+    return identity();
+  }
+
+  if (exp.op !== "comp") return exp;
+  const parts = [...exp.comp];
+  if (isBoundaryFilter(parts[0], typePatternGraph, inputPattern)) parts.shift();
+  if (isBoundaryFilter(parts.at(-1), typePatternGraph, outputPattern)) parts.pop();
+  if (parts.length === exp.comp.length) return exp;
+  if (parts.length === 0) return identity();
+  if (parts.length === 1) return { ...parts[0], patterns: [...exp.patterns] };
+  return { ...exp, comp: parts };
+}
+
+function stripDebugFieldsFromFilter(filter) {
+  const { start, end, fields, ...rest } = filter;
+  return fields ? { ...rest, fields: mapFields(fields, stripDebugFieldsFromFilter) } : rest;
+}
+
+function stripDebugFieldsFromExp(exp) {
+  const { start, end, ...rest } = exp;
+  return rest.op === "filter"
+    ? { ...rest, filter: stripDebugFieldsFromFilter(rest.filter) }
+    : mapChildExps(rest, stripDebugFieldsFromExp);
+}
+
+function stripDebugFieldsFromCodes(codeTable) {
+  return mapFields(codeTable, ({ start, end, ...rest }) => rest);
+}
+
+// The range of the first expression or filter, from the outside in, that has one.
+function firstSourceRange(node) {
+  const range = sourceRange(node);
+  if (range.start || range.end) return range;
+  const children = node.op === "filter" ? [node.filter] : [...childExps(node), ...Object.values(node.fields || {})];
+  for (const child of children) {
+    const childRange = firstSourceRange(child);
+    if (childRange) return childRange;
+  }
+  return null;
+}
+
+function originFromSourceNode(source, name, compiledAt, node) {
+  return { source, name, compiledAt, ...sourceRange(node) };
 }
 
 function buildRelTypeDerivation(rel, sccStats) {
@@ -308,13 +200,7 @@ function mergeMetaEntries(...metas) {
   for (const meta of metas) {
     for (const [hash, entry] of Object.entries(meta || {})) {
       const type = entry?.type;
-      if (
-        type !== "code" &&
-        type !== "rel" &&
-        type !== "pattern"
-      ) {
-        continue;
-      }
+      if (!META_TYPES.includes(type)) continue;
       for (const origin of entry.origins || []) {
         if (!origin?.name) continue;
         addOrigin(merged, hash, type, { ...origin });
@@ -325,15 +211,13 @@ function mergeMetaEntries(...metas) {
 }
 
 function patternOrigin(source, name, compiledAt, pat, info) {
-  const node = pat?.filter;
   return {
     source,
     name,
-    params: pat?.params || [],
-    aliasArgs: info?.aliasArgs || pat?.params || [],
+    params: pat.params || [],
+    aliasArgs: info.aliasArgs || pat.params || [],
     compiledAt,
-    ...(node?.start ? { start: node.start } : {}),
-    ...(node?.end ? { end: node.end } : {})
+    ...sourceRange(pat.filter)
   };
 }
 
@@ -357,30 +241,17 @@ function buildMeta(annotated, source, options = {}) {
     const rel = annotated.rels?.[name];
     if (!rel) continue;
     if (name === "__main__" || isSourceName(name)) {
-      addOrigin(meta, hash, "rel", relationOrigin(source, name, now, rel));
+      const node = firstSourceRange(stripRelationBoundaryFilters(rel.def, rel.typePatternGraph));
+      addOrigin(meta, hash, "rel", originFromSourceNode(source, name, now, node));
     }
   }
 
   const patterns = annotated.sourceDefs?.patterns || {};
-  const allPatterns = {};
-  if (options.libraries) {
-    for (const lib of options.libraries) {
-      const lp =
-        lib.patterns ||
-        lib.defs?.patterns ||
-        lib.sourceDefs?.patterns ||
-        {};
-      for (const [patName, patDef] of Object.entries(lp)) {
-        if (patName.startsWith("@") && !(patName in allPatterns)) {
-          allPatterns[patName] = patDef;
-        }
-      }
-    }
-  }
-  if (options.patterns) {
-    Object.assign(allPatterns, options.patterns);
-  }
-  Object.assign(allPatterns, patterns);
+  const allPatterns = Object.assign(
+    addCanonicalPatterns({}, options.libraries),
+    options.patterns,
+    patterns
+  );
 
   for (const [name, pat] of Object.entries(patterns)) {
     if (!isSourceName(name)) continue;
@@ -422,7 +293,6 @@ function collectReachable(mainName, rels, allCodes) {
   const reachableCodes = new Set();
 
   function walkExp(exp) {
-    if (!exp) return;
     switch (exp.op) {
       case "ref":
         if (exp.ref in rels && !reachableRels.has(exp.ref)) {
@@ -436,22 +306,14 @@ function collectReachable(mainName, rels, allCodes) {
       case "filter":
         walkFilter(exp.filter);
         break;
-      case "comp":
-        exp.comp.forEach(walkExp);
-        break;
-      case "union":
-        exp.union.forEach(walkExp);
-        break;
-      case "product":
-        exp.product.forEach(({ exp: e }) => walkExp(e));
-        break;
+      default:
+        childExps(exp).forEach(walkExp);
     }
   }
 
   function walkFilter(filter) {
-    if (!filter) return;
     if (filter.type === "code") walkCode(filter.code);
-    if (filter.fields) Object.values(filter.fields).forEach(walkFilter);
+    Object.values(filter.fields || {}).forEach(walkFilter);
   }
 
   function walkCode(hash) {
@@ -459,8 +321,7 @@ function collectReachable(mainName, rels, allCodes) {
     if (!(hash in allCodes)) return;
     reachableCodes.add(hash);
     const code = allCodes[hash];
-    const fields = code[code.code];
-    if (fields) Object.values(fields).forEach(walkCode);
+    Object.values(code[code.code] || {}).forEach(walkCode);
   }
 
   // Walk from main
@@ -469,163 +330,77 @@ function collectReachable(mainName, rels, allCodes) {
 
   // Also collect codes referenced in typePatternGraphs of reachable rels
   for (const relName of reachableRels) {
-    const rel = rels[relName];
-    if (rel.typePatternGraph) {
-      const codeId = rel.typePatternGraph.codeId || (rel.typePatternGraph.codeId);
-      if (codeId) Object.keys(codeId).forEach(walkCode);
-    }
+    Object.keys(rels[relName].typePatternGraph?.codeId || {}).forEach(walkCode);
   }
 
   return { reachableRels, reachableCodes };
 }
 
+function describeAnnotated(annotated, options) {
+  return {
+    allCodes: stripDebugFieldsFromCodes(codes.dump()),
+    rels: serializeRelations(annotated),
+    meta: mergeMetaEntries(
+      importedLibraryMeta(options.libraries),
+      buildMeta(annotated, options.source || null, options)
+    )
+  };
+}
+
 function compileObject(script, options = {}) {
   const annotated = annotate(script, options);
-  const allCodes = stripDebugFieldsFromCodes(codes.dump());
-  const serialized = serializeAnnotated(annotated);
-  const meta = mergeMetaEntries(
-    importedLibraryMeta(options.libraries),
-    buildMeta(annotated, options.source || null, options)
-  );
+  const { allCodes, rels, meta } = describeAnnotated(annotated, options);
 
   // Prune to reachable from main
-  const { reachableRels, reachableCodes } = collectReachable("__main__", serialized.rels, allCodes);
-  const prunedCodes = Object.fromEntries(
-    Object.entries(allCodes).filter(([h]) => reachableCodes.has(h))
-  );
-  const prunedRels = Object.fromEntries(
-    Object.entries(serialized.rels).filter(([name]) => reachableRels.has(name))
-  );
+  const { reachableRels, reachableCodes } = collectReachable("__main__", rels, allCodes);
   const reachableRelHashes = new Set(
-    [...reachableRels].map((name) => serialized.relAlias?.[name] || name)
-  );
-  const prunedMeta = Object.fromEntries(
-    Object.entries(meta).filter(([h]) => reachableRels.has(h) || reachableRelHashes.has(h) || reachableCodes.has(h))
+    [...reachableRels].map((name) => annotated.relAlias[name] || name)
   );
 
   return {
     format: "k-object",
-    codes: prunedCodes,
-    rels: prunedRels,
-    relAlias: serialized.relAlias,
-    compileStats: serialized.compileStats,
-    meta: prunedMeta,
+    codes: filterKeys(allCodes, (hash) => reachableCodes.has(hash)),
+    rels: filterKeys(rels, (name) => reachableRels.has(name)),
+    relAlias: annotated.relAlias,
+    compileStats: annotated.compileStats,
+    meta: filterKeys(meta, (hash) =>
+      reachableRels.has(hash) || reachableRelHashes.has(hash) || reachableCodes.has(hash)
+    ),
     main: "__main__"
   };
 }
 
-function rewriteRefsToCanonical(exp, relAlias) {
-  if (!exp) return exp;
-  const rewritten = { ...exp };
-  switch (exp.op) {
-    case "ref":
-      if (relAlias[exp.ref]) rewritten.ref = relAlias[exp.ref];
-      break;
-    case "comp":
-      rewritten.comp = exp.comp.map(e => rewriteRefsToCanonical(e, relAlias));
-      break;
-    case "union":
-      rewritten.union = exp.union.map(e => rewriteRefsToCanonical(e, relAlias));
-      break;
-    case "product":
-      rewritten.product = exp.product.map(({ label, exp: e }) => ({
-        label, exp: rewriteRefsToCanonical(e, relAlias)
-      }));
-      break;
-  }
-  return rewritten;
-}
-
 function compileLibrary(script, options = {}) {
   const annotated = annotateLibrary(script, options);
-  const allCodes = stripDebugFieldsFromCodes(codes.dump());
-  const serialized = serializeAnnotated(annotated);
-  const meta = mergeMetaEntries(
-    importedLibraryMeta(options.libraries),
-    buildMeta(annotated, options.source || null, options)
-  );
-
-  const libRelAlias = {};
-  if (options.libraries) {
-    for (const lib of options.libraries) {
-      Object.assign(libRelAlias, lib.relAlias || {});
-    }
-  }
-  Object.assign(libRelAlias, serialized.relAlias || {});
+  const { allCodes, rels, meta } = describeAnnotated(annotated, options);
+  const libraries = options.libraries || [];
+  const isNotMain = (name) => name !== "__main__";
 
   // Key rels by canonical hash, rewrite internal refs to canonical hashes
-  const libRels = {};
-  if (options.libraries) {
-    for (const lib of options.libraries) {
-      const lr = lib.rels || lib.defs?.rels || {};
-      for (const [name, rel] of Object.entries(lr)) {
-        if (name !== "__main__") {
-          libRels[name] = rel;
-        }
-      }
-    }
-  }
-  for (const [name, rel] of Object.entries(serialized.rels)) {
-    if (name === "__main__") continue;
-    if (rel._library) continue;
-    const canonicalName = libRelAlias[name] || name;
-    const { varRefs, ...relWithoutVarRefs } = rel;
-    libRels[canonicalName] = {
-      ...relWithoutVarRefs,
-      def: rewriteRefsToCanonical(rel.def, libRelAlias)
+  const libRelAlias = Object.assign({}, ...libraries.map((lib) => lib.relAlias), annotated.relAlias);
+  const libRels = Object.assign({}, ...libraries.map((lib) => filterKeys(libraryRels(lib), isNotMain)));
+  for (const [name, rel] of Object.entries(filterKeys(rels, isNotMain))) {
+    libRels[libRelAlias[name] || name] = {
+      ...rel,
+      def: rewriteRefsInExp(rel.def, {}, libRelAlias)
     };
   }
-  const libPatterns = {};
-  const inheritedPatterns = {};
-  const patternAlias = {};
-  if (options.libraries) {
-    for (const lib of options.libraries) {
-      const lp =
-        lib.patterns ||
-        lib.defs?.patterns ||
-        lib.sourceDefs?.patterns ||
-        {};
-      for (const [k, v] of Object.entries(lp)) {
-        if (k.startsWith("@")) {
-          if (!(k in libPatterns)) libPatterns[k] = v;
-        } else {
-          inheritedPatterns[k] = v;
-        }
-      }
-      Object.assign(patternAlias, lib.patternAlias || {});
-    }
-  }
-  if (options.patterns) {
-    Object.assign(libPatterns, options.patterns);
-  }
-  if (annotated.sourceDefs?.patterns) {
-    Object.assign(libPatterns, annotated.sourceDefs.patterns);
-  }
 
+  const inheritedPatterns = Object.assign({}, ...libraries.map((lib) =>
+    filterKeys(libraryPatterns(lib), (name) => !name.startsWith("@"))
+  ));
+  const patternAlias = Object.assign({}, ...libraries.map((lib) => lib.patternAlias));
+  const libPatterns = Object.assign(
+    addCanonicalPatterns({}, libraries),
+    options.patterns,
+    annotated.sourceDefs.patterns
+  );
   for (const [name, pat] of Object.entries(libPatterns)) {
     if (name.startsWith("@")) continue;
-    const info = resolvePatternCanonicalInfo(name, pat, {
-      patterns: libPatterns,
-      libraries: options.libraries || []
-    });
+    const info = resolvePatternCanonicalInfo(name, pat, { patterns: libPatterns, libraries });
     if (info.hash) {
       patternAlias[name] = info.hash;
-      if (!libPatterns[info.hash]) {
-        libPatterns[info.hash] = {
-          params:
-            info.canonicalParams ||
-            info.params ||
-            pat.params ||
-            [],
-          filter: info.canonicalFilterAst || pat.filter,
-          _canonical: info.hash,
-          _canonicalDef: info.def,
-          _canonicalParams: info.canonicalParams,
-          _graphParams: info.canonicalParams,
-          _aliasArgs: info.canonicalParams || [],
-          _canonicalFilterAst: info.canonicalFilterAst
-        };
-      }
+      libPatterns[info.hash] ||= canonicalPatternEntry(info, pat);
     }
   }
 
@@ -637,9 +412,6 @@ function compileLibrary(script, options = {}) {
     ...Object.values(patternAlias),
     ...Object.keys(exportedPatterns).filter((k) => k.startsWith("@"))
   ]);
-  const libMeta = Object.fromEntries(
-    Object.entries(meta).filter(([hash]) => libraryMetaHashes.has(hash))
-  );
 
   return {
     format: "k-object",
@@ -647,8 +419,8 @@ function compileLibrary(script, options = {}) {
     rels: libRels,
     relAlias: libRelAlias,
     patternAlias,
-    compileStats: serialized.compileStats,
-    meta: libMeta,
+    compileStats: annotated.compileStats,
+    meta: filterKeys(meta, (hash) => libraryMetaHashes.has(hash)),
     patterns: exportedPatterns,
     source: options.source || null,
     main: null
@@ -660,24 +432,23 @@ function hydrateObject(object) {
     throw new Error("Unsupported k object file");
   }
   codes.load(object.codes);
-  const hydratedRels = Object.fromEntries(
-    Object.entries(object.rels).map(([name, rel]) => [
-      name,
-      hydrateRelation(rel)
-    ])
-  );
   return {
     ...object,
-    rels: hydratedRels,
+    rels: mapFields(object.rels, (rel) => ({
+      ...rel,
+      typePatternGraph: hydrateTypePatternGraph(rel.typePatternGraph)
+    })),
     patterns: object.patterns || {},
     patternAlias: object.patternAlias || {}
   };
 }
 
+function ensureHydrated(object) {
+  return isHydratedObject(object) ? object : hydrateObject(object);
+}
+
 function loadLibrary(object) {
-  const hydrated = isHydratedObject(object)
-    ? object
-    : hydrateObject(object);
+  const hydrated = ensureHydrated(object);
   if (hydrated.main != null) {
     throw new Error("Expected a library (main: null), got an executable");
   }
@@ -732,11 +503,7 @@ function encodeLibrary(object) {
 }
 
 function decodeLibrary(buffer) {
-  const object = decodeObject(buffer);
-  if (object.main != null) {
-    throw new Error("Expected a library (main: null), got an executable");
-  }
-  return object;
+  return loadLibrary(decodeObject(buffer));
 }
 
 function compileObjectBuffer(script, options = {}) {
@@ -747,35 +514,21 @@ function compileLibraryBuffer(script, options = {}) {
   return encodeLibrary(compileLibrary(script, options));
 }
 
-function getRels(hydrated) {
-  return hydrated.rels;
-}
-
 function runObject(object, value) {
-  const hydrated = isHydratedObject(object) ? object : hydrateObject(object);
-  const rels = getRels(hydrated);
+  const { rels, main } = ensureHydrated(object);
   run.defs = { rels };
-  const mainRel = rels[hydrated.main];
-  return run_rel(codes.find, mainRel, value, hydrated.main);
+  return run_rel(codes.find, rels[main], value, main);
 }
 
 function objectToFunction(object) {
-  const hydrated = isHydratedObject(object) ? object : hydrateObject(object);
+  const hydrated = ensureHydrated(object);
   return (value) => runObject(hydrated, value);
 }
 
-function assertRelConverged(rel, name) {
-  const status = rel?.typeDerivation?.status || "unknown";
-  if (status !== "converged") {
-    throw new Error(`Cannot run '${name}' without envelopes: type derivation is ${status}`);
-  }
-}
-
 function runConvergedObject(object, value) {
-  const hydrated = isHydratedObject(object) ? object : hydrateObject(object);
-  const rels = getRels(hydrated);
-  const mainRel = rels[hydrated.main];
-  assertRelConverged(mainRel, hydrated.main);
+  const { rels, main } = ensureHydrated(object);
+  const mainRel = rels[main];
+  assertConvergedRel(mainRel, main);
   run_converged.defs = { rels };
   return run_converged(codes.find, mainRel.def, value, mainRel.typePatternGraph, {
     requireConverged: true
@@ -783,11 +536,11 @@ function runConvergedObject(object, value) {
 }
 
 function objectToConvergedFunction(object) {
-  const hydrated = isHydratedObject(object) ? object : hydrateObject(object);
+  const hydrated = ensureHydrated(object);
   return (value) => runConvergedObject(hydrated, value);
 }
 
-function hashAlias(hash) {
+function hashBody(hash) {
   return hash.startsWith("@") ? hash.slice(1) : hash;
 }
 
@@ -796,11 +549,11 @@ function shortestUniqueAliases(hashes, minimumLength = 4) {
   const aliases = {};
 
   for (const hash of sorted) {
-    const base = hashAlias(hash);
+    const base = hashBody(hash);
     let length = Math.min(minimumLength, base.length);
     while (
       sorted.some((other) =>
-        other !== hash && hashAlias(other).startsWith(base.slice(0, length))
+        other !== hash && hashBody(other).startsWith(base.slice(0, length))
       )
     ) {
       length += 1;
@@ -820,15 +573,13 @@ function rewriteCodesInFilter(filter, aliases) {
     rewritten.code = aliases[rewritten.code];
   }
   if (rewritten.fields) {
-    rewritten.fields = Object.fromEntries(
-      Object.entries(rewritten.fields).map(([label, child]) => [label, rewriteCodesInFilter(child, aliases)])
-    );
+    rewritten.fields = mapFields(rewritten.fields, (child) => rewriteCodesInFilter(child, aliases));
   }
   return rewritten;
 }
 
 function rewriteRefsInExp(exp, aliases, relAliases) {
-  const rewritten = { ...exp };
+  const rewritten = mapChildExps(exp, (child) => rewriteRefsInExp(child, aliases, relAliases));
   switch (rewritten.op) {
     case "filter":
       rewritten.filter = rewriteCodesInFilter(rewritten.filter, aliases);
@@ -836,35 +587,13 @@ function rewriteRefsInExp(exp, aliases, relAliases) {
     case "code":
       if (aliases[rewritten.code]) rewritten.code = aliases[rewritten.code];
       break;
-    case "ref":
-      if (relAliases[rewritten.ref]) rewritten.ref = aliases[relAliases[rewritten.ref]] || relAliases[rewritten.ref];
-      else if (aliases[rewritten.ref]) rewritten.ref = aliases[rewritten.ref];
+    case "ref": {
+      const ref = relAliases[rewritten.ref] || rewritten.ref;
+      rewritten.ref = aliases[ref] || ref;
       break;
-    case "comp":
-      rewritten.comp = rewritten.comp.map((child) => rewriteRefsInExp(child, aliases, relAliases));
-      break;
-    case "union":
-      rewritten.union = rewritten.union.map((child) => rewriteRefsInExp(child, aliases, relAliases));
-      break;
-    case "product":
-      rewritten.product = rewritten.product.map(({ label, exp: child }) => ({
-        label,
-        exp: rewriteRefsInExp(child, aliases, relAliases)
-      }));
-      break;
+    }
   }
   return rewritten;
-}
-
-function codeToSource(code, aliases) {
-  const fields = code[code.code];
-  const body = Object.keys(fields)
-    .sort()
-    .map((label) => {
-      return `${aliases[fields[label]] || fields[label]} ${JSON.stringify(label)}`;
-    })
-    .join(", ");
-  return code.code === "product" ? `{${body}}` : `< ${body} >`;
 }
 
 function boundaryFilterSources(typePatternGraph, patternIds, aliases) {
@@ -876,18 +605,10 @@ function boundaryFilterSources(typePatternGraph, patternIds, aliases) {
 }
 
 function prettyRelation(rel, aliases = {}, relAliases = {}, options = {}) {
-  const useCanonical = options.canonicalPatterns ?? true;
-  const [inputFilter, outputFilter] = useCanonical
-    ? canonicalBoundaryFilterSources(
-        rel.typePatternGraph,
-        [rel.def.patterns[0], rel.def.patterns[1]],
-        options
-      )
-    : boundaryFilterSources(
-        rel.typePatternGraph,
-        [rel.def.patterns[0], rel.def.patterns[1]],
-        aliases
-      );
+  const boundary = [rel.def.patterns[0], rel.def.patterns[1]];
+  const [inputFilter, outputFilter] = options.canonicalPatterns ?? true
+    ? canonicalBoundaryFilterSources(rel.typePatternGraph, boundary, options)
+    : boundaryFilterSources(rel.typePatternGraph, boundary, aliases);
   const body = rewriteRefsInExp(
     stripRelationBoundaryFilters(stripDebugFieldsFromExp(rel.def), rel.typePatternGraph),
     aliases,
@@ -901,8 +622,8 @@ function prettyRelation(rel, aliases = {}, relAliases = {}, options = {}) {
 }
 
 function decompileObject(object) {
-  const hydrated = isHydratedObject(object) ? object : hydrateObject(object);
-  const rels = getRels(hydrated);
+  const hydrated = ensureHydrated(object);
+  const rels = hydrated.rels;
   const relAliases = hydrated.relAlias || {};
   const aliases = shortestUniqueAliases([
     ...Object.keys(hydrated.codes),
@@ -968,13 +689,9 @@ function decompileObjectBuffer(buffer) {
   return decompileObject(decodeObject(buffer));
 }
 
-function hashBody(hash) {
-  return hash.startsWith("@") ? hash.slice(1) : hash;
-}
-
 function compareAliasEntries(left, right) {
   return (
-    left.typeOrder - right.typeOrder ||
+    META_TYPES.indexOf(left.type) - META_TYPES.indexOf(right.type) ||
     left.name.localeCompare(right.name) ||
     compareMaybeTimestamp(left.compiledAt, right.compiledAt) ||
     left.hash.localeCompare(right.hash) ||
@@ -997,32 +714,18 @@ function originComment(origin) {
 }
 
 function extractAliasesFromObject(object) {
-  const hydrated = isHydratedObject(object) ? object : hydrateObject(object);
+  const hydrated = ensureHydrated(object);
   const entries = [];
 
   for (const [hash, entry] of Object.entries(hydrated.meta || {})) {
     for (const origin of entry.origins || []) {
       const type = origin.type || entry?.type;
-      if (
-        type !== "code" &&
-        type !== "rel" &&
-        type !== "pattern"
-      ) continue;
-      const typeOrder =
-        type === "code" ? 0 : (type === "pattern" ? 1 : 2);
-      if (origin?.name === "__main__") continue;
-      if (!origin?.name || !isSourceName(origin.name)) continue;
+      if (!META_TYPES.includes(type)) continue;
+      if (!origin?.name || origin.name === "__main__" || !isSourceName(origin.name)) continue;
       entries.push({
+        ...targetFromMeta(hash, entry, origin),
         type,
-        typeOrder,
-        hash,
         name: origin.name,
-        params: origin.params || entry.params || [],
-        aliasArgs:
-          origin.aliasArgs ||
-          entry.aliasArgs ||
-          origin.params ||
-          [],
         source: origin.source || "",
         compiledAt: origin.compiledAt,
         comment: originComment(origin)
@@ -1049,26 +752,10 @@ function extractAliasesFromObject(object) {
   for (const entry of entries) {
     if (lastType != null && lastType !== entry.type) lines.push("");
     lastType = entry.type;
-    let line;
-    const body = hashBody(entry.hash);
-    if (entry.type === "code") {
-      line = `$ ${entry.name} = @${body}; # ${entry.comment}`;
-    } else if (entry.type === "pattern") {
-      const paramStr =
-        entry.params && entry.params.length > 0
-          ? `[${entry.params.join(", ")}]`
-          : "[]";
-      const args = entry.aliasArgs || entry.params;
-      const argStr =
-        args && args.length > 0
-          ? `[${args.join(", ")}]`
-          : paramStr;
-      line =
-        `${entry.name}${paramStr} = @${body}${argStr}; ` +
-        `# ${entry.comment}`;
-    } else {
-      line = `${entry.name} = @${body}; # ${entry.comment}`;
-    }
+    let definition;
+    if (entry.type === "pattern") definition = patternDefinition(entry.name, entry);
+    else definition = (entry.type === "code" ? "$ " : "") + relationDefinition(entry.name, entry);
+    const line = `${definition} # ${entry.comment}`;
     lines.push(activeEntries.has(entry) ? line : `# ${line}`);
   }
 

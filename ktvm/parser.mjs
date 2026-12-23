@@ -5,198 +5,113 @@
  */
 
 import { KTVMSyntaxError, S, createModule } from "./ast.mjs";
+import { KERNEL_ASSIGN_SYNTAX, KERNEL_STMT_SYNTAX, KERNEL_TERM_SYNTAX, NET_SYNTAX } from "./syntax.mjs";
 
-const IDENT_START = /[A-Za-z_]/;
-const IDENT_CONT = /[A-Za-z0-9_?'-]/;
-const DIGIT = /[0-9]/;
+// Whitespace, line comments `-- ...` and `// ...`, and block comments
+const BLANK = /(?:[ \t\r\n]+|(?:--|\/\/)[^\n]*|\/\*[^]*?\*\/)*/y;
+
+// One token, or else the start of a block comment without an end or any other single character
+const TOKEN = new RegExp([
+  /"(?:[^"\\]+|\\u[^]{0,4}|\\[^])*"?/, // string, perhaps unterminated
+  /\/\*|->|=>|\.\.\./,
+  /@[0-9]+/, // offset, used in `peek_bits %in, @0, 2`
+  /[$@&%][A-Za-z_][\w?'-]*/,
+  /0[bB][01]*/,
+  /[0-9]+(?:\.[0-9]+)?/,
+  /[A-Za-z_](?:(?!->)[\w?'-])*/,
+  /[^]/
+].map((pattern) => pattern.source).join("|"), "y");
+
+const TYPE_OF_PUNCTUATION = new Map([["->", "ARROW"], ["=>", "FAT_ARROW"], ["...", "ELLIPSIS"]]);
+for (const ch of "(){}[]:;,=.|/?+-") TYPE_OF_PUNCTUATION.set(ch, ch);
+const TYPE_OF_SIGIL = { "$": "SCHEMA_ID", "@": "PROC_ID", "&": "TABLE_ID", "%": "VAR_ID" };
+const ESCAPES = { n: "\n", r: "\r", t: "\t", b: "\b", f: "\f" };
 
 export function tokenize(source) {
   const tokens = [];
   let i = 0;
   let line = 1;
-  let col = 1;
-  const n = source.length;
+  let lineStart = 0;
 
-  const advance = () => {
-    const ch = source[i++];
-    if (ch === "\n") {
+  /** Consume and return what the sticky `pattern` matches here. */
+  const take = (pattern) => {
+    pattern.lastIndex = i;
+    pattern.test(source);
+    const text = source.slice(i, pattern.lastIndex);
+    for (let at = text.indexOf("\n"); at !== -1; at = text.indexOf("\n", at + 1)) {
       line += 1;
-      col = 1;
-    } else {
-      col += 1;
+      lineStart = i + at + 1;
     }
-    return ch;
+    i += text.length;
+    return text;
   };
 
-  while (i < n) {
-    const ch = source[i];
-    // Whitespace
-    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
-      advance();
-      continue;
-    }
-    // Line comments: -- ... or // ...
-    if ((ch === "-" && source[i + 1] === "-") || (ch === "/" && source[i + 1] === "/")) {
-      while (i < n && source[i] !== "\n") advance();
-      continue;
-    }
-    // Block comments: /* ... */
-    if (ch === "/" && source[i + 1] === "*") {
-      const startLine = line;
-      const startCol = col;
-      advance();
-      advance();
-      let closed = false;
-      while (i < n) {
-        if (source[i] === "*" && source[i + 1] === "/") {
-          advance();
-          advance();
-          closed = true;
-          break;
-        }
-        advance();
-      }
-      if (!closed) {
-        throw new KTVMSyntaxError("Unterminated block comment", { line: startLine, col: startCol });
-      }
-      continue;
+  let start;
+  const push = (type, value) => tokens.push({ type, value, line: start.line, col: start.col });
+  const fail = (message) => {
+    throw new KTVMSyntaxError(message, start);
+  };
+
+  while (true) {
+    take(BLANK);
+    start = { line, col: i - lineStart + 1 };
+    if (i >= source.length) {
+      push("EOF", "");
+      return tokens;
     }
 
-    const startLine = line;
-    const startCol = col;
-
-    // Multi-char punctuation
-    if (ch === "-" && source[i + 1] === ">") {
-      advance(); advance();
-      tokens.push({ type: "ARROW", value: "->", line: startLine, col: startCol });
-      continue;
+    const text = take(TOKEN);
+    const ch = text[0];
+    const punctuation = TYPE_OF_PUNCTUATION.get(text);
+    if (punctuation) {
+      push(punctuation, text);
+    } else if (/[A-Za-z_]/.test(ch)) {
+      push("IDENT", text);
+    } else if (/^0b/i.test(text)) {
+      if (text.length === 2) fail("Empty binary literal 0b");
+      push("BITS_LIT", text.slice(2));
+    } else if (/[0-9]/.test(ch)) {
+      push(text.includes(".") ? "FLOAT" : "INT", text);
+    } else if (ch === "\"") {
+      const value = text.replace(/^"|"$|\\(?:u([^]{0,4})|([^]))/g, (_, hex, escape) => {
+        if (escape !== undefined) return ESCAPES[escape] ?? escape;
+        if (hex === undefined) return "";
+        if (!/^[0-9a-fA-F]{4}$/.test(hex)) fail(`Invalid \\u escape '\\u${hex}'`);
+        return String.fromCharCode(parseInt(hex, 16));
+      });
+      if (!/^"(?:[^"\\]|\\[^])*"$/.test(text)) fail("Unterminated string literal");
+      push("STRING", value);
+    } else if (/^@[0-9]/.test(text)) {
+      push("AT_INT", Number(text.slice(1)));
+    } else if (ch in TYPE_OF_SIGIL) {
+      if (text.length === 1) fail(`Unexpected sigil '${ch}' without identifier`);
+      push(TYPE_OF_SIGIL[ch], text);
+    } else {
+      fail(text === "/*" ? "Unterminated block comment" : `Unexpected character '${ch}'`);
     }
-    if (ch === "=" && source[i + 1] === ">") {
-      advance(); advance();
-      tokens.push({ type: "FAT_ARROW", value: "=>", line: startLine, col: startCol });
-      continue;
-    }
-    if (ch === "." && source[i + 1] === "." && source[i + 2] === ".") {
-      advance(); advance(); advance();
-      tokens.push({ type: "ELLIPSIS", value: "...", line: startLine, col: startCol });
-      continue;
-    }
-
-    // Sigil identifiers: $SCHEMA, @PROC, &TABLE, %VAR
-    if (ch === "$" || ch === "@" || ch === "&" || ch === "%") {
-      if (ch === "@" && i + 1 < n && DIGIT.test(source[i + 1])) {
-        // @INT offset token (used in peek_bits %in, @0, 2)
-        advance();
-        let num = "";
-        while (i < n && DIGIT.test(source[i])) num += advance();
-        tokens.push({ type: "AT_INT", value: Number(num), line: startLine, col: startCol });
-        continue;
-      }
-      if (i + 1 < n && IDENT_START.test(source[i + 1])) {
-        const sigil = advance();
-        let id = "";
-        while (i < n && IDENT_CONT.test(source[i])) id += advance();
-        const typeMap = { "$": "SCHEMA_ID", "@": "PROC_ID", "&": "TABLE_ID", "%": "VAR_ID" };
-        tokens.push({ type: typeMap[sigil], value: sigil + id, line: startLine, col: startCol });
-        continue;
-      }
-      throw new KTVMSyntaxError(`Unexpected sigil '${ch}' without identifier`, { line: startLine, col: startCol });
-    }
-
-    // String literal
-    if (ch === "\"") {
-      advance();
-      let str = "";
-      let closed = false;
-      while (i < n) {
-        const c = advance();
-        if (c === "\"") {
-          closed = true;
-          break;
-        }
-        if (c === "\\") {
-          if (i >= n) break;
-          const esc = advance();
-          switch (esc) {
-            case "n": str += "\n"; break;
-            case "r": str += "\r"; break;
-            case "t": str += "\t"; break;
-            case "b": str += "\b"; break;
-            case "f": str += "\f"; break;
-            case "\\": str += "\\"; break;
-            case "\"": str += "\""; break;
-            case "u": {
-              let hex = "";
-              for (let k = 0; k < 4 && i < n; k++) hex += advance();
-              if (hex.length !== 4 || !/^[0-9a-fA-F]{4}$/.test(hex)) {
-                throw new KTVMSyntaxError(`Invalid \\u escape '\\u${hex}'`, { line: startLine, col: startCol });
-              }
-              str += String.fromCharCode(parseInt(hex, 16));
-              break;
-            }
-            default: str += esc; break;
-          }
-        } else {
-          str += c;
-        }
-      }
-      if (!closed) {
-        throw new KTVMSyntaxError("Unterminated string literal", { line: startLine, col: startCol });
-      }
-      tokens.push({ type: "STRING", value: str, line: startLine, col: startCol });
-      continue;
-    }
-
-    // Bits literal 0b... or Number (INT / FLOAT)
-    if (DIGIT.test(ch)) {
-      if (ch === "0" && (source[i + 1] === "b" || source[i + 1] === "B")) {
-        advance(); advance();
-        let bits = "";
-        while (i < n && (source[i] === "0" || source[i] === "1")) bits += advance();
-        if (bits.length === 0) {
-          throw new KTVMSyntaxError("Empty binary literal 0b", { line: startLine, col: startCol });
-        }
-        tokens.push({ type: "BITS_LIT", value: bits, line: startLine, col: startCol });
-        continue;
-      }
-      let num = "";
-      while (i < n && DIGIT.test(source[i])) num += advance();
-      if (source[i] === "." && i + 1 < n && DIGIT.test(source[i + 1])) {
-        num += advance();
-        while (i < n && DIGIT.test(source[i])) num += advance();
-        tokens.push({ type: "FLOAT", value: num, line: startLine, col: startCol });
-      } else {
-        tokens.push({ type: "INT", value: num, line: startLine, col: startCol });
-      }
-      continue;
-    }
-
-    // Identifier / keyword
-    if (IDENT_START.test(ch)) {
-      let id = "";
-      while (i < n && IDENT_CONT.test(source[i])) {
-        // Avoid swallowing '->' as part of identifier
-        if (source[i] === "-" && source[i + 1] === ">") break;
-        id += advance();
-      }
-      tokens.push({ type: "IDENT", value: id, line: startLine, col: startCol });
-      continue;
-    }
-
-    // Single-char punctuation
-    const single = "(){}[]:;,=.|/?+-";
-    if (single.includes(ch)) {
-      advance();
-      tokens.push({ type: ch, value: ch, line: startLine, col: startCol });
-      continue;
-    }
-
-    throw new KTVMSyntaxError(`Unexpected character '${ch}'`, { line: startLine, col: startCol });
   }
-
-  tokens.push({ type: "EOF", value: "", line, col });
-  return tokens;
 }
+
+/** How each kind of field in `syntax.mjs` is read. */
+const FIELD_READERS = {
+  var: (p) => p.expect("VAR_ID").value,
+  proc: (p) => p.expect("PROC_ID").value,
+  table: (p) => p.expect("TABLE_ID").value,
+  name: (p) => p.expect("IDENT").value,
+  int: (p) => Number(p.expect("INT").value),
+  offset: (p) => p.expect("AT_INT").value,
+  bits: (p) => p.expect("BITS_LIT").value,
+  label: (p) => p.parseLabel(),
+  schema: (p) => p.parseSchemaExpr(),
+  schemaArgs: (p) => p.parseSchemaList(() => p.parseSchemaExpr()),
+  vars: (p) => p.parseParens(() => p.read("var")),
+  labeledVars: (p) => p.parseParens(() => {
+    const label = p.parseLabel();
+    p.expect(":");
+    return { label, name: p.read("var") };
+  }),
+  exits: (p) => p.parseExitMap()
+};
 
 class Parser {
   constructor(tokens) {
@@ -204,8 +119,8 @@ class Parser {
     this.pos = 0;
   }
 
-  peek(offset = 0) {
-    return this.tokens[this.pos + offset] || this.tokens[this.tokens.length - 1];
+  peek() {
+    return this.tokens[this.pos] || this.tokens[this.tokens.length - 1];
   }
 
   next() {
@@ -229,26 +144,80 @@ class Parser {
     return null;
   }
 
+  /** Whether the next token is one of the keywords `words`. */
+  peekKeyword(words) {
+    const tok = this.peek();
+    return tok.type === "IDENT" && words.includes(tok.value);
+  }
+
+  read(kind) {
+    return FIELD_READERS[kind](this);
+  }
+
+  /** Items up to the token `close`, which is consumed too. */
+  parseUntil(close, parseItem) {
+    const items = [];
+    while (this.peek().type !== close) items.push(parseItem());
+    this.expect(close);
+    return items;
+  }
+
+  parseBlock(parseItem) {
+    this.expect("{");
+    return this.parseUntil("}", parseItem);
+  }
+
+  /** One or more items with commas between them. */
+  parseSequence(parseItem) {
+    const items = [parseItem()];
+    while (this.match(",")) items.push(parseItem());
+    return items;
+  }
+
+  parseParens(parseItem) {
+    this.expect("(");
+    const items = this.peek().type === ")" ? [] : this.parseSequence(parseItem);
+    this.expect(")");
+    return items;
+  }
+
+  /** Schema parameters or arguments in brackets, if there are any. */
+  parseSchemaList(parseItem) {
+    if (!this.match("[")) return [];
+    const items = this.parseSequence(parseItem);
+    this.expect("]");
+    return items;
+  }
+
+  /** The rest of statement `op`, which has the syntax `parts` (see `syntax.mjs`). */
+  parseParts(op, parts, node = { op }) {
+    const tokenOf = (text) => (/[a-z]/.test(text) ? ["IDENT", text.trim()] : [TYPE_OF_PUNCTUATION.get(text.trim())]);
+    for (const part of parts) {
+      if (typeof part !== "string") {
+        const [field, kind, intro] = part;
+        node[field] = !intro || this.match(...tokenOf(intro)) ? this.read(kind) : null;
+      } else if (part !== " ") {
+        this.expect(...tokenOf(part));
+      }
+    }
+    this.expect(";");
+    return node;
+  }
+
   parseModule() {
     // header ::= "ktvm" version layer_kind ("entry" PROC_ID)? ";"
     this.expect("IDENT", "ktvm");
-    let version;
-    if (this.peek().type === "FLOAT") {
-      version = this.next().value;
-    } else {
+    let version = this.match("FLOAT")?.value;
+    if (!version) {
       const maj = this.expect("INT").value;
       this.expect(".");
-      const min = this.expect("INT").value;
-      version = `${maj}.${min}`;
+      version = `${maj}.${this.expect("INT").value}`;
     }
     const layerTok = this.expect("IDENT");
     if (layerTok.value !== "poly" && layerTok.value !== "mono") {
       throw new KTVMSyntaxError(`Expected 'poly' or 'mono', got '${layerTok.value}'`, layerTok);
     }
-    let entry = null;
-    if (this.match("IDENT", "entry")) {
-      entry = this.expect("PROC_ID").value;
-    }
+    const entry = this.match("IDENT", "entry") ? this.read("proc") : null;
     this.expect(";");
 
     const schemas = [];
@@ -261,10 +230,10 @@ class Parser {
       if (kw.type !== "IDENT") {
         throw new KTVMSyntaxError(`Expected top-level declaration, got ${kw.type} ('${kw.value}')`, kw);
       }
-      if (kw.value === "schema") schemas.push(this.parseSchemaDecl());
-      else if (kw.value === "proc") procs.push(this.parseProcDecl());
-      else if (kw.value === "kernel") kernels.push(this.parseKernelDecl());
-      else if (kw.value === "table") tables.push(this.parseTableDecl());
+      if (this.match("IDENT", "schema")) schemas.push(this.parseSchemaDecl());
+      else if (this.match("IDENT", "proc")) procs.push(this.parseProcDecl());
+      else if (this.match("IDENT", "kernel")) kernels.push(this.parseKernelDecl());
+      else if (this.match("IDENT", "table")) tables.push(this.parseTableDecl());
       else {
         throw new KTVMSyntaxError(`Unknown top-level keyword '${kw.value}'`, kw);
       }
@@ -277,38 +246,17 @@ class Parser {
 
   parseLabel() {
     const tok = this.peek();
-    if (tok.type === "IDENT" || tok.type === "INT" || tok.type === "STRING" || tok.type === "+" || tok.type === "-") {
+    if (["IDENT", "INT", "STRING", "+", "-"].includes(tok.type)) {
       return this.next().value;
     }
     throw new KTVMSyntaxError(`Expected label, got ${tok.type} ('${tok.value}')`, tok);
   }
 
   parseSchemaParams() {
-    const params = [];
-    if (this.match("[")) {
-      params.push(this.expect("SCHEMA_ID").value);
-      while (this.match(",")) {
-        params.push(this.expect("SCHEMA_ID").value);
-      }
-      this.expect("]");
-    }
-    return params;
-  }
-
-  parseSchemaArgs() {
-    const args = [];
-    if (this.match("[")) {
-      args.push(this.parseSchemaExpr());
-      while (this.match(",")) {
-        args.push(this.parseSchemaExpr());
-      }
-      this.expect("]");
-    }
-    return args;
+    return this.parseSchemaList(() => this.expect("SCHEMA_ID").value);
   }
 
   parseSchemaDecl() {
-    this.expect("IDENT", "schema");
     const name = this.expect("SCHEMA_ID").value;
     const params = this.parseSchemaParams();
     this.expect("=");
@@ -320,33 +268,16 @@ class Parser {
   parseSchemaExpr() {
     const tok = this.peek();
     if (tok.type === "SCHEMA_ID") {
-      const name = this.next().value;
-      const args = this.parseSchemaArgs();
-      return S.ref(name, args);
+      return S.ref(this.next().value, this.read("schemaArgs"));
     }
-    if (tok.type === "IDENT") {
-      if (tok.value === "unit") {
-        this.next();
-        return S.unit();
-      }
-      if (tok.value === "any") {
-        this.next();
-        return S.any();
-      }
-      if (tok.value === "product" || tok.value === "union") {
-        const kind = this.next().value;
-        this.expect("{");
-        const fields = this.parseFieldSpecs(false);
-        this.expect("}");
-        return kind === "product" ? S.product(fields) : S.union(fields);
-      }
-      if (tok.value === "open_product" || tok.value === "open_union") {
-        const kind = this.next().value;
-        this.expect("{");
-        const fields = this.parseFieldSpecs(true);
-        this.expect("}");
-        return kind === "open_product" ? S.openProduct(fields) : S.openUnion(fields);
-      }
+    if (this.match("IDENT", "unit")) return S.unit();
+    if (this.match("IDENT", "any")) return S.any();
+    if (this.peekKeyword(["product", "union", "open_product", "open_union"])) {
+      const kind = this.next().value;
+      this.expect("{");
+      const fields = this.parseFieldSpecs(kind.startsWith("open_"));
+      this.expect("}");
+      return { kind, fields };
     }
     throw new KTVMSyntaxError(`Expected schema expression, got ${tok.type} ('${tok.value}')`, tok);
   }
@@ -354,7 +285,8 @@ class Parser {
   parseFieldSpecs(requireEllipsis) {
     const fields = [];
     let sawEllipsis = false;
-    while (this.peek().type !== "}") {
+    let more = true;
+    while (more && this.peek().type !== "}") {
       if (this.match("ELLIPSIS")) {
         sawEllipsis = true;
         this.match(",");
@@ -362,15 +294,8 @@ class Parser {
       }
       const label = this.parseLabel();
       this.expect(":");
-      const schema = this.parseSchemaExpr();
-      fields.push({ label, schema });
-      if (!this.match(",")) {
-        if (this.match("ELLIPSIS")) {
-          sawEllipsis = true;
-          this.match(",");
-        }
-        break;
-      }
+      fields.push({ label, schema: this.parseSchemaExpr() });
+      more = this.match(",") || this.peek().type === "ELLIPSIS";
     }
     if (requireEllipsis && !sawEllipsis) {
       throw new KTVMSyntaxError("Expected '...' in open_product / open_union", this.peek());
@@ -380,714 +305,264 @@ class Parser {
 
   // --- Procedures (Network Layer) ---
 
-  parsePortList() {
-    const ports = [];
-    if (this.peek().type === ")") return ports;
-    do {
-      const name = this.expect("VAR_ID").value;
+  /** The ports and attributes of a proc or kernel. */
+  parseSignature(attrNames) {
+    const parsePorts = () => this.parseParens(() => {
+      const name = this.read("var");
       this.expect(":");
-      const schema = this.parseSchemaExpr();
-      ports.push({ name, schema });
-    } while (this.match(","));
-    return ports;
-  }
-
-  parseVarList() {
-    const vars = [];
-    if (this.peek().type === ")") return vars;
-    do {
-      vars.push(this.expect("VAR_ID").value);
-    } while (this.match(","));
-    return vars;
-  }
-
-  parseLabeledVars() {
-    const fields = [];
-    if (this.peek().type === ")") return fields;
-    do {
-      const label = this.parseLabel();
-      this.expect(":");
-      const name = this.expect("VAR_ID").value;
-      fields.push({ label, name });
-    } while (this.match(","));
-    return fields;
+      return { name, schema: this.parseSchemaExpr() };
+    });
+    const inputs = parsePorts();
+    this.expect("ARROW");
+    const outputs = parsePorts();
+    const attrs = [];
+    while (this.peekKeyword(attrNames)) attrs.push(this.next().value);
+    return { inputs, outputs, attrs };
   }
 
   parseProcDecl() {
-    this.expect("IDENT", "proc");
-    const name = this.expect("PROC_ID").value;
+    const name = this.read("proc");
     const params = this.parseSchemaParams();
-    this.expect("(");
-    const inputs = this.parsePortList();
-    this.expect(")");
-    this.expect("ARROW");
-    this.expect("(");
-    const outputs = this.parsePortList();
-    this.expect(")");
+    return { name, params, ...this.parseSignature(["acyclic", "branching", "total"]), body: this.parseNetBlock() };
+  }
 
-    const attrs = [];
-    while (this.peek().type === "IDENT" && ["acyclic", "branching", "total"].includes(this.peek().value)) {
-      attrs.push(this.next().value);
-    }
-
-    this.expect("{");
-    const body = [];
-    while (this.peek().type !== "}") {
-      body.push(this.parseNetStmt());
-    }
-    this.expect("}");
-    return { name, params, inputs, outputs, attrs, body };
+  parseNetBlock() {
+    return this.parseBlock(() => this.parseNetStmt());
   }
 
   parseNetStmt() {
     const tok = this.expect("IDENT");
-    switch (tok.value) {
-      case "chan": {
-        const name = this.expect("VAR_ID").value;
+    if (Object.hasOwn(NET_SYNTAX, tok.value)) return this.parseParts(tok.value, NET_SYNTAX[tok.value]);
+    if (tok.value === "switch") return this.parseSwitch();
+    if (tok.value === "spec") {
+      const inputs = this.read("vars");
+      this.expect("ARROW");
+      const outputs = this.read("vars");
+      const branches = this.parseBlock(() => {
+        this.expect("IDENT", "branch");
+        const index = this.read("int");
         this.expect(":");
-        const schema = this.parseSchemaExpr();
-        this.expect(";");
-        return { op: "chan", name, schema };
-      }
-      case "barrier": {
-        const name = this.expect("VAR_ID").value;
-        this.expect(";");
-        return { op: "barrier", name };
-      }
-      case "drain": {
-        const src = this.expect("VAR_ID").value;
-        this.expect(":");
-        const schema = this.parseSchemaExpr();
-        let barrier = null;
-        if (this.match("ARROW")) {
-          barrier = this.expect("VAR_ID").value;
-        }
-        this.expect(";");
-        return { op: "drain", src, schema, barrier };
-      }
-      case "gate": {
-        const barrier = this.expect("VAR_ID").value;
-        this.expect(",");
-        const src = this.expect("VAR_ID").value;
-        this.expect("ARROW");
-        const dst = this.expect("VAR_ID").value;
-        this.expect(";");
-        return { op: "gate", barrier, src, dst };
-      }
-      case "splice": {
-        const src = this.expect("VAR_ID").value;
-        this.expect("ARROW");
-        const dst = this.expect("VAR_ID").value;
-        this.expect(";");
-        return { op: "splice", src, dst };
-      }
-      case "coerce": {
-        const src = this.expect("VAR_ID").value;
-        this.expect(":");
-        const srcSchema = this.parseSchemaExpr();
-        this.expect("ARROW");
-        const dst = this.expect("VAR_ID").value;
-        this.expect(":");
-        const dstSchema = this.parseSchemaExpr();
-        this.expect(";");
-        return { op: "coerce", src, srcSchema, dst, dstSchema };
-      }
-      case "const_unit": {
-        this.expect("ARROW");
-        const dst = this.expect("VAR_ID").value;
-        this.expect(";");
-        return { op: "const_unit", dst };
-      }
-      case "tee": {
-        const src = this.expect("VAR_ID").value;
-        this.expect("ARROW");
-        this.expect("(");
-        const dsts = this.parseVarList();
-        this.expect(")");
-        this.expect(";");
-        return { op: "tee", src, dsts };
-      }
-      case "wrap": {
-        this.expect("|");
-        const tag = this.parseLabel();
-        const src = this.expect("VAR_ID").value;
-        this.expect("ARROW");
-        const dst = this.expect("VAR_ID").value;
-        this.expect(";");
-        return { op: "wrap", tag, src, dst };
-      }
-      case "match": {
-        this.expect("/");
-        const tag = this.parseLabel();
-        const src = this.expect("VAR_ID").value;
-        this.expect("ARROW");
-        const dst = this.expect("VAR_ID").value;
-        this.expect(";");
-        return { op: "match", tag, src, dst };
-      }
-      case "demux": {
-        const src = this.expect("VAR_ID").value;
-        this.expect(":");
-        const schema = this.parseSchemaExpr();
-        this.expect("ARROW");
-        this.expect("(");
-        const fields = this.parseLabeledVars();
-        this.expect(")");
-        this.expect(";");
-        return { op: "demux", src, schema, fields };
-      }
-      case "mux": {
-        this.expect("(");
-        const fields = this.parseLabeledVars();
-        this.expect(")");
-        this.expect("ARROW");
-        const dst = this.expect("VAR_ID").value;
-        this.expect(":");
-        const schema = this.parseSchemaExpr();
-        this.expect(";");
-        return { op: "mux", fields, dst, schema };
-      }
-      case "project": {
-        this.expect(".");
-        const field = this.parseLabel();
-        const src = this.expect("VAR_ID").value;
-        this.expect(":");
-        const srcSchema = this.parseSchemaExpr();
-        this.expect("ARROW");
-        const dst = this.expect("VAR_ID").value;
-        this.expect(":");
-        const dstSchema = this.parseSchemaExpr();
-        this.expect(";");
-        return { op: "project", field, src, srcSchema, dst, dstSchema };
-      }
-      case "guard": {
-        this.expect("?");
-        const schema = this.parseSchemaExpr();
-        const src = this.expect("VAR_ID").value;
-        this.expect("ARROW");
-        const dst = this.expect("VAR_ID").value;
-        this.expect(";");
-        return { op: "guard", schema, src, dst };
-      }
-      case "spawn": {
-        const target = this.expect("PROC_ID").value;
-        const schemaArgs = this.parseSchemaArgs();
-        this.expect("(");
-        const inputs = this.parseVarList();
-        this.expect(")");
-        this.expect("ARROW");
-        this.expect("(");
-        const outputs = this.parseVarList();
-        this.expect(")");
-        let after = null;
-        let token = null;
-        if (this.match("IDENT", "after")) {
-          after = this.expect("VAR_ID").value;
-        }
-        if (this.match("IDENT", "as")) {
-          token = this.expect("VAR_ID").value;
-        }
-        this.expect(";");
-        return { op: "spawn", target, schemaArgs, inputs, outputs, after, token };
-      }
-      case "exec": {
-        const target = this.expect("PROC_ID").value;
-        this.expect("(");
-        const inputs = this.parseVarList();
-        this.expect(")");
-        this.expect("ARROW");
-        this.expect("(");
-        const outputs = this.parseVarList();
-        this.expect(")");
-        this.expect(";");
-        return { op: "exec", target, inputs, outputs };
-      }
-      case "switch": {
-        this.expect("(");
-        const inputs = this.parseVarList();
-        this.expect(")");
-        this.expect("{");
-        const arms = [];
-        let defaultBody = null;
-        while (this.peek().type !== "}") {
-          if (this.match("IDENT", "case")) {
-            this.expect("(");
-            const patterns = [];
-            do {
-              if (this.match("/")) {
-                patterns.push({ kind: "tag", tag: this.parseLabel() });
-              } else {
-                this.expect("IDENT", "_");
-                patterns.push({ kind: "wildcard" });
-              }
-            } while (this.match(","));
-            this.expect(")");
-            this.expect(":");
-            this.expect("{");
-            const body = [];
-            while (this.peek().type !== "}") body.push(this.parseNetStmt());
-            this.expect("}");
-            arms.push({ patterns, body });
-          } else if (this.match("IDENT", "default")) {
-            this.expect(":");
-            this.expect("{");
-            defaultBody = [];
-            while (this.peek().type !== "}") defaultBody.push(this.parseNetStmt());
-            this.expect("}");
-          } else {
-            throw new KTVMSyntaxError(`Expected 'case' or 'default' in switch`, this.peek());
-          }
-        }
-        this.expect("}");
-        return { op: "switch", inputs, arms, defaultBody };
-      }
-      case "spec": {
-        this.expect("(");
-        const inputs = this.parseVarList();
-        this.expect(")");
-        this.expect("ARROW");
-        this.expect("(");
-        const outputs = this.parseVarList();
-        this.expect(")");
-        this.expect("{");
-        const branches = [];
-        while (this.peek().type !== "}") {
-          this.expect("IDENT", "branch");
-          const index = Number(this.expect("INT").value);
-          this.expect(":");
-          this.expect("{");
-          const body = [];
-          while (this.peek().type !== "}") body.push(this.parseNetStmt());
-          this.expect("}");
-          branches.push({ index, body });
-        }
-        this.expect("}");
-        return { op: "spec", inputs, outputs, branches };
-      }
-      default:
-        throw new KTVMSyntaxError(`Unknown network instruction '${tok.value}'`, tok);
+        return { index, body: this.parseNetBlock() };
+      });
+      return { op: "spec", inputs, outputs, branches };
     }
+    throw new KTVMSyntaxError(`Unknown network instruction '${tok.value}'`, tok);
+  }
+
+  parseSwitch() {
+    const inputs = this.read("vars");
+    const arms = [];
+    let defaultBody = null;
+    this.parseBlock(() => {
+      if (this.match("IDENT", "case")) {
+        this.expect("(");
+        const patterns = this.parseSequence(() => {
+          if (this.match("/")) return { kind: "tag", tag: this.parseLabel() };
+          this.expect("IDENT", "_");
+          return { kind: "wildcard" };
+        });
+        this.expect(")");
+        this.expect(":");
+        arms.push({ patterns, body: this.parseNetBlock() });
+      } else if (this.match("IDENT", "default")) {
+        this.expect(":");
+        defaultBody = this.parseNetBlock();
+      } else {
+        throw new KTVMSyntaxError(`Expected 'case' or 'default' in switch`, this.peek());
+      }
+    });
+    return { op: "switch", inputs, arms, defaultBody };
   }
 
   // --- Kernels ---
 
   parseKernelDecl() {
-    this.expect("IDENT", "kernel");
-    const name = this.expect("PROC_ID").value;
-    this.expect("(");
-    const inputs = this.parsePortList();
-    this.expect(")");
-    this.expect("ARROW");
-    this.expect("(");
-    const outputs = this.parsePortList();
-    this.expect(")");
-
-    const attrs = [];
-    while (this.peek().type === "IDENT" && ["total", "tmc"].includes(this.peek().value)) {
-      attrs.push(this.next().value);
-    }
+    const name = this.read("proc");
+    const signature = this.parseSignature(["total", "tmc"]);
 
     this.expect("{");
     const regs = [];
     const stacks = [];
-    while (this.peek().type === "IDENT" && (this.peek().value === "reg" || this.peek().value === "stack")) {
-      if (this.match("IDENT", "reg")) {
-        const rname = this.expect("IDENT").value;
-        this.expect(":");
-        this.expect("IDENT", "enum");
+    while (this.peekKeyword(["reg", "stack"])) {
+      const isReg = this.next().value === "reg";
+      const varName = this.read("name");
+      this.expect(":");
+      this.expect("IDENT", isReg ? "enum" : "bits");
+      if (isReg) {
         this.expect("(");
-        const states = Number(this.expect("INT").value);
+        const states = this.read("int");
         this.expect(")");
-        let init = 0;
-        if (this.match("=")) {
-          init = Number(this.expect("INT").value);
-        }
-        this.expect(";");
-        regs.push({ name: rname, states, init });
+        regs.push({ name: varName, states, init: this.match("=") ? this.read("int") : 0 });
       } else {
-        this.expect("IDENT", "stack");
-        const sname = this.expect("IDENT").value;
-        this.expect(":");
-        this.expect("IDENT", "bits");
-        this.expect(";");
-        stacks.push({ name: sname });
+        stacks.push({ name: varName });
       }
+      this.expect(";");
     }
-
-    const blocks = [];
-    while (this.peek().type !== "}") {
-      blocks.push(this.parseKernelBlock());
-    }
-    this.expect("}");
-    return { name, inputs, outputs, attrs, regs, stacks, blocks };
+    const blocks = this.parseUntil("}", () => this.parseKernelBlock());
+    return { name, ...signature, regs, stacks, blocks };
   }
 
   parseKernelBlock() {
-    const label = this.expect("IDENT").value;
+    const label = this.read("name");
     this.expect(":");
     const stmts = [];
     let term = null;
-    while (true) {
-      const tok = this.peek();
-      if (tok.type === "IDENT" && this._isKernelTerm(tok.value)) {
-        term = this.parseKernelTerm();
-        break;
-      }
-      stmts.push(this.parseKernelStmt());
+    while (!term) {
+      term = this.parseKernelTerm();
+      if (!term) stmts.push(this.parseKernelStmt());
     }
     return { label, stmts, term };
   }
 
-  _isKernelTerm(kw) {
-    return (
-      kw === "goto" ||
-      kw === "retire" ||
-      kw === "fail" ||
-      kw === "handoff" ||
-      kw === "switch_bits" ||
-      kw === "switch_reg" ||
-      kw === "table_step" ||
-      kw === "stack_table_step" ||
-      kw === "fsm_table_step"
-    );
-  }
-
   parseKernelStmt() {
     if (this.peek().type === "VAR_ID") {
-      const dst = this.next().value;
+      const dst = this.read("var");
       this.expect("=");
-      const op = this.expect("IDENT").value;
-      if (op === "peek_bits") {
-        const src = this.expect("VAR_ID").value;
-        this.expect(",");
-        const offset = this.expect("AT_INT").value;
-        this.expect(",");
-        const width = Number(this.expect("INT").value);
-        this.expect("IDENT", "else");
-        const onEof = this.expect("IDENT").value;
-        this.expect(";");
-        return { op: "peek_bits", dst, src, offset, width, onEof };
-      }
-      if (op === "stack_pop") {
-        const stack = this.expect("IDENT").value;
-        this.expect(",");
-        const width = Number(this.expect("INT").value);
-        this.expect("IDENT", "else");
-        const onEmpty = this.expect("IDENT").value;
-        this.expect(";");
-        return { op: "stack_pop", dst, stack, width, onEmpty };
+      const op = this.read("name");
+      if (Object.hasOwn(KERNEL_ASSIGN_SYNTAX, op)) {
+        return this.parseParts(op, KERNEL_ASSIGN_SYNTAX[op], { op, dst });
       }
       throw new KTVMSyntaxError(`Expected 'peek_bits' or 'stack_pop' after '='`, this.peek());
     }
 
     const tok = this.expect("IDENT");
-    switch (tok.value) {
-      case "shift_bits": {
-        const src = this.expect("VAR_ID").value;
-        this.expect(",");
-        const width = Number(this.expect("INT").value);
-        this.expect(";");
-        return { op: "shift_bits", src, width };
-      }
-      case "shift_tag": {
-        const src = this.expect("VAR_ID").value;
-        this.expect(",");
-        const width = Number(this.expect("INT").value);
-        this.expect("ARROW");
-        const nextSchema = this.parseSchemaExpr();
-        this.expect(";");
-        return { op: "shift_tag", src, width, nextSchema };
-      }
-      case "push_bits":
-      case "unshift_bits": {
-        const dst = this.expect("VAR_ID").value;
-        this.expect(",");
-        const bits = this.expect("BITS_LIT").value;
-        this.expect(",");
-        const width = Number(this.expect("INT").value);
-        this.expect(";");
-        return { op: tok.value, dst, bits, width };
-      }
-      case "set_reg": {
-        const reg = this.expect("IDENT").value;
-        this.expect(",");
-        const value = Number(this.expect("INT").value);
-        this.expect(";");
-        return { op: "set_reg", reg, value };
-      }
-      case "stack_push": {
-        const stack = this.expect("IDENT").value;
-        this.expect(",");
-        const bits = this.expect("BITS_LIT").value;
-        this.expect(",");
-        const width = Number(this.expect("INT").value);
-        this.expect(";");
-        return { op: "stack_push", stack, bits, width };
-      }
-      case "stack_clear": {
-        const stack = this.expect("IDENT").value;
-        this.expect(";");
-        return { op: "stack_clear", stack };
-      }
-      case "drain_guard": {
-        const src = this.expect("VAR_ID").value;
-        this.expect(":");
-        const schema = this.parseSchemaExpr();
-        this.expect(";");
-        return { op: "drain_guard", src, schema };
-      }
-      case "dpda_copy": {
-        const src = this.expect("VAR_ID").value;
-        this.expect("ARROW");
-        const dst = this.expect("VAR_ID").value;
-        this.expect(":");
-        const schema = this.parseSchemaExpr();
-        this.expect(";");
-        return { op: "dpda_copy", src, dst, schema };
-      }
-      case "dpda_coerce": {
-        const src = this.expect("VAR_ID").value;
-        this.expect(":");
-        const srcSchema = this.parseSchemaExpr();
-        this.expect("ARROW");
-        const dst = this.expect("VAR_ID").value;
-        this.expect(":");
-        const dstSchema = this.parseSchemaExpr();
-        this.expect(";");
-        return { op: "dpda_coerce", src, srcSchema, dst, dstSchema };
-      }
-      case "splice": {
-        const src = this.expect("VAR_ID").value;
-        this.expect("ARROW");
-        const dst = this.expect("VAR_ID").value;
-        this.expect(";");
-        return { op: "splice", src, dst };
-      }
-      case "close": {
-        const dst = this.expect("VAR_ID").value;
-        this.expect(";");
-        return { op: "close", dst };
-      }
-      case "yield": {
-        const dst = this.expect("VAR_ID").value;
-        this.expect(",");
-        const threshold = Number(this.expect("INT").value);
-        this.expect(";");
-        return { op: "yield", dst, threshold };
-      }
-      default:
-        throw new KTVMSyntaxError(`Unknown kernel statement '${tok.value}'`, tok);
-    }
+    if (Object.hasOwn(KERNEL_STMT_SYNTAX, tok.value)) return this.parseParts(tok.value, KERNEL_STMT_SYNTAX[tok.value]);
+    throw new KTVMSyntaxError(`Unknown kernel statement '${tok.value}'`, tok);
   }
 
   parseExitMap() {
-    this.expect("ARROW");
-    this.expect("IDENT", "exits");
     this.expect("{");
     const exits = {};
     while (this.peek().type !== "}") {
       const kTok = this.peek();
-      let key;
-      if (kTok.type === "INT") {
-        key = String(Number(this.next().value));
-      } else if (kTok.type === "IDENT" && (kTok.value === "short" || kTok.value === "fail")) {
-        key = this.next().value;
-      } else {
+      if (kTok.type !== "INT" && !this.peekKeyword(["short", "fail"])) {
         throw new KTVMSyntaxError(`Expected exit key (int, 'short', or 'fail')`, kTok);
       }
+      this.next();
       this.expect(":");
-      exits[key] = this.expect("IDENT").value;
+      exits[kTok.type === "INT" ? Number(kTok.value) : kTok.value] = this.read("name");
       if (!this.match(",")) break;
     }
     this.expect("}");
     return exits;
   }
 
+  /** The terminator of a kernel block, or null when another statement follows. */
   parseKernelTerm() {
-    const tok = this.expect("IDENT");
-    switch (tok.value) {
-      case "goto": {
-        const target = this.expect("IDENT").value;
-        this.expect(";");
-        return { op: "goto", target };
-      }
-      case "retire":
-        this.expect(";");
-        return { op: "retire" };
-      case "fail":
-        this.expect(";");
-        return { op: "fail" };
-      case "handoff": {
-        const target = this.expect("PROC_ID").value;
-        this.expect("(");
-        const inputs = this.parseVarList();
-        this.expect(")");
-        this.expect("ARROW");
-        this.expect("(");
-        const outputs = this.parseVarList();
-        this.expect(")");
-        this.expect(";");
-        return { op: "handoff", target, inputs, outputs };
-      }
-      case "switch_bits": {
-        const src = this.expect("VAR_ID").value;
-        this.expect("{");
-        const cases = [];
-        let defaultTarget = null;
-        while (this.peek().type !== "}") {
-          if (this.match("IDENT", "case")) {
-            const bits = this.expect("BITS_LIT").value;
-            this.expect(":");
-            this.expect("IDENT", "goto");
-            const target = this.expect("IDENT").value;
-            this.expect(";");
-            cases.push({ bits, target });
-          } else if (this.match("IDENT", "default")) {
-            this.expect(":");
-            this.expect("IDENT", "goto");
-            defaultTarget = this.expect("IDENT").value;
-            this.expect(";");
-          } else {
-            throw new KTVMSyntaxError("Expected 'case' or 'default' in switch_bits", this.peek());
-          }
-        }
-        this.expect("}");
-        return { op: "switch_bits", src, cases, defaultTarget };
-      }
-      case "switch_reg": {
-        const reg = this.expect("IDENT").value;
-        this.expect("{");
-        const cases = [];
-        while (this.peek().type !== "}") {
-          this.expect("IDENT", "case");
-          const value = Number(this.expect("INT").value);
-          this.expect(":");
-          this.expect("IDENT", "goto");
-          const target = this.expect("IDENT").value;
-          this.expect(";");
-          cases.push({ value, target });
-        }
-        this.expect("}");
-        return { op: "switch_reg", reg, cases };
-      }
-      case "table_step": {
-        const table = this.expect("TABLE_ID").value;
-        this.expect(",");
-        const reg = this.expect("IDENT").value;
-        this.expect(",");
-        this.expect("(");
-        const inputs = this.parseVarList();
-        this.expect(")");
-        this.expect(",");
-        this.expect("(");
-        const outputs = this.parseVarList();
-        this.expect(")");
-        const exits = this.parseExitMap();
-        this.expect(";");
-        return { op: "table_step", table, reg, inputs, outputs, exits };
-      }
-      case "stack_table_step": {
-        const table = this.expect("TABLE_ID").value;
-        this.expect(",");
-        const reg = this.expect("IDENT").value;
-        this.expect(",");
-        const input = this.expect("VAR_ID").value;
-        this.expect(",");
-        const stack = this.expect("IDENT").value;
-        this.expect(",");
-        const output = this.expect("VAR_ID").value;
-        const exits = this.parseExitMap();
-        this.expect(";");
-        return { op: "stack_table_step", table, reg, input, stack, output, exits };
-      }
-      case "fsm_table_step": {
-        const table = this.expect("TABLE_ID").value;
-        this.expect(",");
-        const input = this.expect("VAR_ID").value;
-        this.expect(",");
-        this.expect("(");
-        const outputs = this.parseVarList();
-        this.expect(")");
-        const exits = this.parseExitMap();
-        this.expect(";");
-        return { op: "fsm_table_step", table, input, outputs, exits };
-      }
-      default:
-        throw new KTVMSyntaxError(`Unknown kernel terminator '${tok.value}'`, tok);
+    const op = this.peek().type === "IDENT" ? this.peek().value : "";
+    if (Object.hasOwn(KERNEL_TERM_SYNTAX, op)) {
+      this.next();
+      return this.parseParts(op, KERNEL_TERM_SYNTAX[op]);
     }
+    const parseGoto = () => {
+      this.expect(":");
+      this.expect("IDENT", "goto");
+      const target = this.read("name");
+      this.expect(";");
+      return target;
+    };
+    if (this.match("IDENT", "switch_bits")) {
+      const src = this.read("var");
+      const cases = [];
+      let defaultTarget = null;
+      this.parseBlock(() => {
+        if (this.match("IDENT", "case")) {
+          const bits = this.read("bits");
+          cases.push({ bits, target: parseGoto() });
+        } else if (this.match("IDENT", "default")) {
+          defaultTarget = parseGoto();
+        } else {
+          throw new KTVMSyntaxError("Expected 'case' or 'default' in switch_bits", this.peek());
+        }
+      });
+      return { op, src, cases, defaultTarget };
+    }
+    if (this.match("IDENT", "switch_reg")) {
+      const reg = this.read("name");
+      const cases = this.parseBlock(() => {
+        this.expect("IDENT", "case");
+        const value = this.read("int");
+        return { value, target: parseGoto() };
+      });
+      return { op, reg, cases };
+    }
+    return null;
   }
 
   // --- Static Bit-Chunk Tables ---
 
   parseTableDecl() {
-    this.expect("IDENT", "table");
-    const name = this.expect("TABLE_ID").value;
+    const name = this.read("table");
     const kindTok = this.expect("IDENT");
     if (!["chunk_table", "stack_table", "fsm_table"].includes(kindTok.value)) {
       throw new KTVMSyntaxError(`Invalid table kind '${kindTok.value}'`, kindTok);
     }
-    this.expect("{");
     const props = {};
     let entries = null;
     let packedBase64 = null;
 
-    while (this.peek().type !== "}") {
-      const kTok = this.expect("IDENT");
-      if (kTok.value === "entries") {
-        this.expect("{");
-        entries = [];
-        while (this.peek().type !== "}") {
-          const idx = Number(this.expect("INT").value);
+    this.parseBlock(() => {
+      const key = this.read("name");
+      if (key === "entries") {
+        entries = this.parseBlock(() => {
+          const index = this.read("int");
           this.expect("FAT_ARROW");
-          const val = this.parseTableVal();
+          const value = this.parseTableVal();
           this.expect(";");
-          entries.push({ index: idx, value: val });
-        }
-        this.expect("}");
-      } else if (kTok.value === "packed_base64") {
+          return { index, value };
+        });
+        return;
+      }
+      if (key === "packed_base64") {
         packedBase64 = this.expect("STRING").value;
-        this.expect(";");
       } else {
         this.expect(":");
-        props[kTok.value] = this.parseTableVal();
-        this.expect(";");
+        props[key] = this.parseTableVal();
       }
-    }
-    this.expect("}");
+      this.expect(";");
+    });
     return { name, kind: kindTok.value, props, entries, packedBase64 };
   }
 
   parseTableVal() {
     const tok = this.peek();
-    if (tok.type === "INT") return Number(this.next().value);
-    if (tok.type === "FLOAT") return Number(this.next().value);
-    if (tok.type === "BITS_LIT") return { bits: this.next().value };
-    if (tok.type === "STRING") return this.next().value;
-    if (tok.type === "PROC_ID") return { proc: this.next().value };
-    if (tok.type === "IDENT") return { ident: this.next().value };
-    if (tok.type === "[") {
-      this.next();
-      const arr = [];
-      while (this.peek().type !== "]") {
-        arr.push(this.parseTableVal());
-        if (!this.match(",")) break;
+    switch (tok.type) {
+      case "INT":
+      case "FLOAT":
+        return Number(this.next().value);
+      case "BITS_LIT":
+        return { bits: this.next().value };
+      case "STRING":
+        return this.next().value;
+      case "PROC_ID":
+        return { proc: this.next().value };
+      case "IDENT":
+        return { ident: this.next().value };
+      case "[": {
+        this.next();
+        const arr = [];
+        while (this.peek().type !== "]") {
+          arr.push(this.parseTableVal());
+          if (!this.match(",")) break;
+        }
+        this.expect("]");
+        return arr;
       }
-      this.expect("]");
-      return arr;
-    }
-    if (tok.type === "{") {
-      this.next();
-      const obj = {};
-      while (this.peek().type !== "}") {
-        const key = this.expect("IDENT").value;
-        this.expect(":");
-        obj[key] = this.parseTableVal();
-        if (!this.match(",")) break;
+      case "{": {
+        this.next();
+        const obj = {};
+        while (this.peek().type !== "}") {
+          const key = this.read("name");
+          this.expect(":");
+          obj[key] = this.parseTableVal();
+          if (!this.match(",")) break;
+        }
+        this.expect("}");
+        return obj;
       }
-      this.expect("}");
-      return obj;
+      default:
+        throw new KTVMSyntaxError(`Unexpected token in table value: ${tok.type} ('${tok.value}')`, tok);
     }
-    throw new KTVMSyntaxError(`Unexpected token in table value: ${tok.type} ('${tok.value}')`, tok);
   }
 }
 
@@ -1095,7 +570,5 @@ export function parseModule(source) {
   if (typeof source !== "string") {
     throw new KTVMSyntaxError("parseModule requires a string source");
   }
-  const tokens = tokenize(source);
-  const parser = new Parser(tokens);
-  return parser.parseModule();
+  return new Parser(tokenize(source)).parseModule();
 }

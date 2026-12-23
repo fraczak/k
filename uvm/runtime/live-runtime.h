@@ -356,8 +356,8 @@ UVMLiveInstance *uvm_live_instance_new(
 
 void uvm_live_instance_free(UVMLiveInstance *instance) {
   if (!instance || instance->live_active) return;
-  uvm_free_chunks(instance->chunks);
-  uvm_free_chunks(instance->scratch_chunks);
+  uvm_free_chunks(instance->heap.chunks);
+  uvm_free_chunks(instance->scratch.chunks);
   free(instance->live_bindings);
   free(instance);
 }

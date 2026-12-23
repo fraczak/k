@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
-import fs from "node:fs";
-import { argv, exit, stdin, stdout } from "node:process";
+import { argv, stdout } from "node:process";
+import { readInput, runCommand, splitOptions } from "../codecs/runtime/cli-entry.mjs";
 import { decodeObject } from "../object.mjs";
 import { KIR_FORMAT, KIR_VERSION, objectToKIRP } from "../kir.mjs";
 import { isIntrinsic } from "../intrinsics.mjs";
@@ -15,7 +15,7 @@ const KIR_PATTERN_KINDS = new Set([
   "closed-union",
   "type"
 ]);
-const KIR_OPS = new Set([
+const EXPRESSION_OPS = new Set([
   "identity",
   "empty",
   "dot",
@@ -59,34 +59,48 @@ function validateStatus(status, path) {
   }
 }
 
+function assertCodeName(name, path, codeNames) {
+  assertString(name, path);
+  if (!codeNames.has(name)) fail(`${path} references missing code ${name}`);
+}
+
+function assertNodeId(id, path, nodeCount) {
+  assertInteger(id, path);
+  if (id < 0 || id >= nodeCount) fail(`${path} is out of range`);
+}
+
+// The fields that hold the parts of each kind of expression, and the expression of a product field.
+const OBJECT_FIELDS = {
+  dot: "dot", div: "div", vid: "vid", comp: "comp", union: "union", product: "product", expression: "exp"
+};
+const KIR_FIELDS = {
+  dot: "label", div: "tag", vid: "tag", comp: "items", union: "items", product: "fields", expression: "expr"
+};
+
 function validateObjectExp(exp, path, relNames, codeNames) {
   assertObject(exp, path);
   assertString(exp.op, `${path}.op`);
-
   if (exp.patterns != null) {
     assertArray(exp.patterns, `${path}.patterns`);
     exp.patterns.forEach((id, index) => assertInteger(id, `${path}.patterns[${index}]`));
   }
+  if (!EXPRESSION_OPS.has(exp.op)) fail(`${path}.op has unsupported value ${exp.op}`);
+  if (exp.op === "filter") validateObjectFilter(exp.filter, `${path}.filter`, codeNames);
+  validateParts(exp, path, OBJECT_FIELDS, relNames, codeNames, (child, childPath) =>
+    validateObjectExp(child, childPath, relNames, codeNames));
+}
 
+function validateParts(exp, path, fields, relNames, codeNames, validateChild) {
+  const parts = exp[fields[exp.op]];
+  const partsPath = `${path}.${fields[exp.op]}`;
   switch (exp.op) {
-    case "identity":
-    case "empty":
-      break;
     case "dot":
-      assertString(exp.dot, `${path}.dot`);
-      break;
     case "div":
-      assertString(exp.div, `${path}.div`);
-      break;
     case "vid":
-      assertString(exp.vid, `${path}.vid`);
+      assertString(parts, partsPath);
       break;
     case "code":
-      assertString(exp.code, `${path}.code`);
-      if (!codeNames.has(exp.code)) fail(`${path}.code references missing code ${exp.code}`);
-      break;
-    case "filter":
-      validateObjectFilter(exp.filter, `${path}.filter`, codeNames);
+      assertCodeName(exp.code, `${path}.code`, codeNames);
       break;
     case "ref":
       assertString(exp.ref, `${path}.ref`);
@@ -95,31 +109,25 @@ function validateObjectExp(exp, path, relNames, codeNames) {
       }
       break;
     case "comp":
-      assertArray(exp.comp, `${path}.comp`);
-      exp.comp.forEach((child, index) => validateObjectExp(child, `${path}.comp[${index}]`, relNames, codeNames));
-      break;
     case "union":
-      assertArray(exp.union, `${path}.union`);
-      exp.union.forEach((child, index) => validateObjectExp(child, `${path}.union[${index}]`, relNames, codeNames));
+      assertArray(parts, partsPath);
+      parts.forEach((child, index) => validateChild(child, `${partsPath}[${index}]`));
       break;
     case "product":
-      assertArray(exp.product, `${path}.product`);
-      exp.product.forEach((field, index) => {
-        assertObject(field, `${path}.product[${index}]`);
-        assertString(field.label, `${path}.product[${index}].label`);
-        validateObjectExp(field.exp, `${path}.product[${index}].exp`, relNames, codeNames);
+      assertArray(parts, partsPath);
+      parts.forEach((field, index) => {
+        assertObject(field, `${partsPath}[${index}]`);
+        assertString(field.label, `${partsPath}[${index}].label`);
+        validateChild(field[fields.expression], `${partsPath}[${index}].${fields.expression}`);
       });
       break;
-    default:
-      fail(`${path}.op has unsupported value ${exp.op}`);
   }
 }
 
 function validateObjectFilter(filter, path, codeNames) {
   assertObject(filter, path);
   if (filter.type === "code") {
-    assertString(filter.code, `${path}.code`);
-    if (!codeNames.has(filter.code)) fail(`${path}.code references missing code ${filter.code}`);
+    assertCodeName(filter.code, `${path}.code`, codeNames);
   }
   if (filter.fields != null) {
     assertObject(filter.fields, `${path}.fields`);
@@ -143,15 +151,12 @@ function validateTypePatternGraph(graph, path, codeNames) {
     assertObject(node, `${path}.patterns.nodes[${index}]`);
     assertString(node.pattern, `${path}.patterns.nodes[${index}].pattern`);
     if (node.pattern === "type") {
-      assertString(node.type, `${path}.patterns.nodes[${index}].type`);
-      if (!codeNames.has(node.type)) fail(`${path}.patterns.nodes[${index}].type references missing code ${node.type}`);
+      assertCodeName(node.type, `${path}.patterns.nodes[${index}].type`, codeNames);
     }
   });
 
   parent.forEach((parentId, index) => {
-    if (parentId == null) return;
-    assertInteger(parentId, `${path}.patterns.parent[${index}]`);
-    if (parentId < 0 || parentId >= nodes.length) fail(`${path}.patterns.parent[${index}] is out of range`);
+    if (parentId != null) assertNodeId(parentId, `${path}.patterns.parent[${index}]`, nodes.length);
   });
 
   assertArray(graph.edges, `${path}.edges`);
@@ -162,20 +167,16 @@ function validateTypePatternGraph(graph, path, codeNames) {
     if (edges == null) return;
     assertObject(edges, `${path}.edges[${source}]`);
     for (const [label, dests] of Object.entries(edges)) {
-      assertString(label, `${path}.edges[${source}] label`);
       assertArray(dests, `${path}.edges[${source}].${label}`);
-      dests.forEach((target, index) => {
-        assertInteger(target, `${path}.edges[${source}].${label}[${index}]`);
-        if (target < 0 || target >= nodes.length) fail(`${path}.edges[${source}].${label}[${index}] is out of range`);
-      });
+      dests.forEach((target, index) =>
+        assertNodeId(target, `${path}.edges[${source}].${label}[${index}]`, nodes.length));
     }
   });
 
   assertObject(graph.codeId || {}, `${path}.codeId`);
   for (const [code, id] of Object.entries(graph.codeId || {})) {
     if (!codeNames.has(code)) fail(`${path}.codeId references missing code ${code}`);
-    assertInteger(id, `${path}.codeId.${code}`);
-    if (id < 0 || id >= nodes.length) fail(`${path}.codeId.${code} is out of range`);
+    assertNodeId(id, `${path}.codeId.${code}`, nodes.length);
   }
 }
 
@@ -198,7 +199,6 @@ export function validateObjectPayload(object) {
   const relNames = new Set(Object.keys(object.rels || {}));
 
   for (const [name, hash] of Object.entries(object.relAlias || {})) {
-    assertString(name, `object.relAlias key ${name}`);
     assertString(hash, `object.relAlias.${name}`);
     if (!relNames.has(hash) && !relNames.has(name) && !hash.startsWith("@")) {
       fail(`object.relAlias.${name} references missing relation ${hash}`);
@@ -206,7 +206,6 @@ export function validateObjectPayload(object) {
   }
 
   for (const [name, hash] of Object.entries(object.patternAlias || {})) {
-    assertString(name, `object.patternAlias key ${name}`);
     assertString(hash, `object.patternAlias.${name}`);
   }
 
@@ -220,11 +219,7 @@ export function validateObjectPayload(object) {
 
   for (const [hash, entry] of Object.entries(object.meta || {})) {
     assertObject(entry, `object.meta.${hash}`);
-    if (
-      entry.type !== "code" &&
-      entry.type !== "rel" &&
-      entry.type !== "pattern"
-    ) {
+    if (!["code", "rel", "pattern"].includes(entry.type)) {
       fail(`object.meta.${hash}.type must be code, rel, or pattern`);
     }
     assertArray(entry.origins || [], `object.meta.${hash}.origins`);
@@ -233,57 +228,17 @@ export function validateObjectPayload(object) {
   return object;
 }
 
-function validateKirPatterns(patterns, path, nodeCount) {
-  if (patterns == null) return;
-  assertArray(patterns, path);
-  patterns.forEach((id, index) => {
-    assertInteger(id, `${path}[${index}]`);
-    if (id < 0 || id >= nodeCount) fail(`${path}[${index}] is out of range`);
-  });
-}
-
 function validateKIRExp(exp, path, nodeCount, relNames, codeNames) {
   assertObject(exp, path);
   assertString(exp.op, `${path}.op`);
-  if (!KIR_OPS.has(exp.op)) fail(`${path}.op has unsupported value ${exp.op}`);
-  validateKirPatterns(exp.patterns, `${path}.patterns`, nodeCount);
-
-  switch (exp.op) {
-    case "identity":
-    case "empty":
-      break;
-    case "dot":
-      assertString(exp.label, `${path}.label`);
-      break;
-    case "div":
-    case "vid":
-      assertString(exp.tag, `${path}.tag`);
-      break;
-    case "code":
-      assertString(exp.code, `${path}.code`);
-      if (!codeNames.has(exp.code)) fail(`${path}.code references missing code ${exp.code}`);
-      break;
-    case "filter":
-      assertObject(exp.filter, `${path}.filter`);
-      break;
-    case "ref":
-      assertString(exp.ref, `${path}.ref`);
-      if (!isIntrinsic(exp.ref) && !relNames.has(exp.ref)) fail(`${path}.ref references missing relation ${exp.ref}`);
-      break;
-    case "comp":
-    case "union":
-      assertArray(exp.items, `${path}.items`);
-      exp.items.forEach((child, index) => validateKIRExp(child, `${path}.items[${index}]`, nodeCount, relNames, codeNames));
-      break;
-    case "product":
-      assertArray(exp.fields, `${path}.fields`);
-      exp.fields.forEach((field, index) => {
-        assertObject(field, `${path}.fields[${index}]`);
-        assertString(field.label, `${path}.fields[${index}].label`);
-        validateKIRExp(field.expr, `${path}.fields[${index}].expr`, nodeCount, relNames, codeNames);
-      });
-      break;
+  if (!EXPRESSION_OPS.has(exp.op)) fail(`${path}.op has unsupported value ${exp.op}`);
+  if (exp.patterns != null) {
+    assertArray(exp.patterns, `${path}.patterns`);
+    exp.patterns.forEach((id, index) => assertNodeId(id, `${path}.patterns[${index}]`, nodeCount));
   }
+  if (exp.op === "filter") assertObject(exp.filter, `${path}.filter`);
+  validateParts(exp, path, KIR_FIELDS, relNames, codeNames, (child, childPath) =>
+    validateKIRExp(child, childPath, nodeCount, relNames, codeNames));
 }
 
 function validateKIRPatternGraph(patternGraph, path, codeNames) {
@@ -291,31 +246,24 @@ function validateKIRPatternGraph(patternGraph, path, codeNames) {
   assertArray(patternGraph.nodes, `${path}.nodes`);
   const nodeCount = patternGraph.nodes.length;
   patternGraph.nodes.forEach((node, index) => {
-    assertObject(node, `${path}.nodes[${index}]`);
-    if (node.id !== index) fail(`${path}.nodes[${index}].id must be ${index}`);
-    if (!KIR_PATTERN_KINDS.has(node.kind)) fail(`${path}.nodes[${index}].kind is unsupported`);
-    if (node.kind === "type") {
-      assertString(node.code, `${path}.nodes[${index}].code`);
-      if (!codeNames.has(node.code)) fail(`${path}.nodes[${index}].code references missing code ${node.code}`);
-    }
-    if (node.edges != null) {
-      assertArray(node.edges, `${path}.nodes[${index}].edges`);
-      node.edges.forEach((edge, edgeIndex) => {
-        assertObject(edge, `${path}.nodes[${index}].edges[${edgeIndex}]`);
-        assertString(edge.label, `${path}.nodes[${index}].edges[${edgeIndex}].label`);
-        assertInteger(edge.target, `${path}.nodes[${index}].edges[${edgeIndex}].target`);
-        if (edge.target < 0 || edge.target >= nodeCount) {
-          fail(`${path}.nodes[${index}].edges[${edgeIndex}].target is out of range`);
-        }
-      });
-    }
+    const nodePath = `${path}.nodes[${index}]`;
+    assertObject(node, nodePath);
+    if (node.id !== index) fail(`${nodePath}.id must be ${index}`);
+    if (!KIR_PATTERN_KINDS.has(node.kind)) fail(`${nodePath}.kind is unsupported`);
+    if (node.kind === "type") assertCodeName(node.code, `${nodePath}.code`, codeNames);
+    if (node.edges == null) return;
+    assertArray(node.edges, `${nodePath}.edges`);
+    node.edges.forEach((edge, edgeIndex) => {
+      assertObject(edge, `${nodePath}.edges[${edgeIndex}]`);
+      assertString(edge.label, `${nodePath}.edges[${edgeIndex}].label`);
+      assertNodeId(edge.target, `${nodePath}.edges[${edgeIndex}].target`, nodeCount);
+    });
   });
 
   assertObject(patternGraph.sourceNodeMap || {}, `${path}.sourceNodeMap`);
   for (const [sourceId, kirId] of Object.entries(patternGraph.sourceNodeMap || {})) {
     if (!/^\d+$/.test(sourceId)) fail(`${path}.sourceNodeMap key ${sourceId} must be an integer string`);
-    assertInteger(kirId, `${path}.sourceNodeMap.${sourceId}`);
-    if (kirId < 0 || kirId >= nodeCount) fail(`${path}.sourceNodeMap.${sourceId} is out of range`);
+    assertNodeId(kirId, `${path}.sourceNodeMap.${sourceId}`, nodeCount);
   }
 }
 
@@ -347,9 +295,7 @@ export function validateKIRP(kir) {
     validateKIRPatternGraph(rel.patternGraph, `kir.rels.${name}.patternGraph`, codeNames);
     const nodeCount = rel.patternGraph.nodes.length;
     for (const field of ["inputPattern", "outputPattern"]) {
-      if (rel[field] == null) continue;
-      assertInteger(rel[field], `kir.rels.${name}.${field}`);
-      if (rel[field] < 0 || rel[field] >= nodeCount) fail(`kir.rels.${name}.${field} is out of range`);
+      if (rel[field] != null) assertNodeId(rel[field], `kir.rels.${name}.${field}`, nodeCount);
     }
     validateKIRExp(rel.body, `kir.rels.${name}.body`, nodeCount, relNames, codeNames);
   }
@@ -380,41 +326,10 @@ function helpText() {
   ].join("\n");
 }
 
-function usage(stream = console.error) {
-  stream(helpText());
-}
-
-async function readStdinBytes() {
-  const chunks = [];
-  for await (const chunk of stdin) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-  }
-  return Buffer.concat(chunks);
-}
-
-async function main() {
-  const args = argv.slice(2);
-  if (args.includes("-h") || args.includes("--help")) {
-    usage(console.log);
-    exit(0);
-  }
-
-  let mode = "object";
-  let inputPath = null;
-  for (const arg of args) {
-    if (arg === "--kir") {
-      mode = "kir";
-    } else if (arg.startsWith("-")) {
-      throw new Error(`Unknown option: ${arg}`);
-    } else if (inputPath == null) {
-      inputPath = arg;
-    } else {
-      throw new Error(`Unexpected argument: ${arg}`);
-    }
-  }
-
-  const input = inputPath == null ? await readStdinBytes() : fs.readFileSync(inputPath);
-  if (mode === "kir") {
+async function main(args) {
+  const { values, rest: [inputPath] } = splitOptions(args, { "--kir": null }, { strict: true, maxRest: 1 });
+  const input = await readInput(inputPath);
+  if (values["--kir"]) {
     validateKIRP(JSON.parse(input.toString("utf8")));
     stdout.write("OK KIR-P\n");
     return;
@@ -426,9 +341,5 @@ async function main() {
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
-  main().catch((error) => {
-    console.error(error.message || String(error));
-    usage();
-    exit(1);
-  });
+  runCommand(helpText, main, { stack: false, helpOnError: true });
 }

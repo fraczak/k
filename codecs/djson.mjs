@@ -23,7 +23,6 @@
 
 import {
   Value,
-  isProduct,
   isVariant,
   withPattern,
   patternFromFilter,
@@ -31,8 +30,11 @@ import {
 } from "./runtime/codec-sdk.mjs";
 import { encodeNumberToValue, decodeValueToNumber } from "./ieee.mjs";
 import {
-  codePointToUnicodeValue,
-  unicodeValueToCodePoint,
+  BMP_COMMON_HI,
+  BMP_PRIVATE_HI,
+  PLANES_2_16,
+  UNIT,
+  requireProduct,
   textToStringValue,
   stringValueToText
 } from "./runtime/unicode-string.mjs";
@@ -142,20 +144,18 @@ export const DJSON_PATTERN = patternFromFilter(`
 > = JSON
 `);
 
-const UNIT = Value.product({});
 const NIL = Value.variant("nil", UNIT);
-
-function requireProduct(value, where) {
-  if (!isProduct(value)) {
-    throw new Error(`${where}: expected Product`);
-  }
-  return value.product;
-}
 
 function pushBitsMSB(out, width, n) {
   for (let i = width - 1; i >= 0; i--) {
     out.push((n >> i) & 1);
   }
+}
+
+function bitsMSB(width, n) {
+  const bits = [];
+  pushBitsMSB(bits, width, n);
+  return bits;
 }
 
 function readBitsMSB(bits, offset, width) {
@@ -167,15 +167,11 @@ function readBitsMSB(bits, offset, width) {
 }
 
 export function indexToBitPath(index) {
-  if (index === 0) return [];
   const bits = [];
-  let n = index;
-  while (n > 0) {
+  for (let n = index; n > 0; n = Math.floor(n / 2)) {
     bits.push(n & 1);
-    n = Math.floor(n / 2);
   }
-  bits.reverse();
-  return bits;
+  return bits.reverse();
 }
 
 export function bitPathToIndex(bits) {
@@ -184,6 +180,19 @@ export function bitPathToIndex(bits) {
     n = n * 2 + b;
   }
   return n;
+}
+
+// The path of each range in the tables of unicode-string.mjs.
+const COMMON_HI_PATHS = BMP_COMMON_HI.map((_, index) => bitsMSB(3, index));
+const PRIVATE_HI_PATHS = [[0], [1, 0], [1, 1]];
+const PLANE_PATHS = PLANES_2_16.map((_, index) => bitsMSB(2, index));
+
+function pushRange(out, ranges, paths, n, name) {
+  const index = ranges.findIndex(([, first, last]) => n >= first && n <= last);
+  if (index < 0) throw new Error(`Unsupported ${name}: ${n}`);
+  const [, first, , width] = ranges[index];
+  out.push(...paths[index]);
+  pushBitsMSB(out, width, n - first);
 }
 
 export function codePointToBitPath(cp, out = []) {
@@ -197,79 +206,26 @@ export function codePointToBitPath(cp, out = []) {
     pushBitsMSB(out, 11, cp);
     return out;
   }
-  if (cp <= 0xffff) {
-    const hi = (cp >> 8) & 0xff;
-    const lo = cp & 0xff;
+  const plane = cp >> 16;
+  const hi = (cp >> 8) & 0xff;
+  if (plane === 0) {
     if (hi >= 0xe0 && hi <= 0xf8) {
       out.push(1, 1, 1, 0);
-      if (hi <= 0xef) {
-        out.push(0);
-        pushBitsMSB(out, 4, hi - 0xe0);
-      } else if (hi <= 0xf7) {
-        out.push(1, 0);
-        pushBitsMSB(out, 3, hi - 0xf0);
-      } else {
-        out.push(1, 1);
-      }
-      pushBitsMSB(out, 8, lo);
-      return out;
-    }
-    out.push(1, 1, 0);
-    if (hi >= 0x08 && hi <= 0x0f) {
-      out.push(0, 0, 0);
-      pushBitsMSB(out, 3, hi - 0x08);
-    } else if (hi >= 0x10 && hi <= 0x7f) {
-      out.push(0, 0, 1);
-      pushBitsMSB(out, 7, hi - 0x10);
-    } else if (hi >= 0x80 && hi <= 0xcf) {
-      out.push(0, 1, 0);
-      pushBitsMSB(out, 7, hi - 0x80);
-    } else if (hi >= 0xd0 && hi <= 0xd7) {
-      out.push(0, 1, 1);
-      pushBitsMSB(out, 3, hi - 0xd0);
-    } else if (hi === 0xf9) {
-      out.push(1, 0, 0);
-    } else if (hi >= 0xfa && hi <= 0xfb) {
-      out.push(1, 0, 1);
-      pushBitsMSB(out, 1, hi - 0xfa);
-    } else if (hi >= 0xfc && hi <= 0xfd) {
-      out.push(1, 1, 0);
-      pushBitsMSB(out, 1, hi - 0xfc);
-    } else if (hi >= 0xfe && hi <= 0xff) {
-      out.push(1, 1, 1);
-      pushBitsMSB(out, 1, hi - 0xfe);
+      pushRange(out, BMP_PRIVATE_HI, PRIVATE_HI_PATHS, hi);
     } else {
-      throw new Error(`Unsupported BMP hi byte: ${hi}`);
+      out.push(1, 1, 0);
+      pushRange(out, BMP_COMMON_HI, COMMON_HI_PATHS, hi, "BMP hi byte");
     }
-    pushBitsMSB(out, 8, lo);
-    return out;
-  }
-  const mid = (cp >> 8) & 0xff;
-  const lo = cp & 0xff;
-  if (cp <= 0x1ffff) {
-    out.push(1, 1, 1, 1, 0);
-    pushBitsMSB(out, 8, mid);
-    pushBitsMSB(out, 8, lo);
-    return out;
-  }
-  const plane = cp >> 16;
-  out.push(1, 1, 1, 1, 1);
-  if (plane >= 2 && plane <= 3) {
-    out.push(0, 0);
-    pushBitsMSB(out, 1, plane - 2);
-  } else if (plane >= 4 && plane <= 7) {
-    out.push(0, 1);
-    pushBitsMSB(out, 2, plane - 4);
-  } else if (plane >= 8 && plane <= 15) {
-    out.push(1, 0);
-    pushBitsMSB(out, 3, plane - 8);
-  } else if (plane === 16) {
-    out.push(1, 1);
   } else {
-    throw new Error(`Unsupported plane: ${plane}`);
+    if (plane === 1) {
+      out.push(1, 1, 1, 1, 0);
+    } else {
+      out.push(1, 1, 1, 1, 1);
+      pushRange(out, PLANES_2_16, PLANE_PATHS, plane, "plane");
+    }
+    pushBitsMSB(out, 8, hi);
   }
-  pushBitsMSB(out, 8, mid);
-  pushBitsMSB(out, 8, lo);
+  pushBitsMSB(out, 8, cp & 0xff);
   return out;
 }
 
@@ -284,116 +240,47 @@ export function stringToBitPath(str) {
 export function bitPathToString(bits) {
   let i = 0;
   let out = "";
+  const read = (width) => {
+    i += width;
+    return readBitsMSB(bits, i - width, width);
+  };
+  const isZero = () => bits[i++] === 0;
+  // The range whose path comes next; every other path, also one that ends too early, means the last range.
+  const matchRange = (ranges, paths) => {
+    let index = paths.findIndex((path) => path.every((bit, k) => bits[i + k] === bit));
+    if (index < 0) index = paths.length - 1;
+    i += paths[index].length;
+    return ranges[index];
+  };
+  const readInRange = ([, first, , width]) => first + read(width);
+
   while (i < bits.length) {
-    if (bits[i] === 0) {
-      const cp = readBitsMSB(bits, i + 1, 7);
-      out += String.fromCodePoint(cp);
-      i += 8;
-      continue;
-    }
-    if (bits[i + 1] === 0) {
-      const cp = readBitsMSB(bits, i + 2, 11);
-      out += String.fromCodePoint(cp);
-      i += 13;
-      continue;
-    }
-    if (bits[i + 2] === 0) {
-      i += 3;
-      const tag = readBitsMSB(bits, i, 3);
-      i += 3;
-      let hi;
-      if (tag === 0) {
-        hi = 0x08 + readBitsMSB(bits, i, 3);
-        i += 3;
-      } else if (tag === 1) {
-        hi = 0x10 + readBitsMSB(bits, i, 7);
-        i += 7;
-      } else if (tag === 2) {
-        hi = 0x80 + readBitsMSB(bits, i, 7);
-        i += 7;
-      } else if (tag === 3) {
-        hi = 0xd0 + readBitsMSB(bits, i, 3);
-        i += 3;
-      } else if (tag === 4) {
-        hi = 0xf9;
-      } else if (tag === 5) {
-        hi = 0xfa + readBitsMSB(bits, i, 1);
-        i += 1;
-      } else if (tag === 6) {
-        hi = 0xfc + readBitsMSB(bits, i, 1);
-        i += 1;
-      } else {
-        hi = 0xfe + readBitsMSB(bits, i, 1);
-        i += 1;
-      }
-      const lo = readBitsMSB(bits, i, 8);
-      i += 8;
-      out += String.fromCodePoint((hi << 8) | lo);
-      continue;
-    }
-    if (bits[i + 3] === 0) {
-      i += 4;
-      let hi;
-      if (bits[i] === 0) {
-        hi = 0xe0 + readBitsMSB(bits, i + 1, 4);
-        i += 5;
-      } else if (bits[i + 1] === 0) {
-        hi = 0xf0 + readBitsMSB(bits, i + 2, 3);
-        i += 5;
-      } else {
-        hi = 0xf8;
-        i += 2;
-      }
-      const lo = readBitsMSB(bits, i, 8);
-      i += 8;
-      out += String.fromCodePoint((hi << 8) | lo);
-      continue;
-    }
-    if (bits[i + 4] === 0) {
-      i += 5;
-      const mid = readBitsMSB(bits, i, 8);
-      const lo = readBitsMSB(bits, i + 8, 8);
-      i += 16;
-      out += String.fromCodePoint((1 << 16) | (mid << 8) | lo);
-      continue;
-    }
-    i += 5;
-    let plane;
-    if (bits[i] === 0 && bits[i + 1] === 0) {
-      plane = 2 + readBitsMSB(bits, i + 2, 1);
-      i += 3;
-    } else if (bits[i] === 0 && bits[i + 1] === 1) {
-      plane = 4 + readBitsMSB(bits, i + 2, 2);
-      i += 4;
-    } else if (bits[i] === 1 && bits[i + 1] === 0) {
-      plane = 8 + readBitsMSB(bits, i + 2, 3);
-      i += 5;
+    let cp;
+    if (isZero()) {
+      cp = read(7);
+    } else if (isZero()) {
+      cp = read(11);
     } else {
-      plane = 16;
-      i += 2;
+      let high;
+      if (isZero()) high = readInRange(BMP_COMMON_HI[read(3)]);
+      else if (isZero()) high = readInRange(matchRange(BMP_PRIVATE_HI, PRIVATE_HI_PATHS));
+      else if (isZero()) high = (1 << 8) | read(8);
+      else high = (readInRange(matchRange(PLANES_2_16, PLANE_PATHS)) << 8) | read(8);
+      cp = (high << 8) | read(8);
     }
-    const mid = readBitsMSB(bits, i, 8);
-    const lo = readBitsMSB(bits, i + 8, 8);
-    i += 16;
-    out += String.fromCodePoint((plane << 16) | (mid << 8) | lo);
+    out += String.fromCodePoint(cp);
   }
   return out;
 }
 
 function makeMutableNode() {
-  return { val: null, b0: null, b1: null };
+  return { val: null, 0: null, 1: null };
 }
 
 function insertMutableTrie(root, bits, kVal) {
   let curr = root;
-  for (let i = 0; i < bits.length; i++) {
-    if (bits[i] === 0) {
-      if (!curr.b0) curr.b0 = makeMutableNode();
-      curr = curr.b0;
-    } else {
-      if (!curr.b1) curr.b1 = makeMutableNode();
-      curr = curr.b1;
-    }
+  for (const bit of bits) {
+    curr = curr[bit] ??= makeMutableNode();
   }
   curr.val = kVal;
 }
@@ -403,8 +290,8 @@ function mutableNodeToK(node) {
   const valField = node.val !== null
     ? Value.variant("val", node.val)
     : NIL;
-  const b0 = mutableNodeToK(node.b0);
-  const b1 = mutableNodeToK(node.b1);
+  const b0 = mutableNodeToK(node[0]);
+  const b1 = mutableNodeToK(node[1]);
   if (node.val === null && b0 === NIL && b1 === NIL) {
     return NIL;
   }
@@ -436,13 +323,20 @@ function collectTrieEntries(kNode, pathBits = [], entries = []) {
       `djson.trie.val: unexpected tag ${prod.val.tag}`
     );
   }
-  pathBits.push(0);
-  collectTrieEntries(prod[0], pathBits, entries);
-  pathBits.pop();
-  pathBits.push(1);
-  collectTrieEntries(prod[1], pathBits, entries);
-  pathBits.pop();
+  for (const bit of [0, 1]) {
+    pathBits.push(bit);
+    collectTrieEntries(prod[bit], pathBits, entries);
+    pathBits.pop();
+  }
   return entries;
+}
+
+function trieOf(entries, pathOf) {
+  const root = makeMutableNode();
+  for (const [key, item] of entries) {
+    insertMutableTrie(root, pathOf(key), fromJsonValue(item));
+  }
+  return mutableNodeToK(root);
 }
 
 export function fromJsonValue(value) {
@@ -465,29 +359,10 @@ export function fromJsonValue(value) {
     return Value.variant("string", textToStringValue(value));
   }
   if (Array.isArray(value)) {
-    if (value.length === 0) {
-      return Value.variant("list", NIL);
-    }
-    const root = makeMutableNode();
-    for (let i = 0; i < value.length; i++) {
-      insertMutableTrie(root, indexToBitPath(i), fromJsonValue(value[i]));
-    }
-    return Value.variant("list", mutableNodeToK(root));
+    return Value.variant("list", trieOf(value.entries(), indexToBitPath));
   }
   if (value && typeof value === "object") {
-    const keys = Object.keys(value);
-    if (keys.length === 0) {
-      return Value.variant("object", NIL);
-    }
-    const root = makeMutableNode();
-    for (const k of keys) {
-      insertMutableTrie(
-        root,
-        stringToBitPath(k),
-        fromJsonValue(value[k])
-      );
-    }
-    return Value.variant("object", mutableNodeToK(root));
+    return Value.variant("object", trieOf(Object.entries(value), stringToBitPath));
   }
   throw new Error(`Unsupported JSON value: ${value}`);
 }

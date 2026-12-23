@@ -1,16 +1,14 @@
 #!/usr/bin/env node
 
-import fs from "node:fs";
-import { argv, exit, stdin } from "node:process";
+import { argv, stdin } from "node:process";
 import {
-  compileProgramInputToObject,
-  parseCompileOptions,
-  resolveProgramInput
-} from "../src/cli.mjs";
-import {
-  compileKVMToExecutable,
-  compileObjectToExecutable
-} from "../src/executable.mjs";
+  OUTPUT_OPTION,
+  readIfExists,
+  runCommand,
+  splitOptions
+} from "../../../codecs/runtime/cli-entry.mjs";
+import { parseCompileOptions, resolveProgramInput } from "../src/cli.mjs";
+import { compileInputToExecutable } from "../src/executable.mjs";
 
 function helpText() {
   const prog = argv[1] || "k-llvm-build.mjs";
@@ -54,107 +52,35 @@ function helpText() {
   ].join("\n");
 }
 
-function usage(stream = console.error) {
-  stream(helpText());
-}
-
-function readMaybeFile(textOrPath) {
-  return fs.existsSync(textOrPath)
-    ? fs.readFileSync(textOrPath, "utf8")
-    : textOrPath;
-}
-
-function readPattern(inputPattern) {
-  if (inputPattern == null) return null;
-  return JSON.parse(readMaybeFile(inputPattern));
-}
-
-try {
-  const args = argv.slice(2);
-  if (args.includes("-h") || args.includes("--help")) {
-    usage(console.log);
-    exit(0);
-  }
-
-  let explicitOutput = null;
-  let rawInputPattern = null;
-  let relation = null;
-  let clangOpt = process.env.K_LLVM_CLANG_OPT || "-O3";
-  let runtimeMode = process.env.K_LLVM_RUNTIME_MODE || "fast";
-  const remainingArgs = [];
-  while (args.length > 0) {
-    const arg = args[0];
-    if (arg === "-o" || arg === "--output") {
-      args.shift();
-      explicitOutput = args.shift();
-      if (!explicitOutput) {
-        throw new Error("-o/--output requires a file argument");
-      }
-    } else if (arg === "--input-pattern") {
-      args.shift();
-      rawInputPattern = args.shift();
-      if (!rawInputPattern) {
-        throw new Error(
-          "--input-pattern requires a JSON or file argument"
-        );
-      }
-    } else if (arg === "--retype") {
-      args.shift();
-      relation = args.shift();
-      if (!relation) {
-        throw new Error("--retype requires a relation name");
-      }
-    } else if (arg === "--opt") {
-      args.shift();
-      clangOpt = args.shift();
-      if (!clangOpt) {
-        throw new Error("--opt requires a flag (e.g. -O3)");
-      }
-    } else {
-      remainingArgs.push(args.shift());
-    }
-  }
-
-  const inputPattern = readPattern(rawInputPattern);
-
-  const { libraries, useSpecs } =
-    parseCompileOptions(remainingArgs);
-  const input = resolveProgramInput(remainingArgs, {
-    allowStdinSource: true
+await runCommand(helpText, async (args) => {
+  const { values, rest } = splitOptions(args, {
+    ...OUTPUT_OPTION,
+    "--input-pattern": "--input-pattern requires a JSON or file argument",
+    "--retype": "--retype requires a relation name",
+    "--opt": "--opt requires a flag (e.g. -O3)"
   });
-  const positionalOutput = remainingArgs.shift();
-  if (remainingArgs.length > 0) throw new Error("Too many arguments");
+  const rawInputPattern = values["--input-pattern"];
+  const inputPattern = rawInputPattern ? JSON.parse(readIfExists(rawInputPattern)) : null;
 
-  const outputPath = explicitOutput || positionalOutput || null;
-  if (outputPath == null) {
+  const { libraries, useSpecs } = parseCompileOptions(rest);
+  const input = resolveProgramInput(rest, { allowStdinSource: true });
+  if (rest.length > 1) throw new Error("Too many arguments");
+  const outputPath = values["--output"] || rest[0];
+  if (!outputPath) {
     throw new Error(
       "Output executable path required (pass output-exe or -o/--output)"
     );
   }
 
-  if (input.kind === "kvm") {
-    const kvm = JSON.parse(fs.readFileSync(input.path, "utf8"));
-    compileKVMToExecutable(kvm, outputPath, {
-      entry: relation,
-      inputPattern,
-      clangOpt,
-      runtimeMode
-    });
-  } else {
-    const object = await compileProgramInputToObject(input, {
-      libraries,
-      useSpecs,
-      stdin
-    });
-
-    compileObjectToExecutable(object, outputPath, {
-      relation: relation || object.main,
-      inputPattern,
-      clangOpt,
-      runtimeMode
-    });
-  }
-} catch (error) {
-  console.error(error.stack || error.message || String(error));
-  exit(1);
-}
+  const relation = values["--retype"];
+  await compileInputToExecutable(input, outputPath, {
+    libraries,
+    useSpecs,
+    stdin,
+    relation,
+    entry: relation,
+    inputPattern,
+    clangOpt: values["--opt"] || process.env.K_LLVM_CLANG_OPT || "-O3",
+    runtimeMode: process.env.K_LLVM_RUNTIME_MODE || "fast"
+  });
+});

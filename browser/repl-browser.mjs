@@ -9,19 +9,13 @@ import {
   savedLibrary,
   registerCodec,
   unregisterCodec,
-  resolveCodec,
-  codeHashToPattern,
   formatDuration,
-  resolveInputTypeHash,
-  resolveInputPattern,
-  valueForPattern,
-  codecNames,
-  ensureEnveloped,
   patternFromFilter
 } from "../repl.mjs";
 import { Value, isProduct, isVariant, withPattern } from "../Value.mjs";
 import { encodeLibrary } from "../object.mjs";
 import { setVfsFile, getVfsFile, getAllVfsFiles } from "./shims/fs.mjs";
+import { element, escapeHtml, span } from "./dom.mjs";
 import { createOutputEntryElement } from "./tree-view.mjs";
 import { REPL_ENGINES, REPL_ENGINE_NAMES } from "../repl-engines.mjs";
 
@@ -39,7 +33,6 @@ if (typeof window !== "undefined") {
 // Global REPL state
 const state = createState();
 let completer = createCompleter(state);
-let isEvaluating = false;
 
 // Command history
 const HISTORY_KEY = "k_repl_history";
@@ -71,14 +64,7 @@ let codecsBadgeEl;
 let enabledCodecsGrid;
 
 
-function escapeHtml(str) {
-  return String(str)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#039;");
-}
+const ANSI_COLORS = { 1: "red", 2: "green", 3: "yellow", 4: "blue", 5: "purple", 6: "cyan" };
 
 function ansiToHtml(str) {
   let inSpan = false;
@@ -95,12 +81,8 @@ function ansiToHtml(str) {
         return "";
       }
       if (c === "1") style += "font-weight:600;";
-      if (c === "31" || c === "91") style += "color:var(--color-red);";
-      if (c === "32" || c === "92") style += "color:var(--color-green);";
-      if (c === "33" || c === "93") style += "color:var(--color-yellow);";
-      if (c === "34" || c === "94") style += "color:var(--color-blue);";
-      if (c === "35" || c === "95") style += "color:var(--color-purple);";
-      if (c === "36" || c === "96") style += "color:var(--color-cyan);";
+      const color = /^[39]([1-6])$/.exec(c);
+      if (color) style += `color:var(--color-${ANSI_COLORS[color[1]]});`;
     }
     if (style) {
       inSpan = true;
@@ -111,14 +93,21 @@ function ansiToHtml(str) {
   return inSpan ? formatted + "</span>" : formatted;
 }
 
-function countActiveCodecs() {
-  const store = state.codecs || {};
-  return Object.keys(store).length;
+function openModal(modal) {
+  modal?.classList.add("open");
+}
+
+function closeModal(modal) {
+  modal?.classList.remove("open");
+}
+
+function isOpen(modal) {
+  return Boolean(modal?.classList.contains("open"));
 }
 
 function updateCodecsBadge() {
   if (!codecsBadgeEl) return;
-  const count = countActiveCodecs();
+  const count = Object.keys(state.codecs || {}).length;
   codecsBadgeEl.textContent = String(count);
   codecsBadgeEl.className = count > 0 ? "badge-count active" : "badge-count";
 }
@@ -134,118 +123,73 @@ function updatePrompt() {
   updateCodecsBadge();
 }
 
-function setStatus(busy, text = "Ready") {
-  isEvaluating = busy;
+function setStatus(busy) {
   if (statusDot) {
     statusDot.className = busy ? "status-dot busy" : "status-dot ready";
   }
   if (statusText) {
-    statusText.textContent = busy ? "Running..." : text;
+    statusText.textContent = busy ? "Running..." : "Ready";
   }
 }
 
-function appendEntry({ prompt, command, outputs = [], errors = [], warnings = [], duration = null, timing = null, value = null }) {
-  if (!outputEl) return;
-
-  const entry = document.createElement("div");
-  entry.className = "terminal-entry";
-
-  if (command !== undefined && command !== null) {
-    const header = document.createElement("div");
-    header.className = "entry-header";
-
-    const promptSpan = document.createElement("span");
-    promptSpan.className = "entry-prompt";
-    promptSpan.textContent = prompt || "> ";
-    header.appendChild(promptSpan);
-
-    const cmdSpan = document.createElement("span");
-    cmdSpan.className = "entry-command";
-    cmdSpan.textContent = command;
-    header.appendChild(cmdSpan);
-
-    if (timing && (timing.compileMs > 0 || timing.executeMs > 0)) {
-      const metaSpan = document.createElement("span");
-      metaSpan.className = "entry-meta";
-      metaSpan.textContent = `comp: ${formatDuration(timing.compileMs)} | exec: ${formatDuration(timing.executeMs)}`;
-      metaSpan.title = `Compilation: ${timing.compileMs.toFixed(1)}ms\nExecution: ${timing.executeMs.toFixed(1)}ms\nTotal: ${(duration ?? timing.totalMs).toFixed(1)}ms`;
-      header.appendChild(metaSpan);
-    } else if (duration !== null) {
-      const metaSpan = document.createElement("span");
-      metaSpan.className = "entry-meta";
-      metaSpan.textContent = formatDuration(duration);
-      metaSpan.title = `Total: ${duration.toFixed(1)}ms`;
-      header.appendChild(metaSpan);
-    }
-
-    const copyBtn = document.createElement("button");
-    copyBtn.className = "btn-copy-entry";
-    copyBtn.title = "Copy command";
-    copyBtn.textContent = "📋";
-    copyBtn.onclick = () => {
-      navigator.clipboard.writeText(command);
-      copyBtn.textContent = "✓";
-      setTimeout(() => { copyBtn.textContent = "📋"; }, 1500);
-    };
-    header.appendChild(copyBtn);
-
-    entry.appendChild(header);
-  }
-
-  // Warnings
-  for (const warn of warnings) {
-    const warnDiv = document.createElement("div");
-    warnDiv.className = "entry-line line-warning";
-    warnDiv.innerHTML = ansiToHtml(warn);
-    entry.appendChild(warnDiv);
-  }
-
-  // Errors
-  for (const err of errors) {
-    const errDiv = document.createElement("div");
-    errDiv.className = "entry-line line-error";
-    errDiv.innerHTML = ansiToHtml(err);
-    entry.appendChild(errDiv);
-  }
-
-  // Outputs
-  if (value && outputs.length > 0) {
-    const rawText = outputs.join("\n");
-    const allLines = outputs[0].split("\n");
-    const codecOutputs = allLines.slice(1);
-    const timingText = outputs.length > 1 ? outputs[1] : null;
-
-    const outElement = createOutputEntryElement({
-      value,
-      rawText,
-      codecOutputs,
-      timingText
-    });
-    entry.appendChild(outElement);
-  } else {
-    for (const out of outputs) {
-      const outDiv = document.createElement("div");
-      outDiv.className = "entry-line line-output";
-      outDiv.innerHTML = ansiToHtml(out);
-      entry.appendChild(outDiv);
-    }
-  }
-
+function showEntry(entry) {
   outputEl.appendChild(entry);
   outputEl.scrollTop = outputEl.scrollHeight;
+}
+
+function entryHeader(prompt, command, duration, timing) {
+  const total = `Total: ${duration.toFixed(1)}ms`;
+  const meta = timing?.compileMs > 0 || timing?.executeMs > 0
+    ? {
+      textContent: `comp: ${formatDuration(timing.compileMs)} | exec: ${formatDuration(timing.executeMs)}`,
+      title: `Compilation: ${timing.compileMs.toFixed(1)}ms\nExecution: ${timing.executeMs.toFixed(1)}ms\n${total}`
+    }
+    : { textContent: formatDuration(duration), title: total };
+
+  const copyBtn = element("button", { className: "btn-copy-entry", title: "Copy command", textContent: "📋" });
+  copyBtn.onclick = () => {
+    navigator.clipboard.writeText(command);
+    copyBtn.textContent = "✓";
+    setTimeout(() => { copyBtn.textContent = "📋"; }, 1500);
+  };
+  return element("div", { className: "entry-header" }, [
+    span("entry-prompt", prompt || "> "),
+    span("entry-command", command),
+    element("span", { className: "entry-meta", ...meta }),
+    copyBtn
+  ]);
+}
+
+function appendEntry({ prompt, command, outputs, errors, warnings, duration, timing, value }) {
+  if (!outputEl) return;
+
+  const entry = element("div", { className: "terminal-entry" }, [entryHeader(prompt, command, duration, timing)]);
+  const appendLines = (className, lines) => {
+    for (const line of lines) {
+      entry.appendChild(element("div", { className: `entry-line ${className}`, innerHTML: ansiToHtml(line) }));
+    }
+  };
+  appendLines("line-warning", warnings);
+  appendLines("line-error", errors);
+  if (value && outputs.length > 0) {
+    entry.appendChild(createOutputEntryElement({
+      value,
+      rawText: outputs.join("\n"),
+      codecOutputs: outputs[0].split("\n").slice(1),
+      timingText: outputs[1]
+    }));
+  } else {
+    appendLines("line-output", outputs);
+  }
+  showEntry(entry);
 }
 
 function appendSystemMessage(msg, isError = false, isHtml = false) {
   if (!outputEl) return;
-  const entry = document.createElement("div");
-  entry.className = `terminal-entry system-msg ${isError ? "line-error" : ""}`;
-  if (isHtml || msg.trim().startsWith("<")) {
-    entry.innerHTML = msg;
-  } else {
-    entry.innerHTML = ansiToHtml(msg);
-  }
-  outputEl.appendChild(entry);
-  outputEl.scrollTop = outputEl.scrollHeight;
+  showEntry(element("div", {
+    className: `terminal-entry system-msg ${isError ? "line-error" : ""}`,
+    innerHTML: isHtml || msg.trim().startsWith("<") ? msg : ansiToHtml(msg)
+  }));
 }
 
 export async function executeCommand(input) {
@@ -304,9 +248,7 @@ export async function executeCommand(input) {
   completer = createCompleter(state);
   updateCodecsBadge();
   updateEngineUI();
-  if (codecsModal && codecsModal.classList.contains("open")) {
-    renderCodecsModal();
-  }
+  if (isOpen(codecsModal)) renderCodecsModal();
 }
 
 function updateEngineUI() {
@@ -326,44 +268,52 @@ function adjustInputHeight() {
   inputEl.style.height = `${newHeight}px`;
 }
 
+/** Runs the text of the input box and empties it. */
+function submitInput() {
+  const code = inputEl.value;
+  inputEl.value = "";
+  adjustInputHeight();
+  executeCommand(code);
+}
+
+/** Runs `code` and leaves it in the input box. */
+function showAndExecute(code) {
+  inputEl.value = code;
+  adjustInputHeight();
+  executeCommand(code);
+}
+
 // Autocomplete logic
 function handleAutocomplete() {
   if (!inputEl || !autocompleteEl) return;
-  const text = inputEl.value;
-  const cursorPos = inputEl.selectionStart;
-  const lineBeforeCursor = text.slice(0, cursorPos).split("\n").pop();
+  const lineBeforeCursor = inputEl.value.slice(0, inputEl.selectionStart).split("\n").pop();
 
-  const [matches, original] = completer(lineBeforeCursor);
+  const [matches] = completer(lineBeforeCursor);
   if (!matches || matches.length === 0) {
     hideAutocomplete();
-    return;
-  }
-
-  if (matches.length === 1) {
+  } else if (matches.length === 1) {
     applyAutocomplete(matches[0]);
-    return;
+  } else {
+    showAutocompletePopup(matches);
   }
-
-  // Multiple matches: show dropdown popup
-  showAutocompletePopup(matches, lineBeforeCursor);
 }
 
 let activeMatchIndex = -1;
 let currentMatches = [];
 
-function showAutocompletePopup(matches, line) {
+function showAutocompletePopup(matches) {
   currentMatches = matches;
   activeMatchIndex = 0;
   autocompleteEl.innerHTML = "";
   matches.forEach((m, idx) => {
-    const item = document.createElement("div");
-    item.className = `autocomplete-item ${idx === 0 ? "active" : ""}`;
-    item.textContent = m;
-    item.onmousedown = (e) => {
-      e.preventDefault();
-      applyAutocomplete(m);
-    };
-    autocompleteEl.appendChild(item);
+    autocompleteEl.appendChild(element("div", {
+      className: `autocomplete-item ${idx === 0 ? "active" : ""}`,
+      textContent: m,
+      onmousedown: (e) => {
+        e.preventDefault();
+        applyAutocomplete(m);
+      }
+    }));
   });
   autocompleteEl.classList.add("visible");
 }
@@ -378,12 +328,9 @@ function hideAutocomplete() {
 }
 
 function applyAutocomplete(match) {
-  if (!inputEl) return;
   const text = inputEl.value;
   const cursorPos = inputEl.selectionStart;
-  const lineBeforeCursor = text.slice(0, cursorPos).split("\n").pop();
-  const lineStart = cursorPos - lineBeforeCursor.length;
-  const beforeLine = text.slice(0, lineStart);
+  const beforeLine = text.slice(0, text.slice(0, cursorPos).lastIndexOf("\n") + 1);
   const afterCursor = text.slice(cursorPos);
   const insertSpace = (match.endsWith("/") || afterCursor.startsWith(" ")) ? "" : " ";
   inputEl.value = beforeLine + match + insertSpace + afterCursor;
@@ -400,18 +347,10 @@ function navigateHistory(direction) {
     currentDraft = inputEl.value;
   }
   if (direction === "up") {
-    if (historyIndex > 0) {
-      historyIndex--;
-      inputEl.value = history[historyIndex];
-    }
-  } else if (direction === "down") {
-    if (historyIndex < history.length - 1) {
-      historyIndex++;
-      inputEl.value = history[historyIndex];
-    } else {
-      historyIndex = history.length;
-      inputEl.value = currentDraft;
-    }
+    if (historyIndex > 0) inputEl.value = history[--historyIndex];
+  } else {
+    historyIndex = Math.min(historyIndex + 1, history.length);
+    inputEl.value = historyIndex < history.length ? history[historyIndex] : currentDraft;
   }
   adjustInputHeight();
   inputEl.selectionStart = inputEl.selectionEnd = inputEl.value.length;
@@ -421,11 +360,7 @@ function navigateHistory(direction) {
 function openVfsModal() {
   if (!vfsModal) return;
   renderVfsFileList();
-  vfsModal.classList.add("open");
-}
-
-function closeVfsModal() {
-  if (vfsModal) vfsModal.classList.remove("open");
+  openModal(vfsModal);
 }
 
 function renderVfsFileList() {
@@ -434,23 +369,15 @@ function renderVfsFileList() {
   const files = getAllVfsFiles().sort();
 
   for (const filename of files) {
-    const item = document.createElement("div");
-    item.className = "vfs-list-item";
-
-    const nameSpan = document.createElement("span");
-    nameSpan.className = "vfs-file-name";
-    nameSpan.textContent = filename;
-    item.appendChild(nameSpan);
-
     const data = getVfsFile(filename);
     const size = typeof data === "string" ? new TextEncoder().encode(data).length : (data?.length || 0);
-    const sizeSpan = document.createElement("span");
-    sizeSpan.className = "vfs-file-size";
-    sizeSpan.textContent = `${(size / 1024).toFixed(1)} KB`;
-    item.appendChild(sizeSpan);
-
-    item.onclick = () => showVfsFilePreview(filename);
-    vfsListEl.appendChild(item);
+    vfsListEl.appendChild(element("div", {
+      className: "vfs-list-item",
+      onclick: () => showVfsFilePreview(filename)
+    }, [
+      span("vfs-file-name", filename),
+      span("vfs-file-size", `${(size / 1024).toFixed(1)} KB`)
+    ]));
   }
 
   if (files.length > 0) {
@@ -466,7 +393,7 @@ function showVfsFilePreview(filename) {
   const content = getVfsFile(filename);
   if (typeof content === "string") {
     vfsPreviewEl.textContent = content;
-  } else if (content instanceof Uint8Array || (typeof Buffer !== "undefined" && Buffer.isBuffer(content))) {
+  } else if (content instanceof Uint8Array) {
     vfsPreviewEl.textContent = `<binary data, ${content.length} bytes>`;
   } else {
     vfsPreviewEl.textContent = String(content || "");
@@ -475,43 +402,33 @@ function showVfsFilePreview(filename) {
 
 function loadPreviewedFile() {
   if (!currentPreviewFile) return;
-  closeVfsModal();
-  if (currentPreviewFile.endsWith(".mjs") || currentPreviewFile.endsWith(".js") || currentPreviewFile.startsWith("codecs/")) {
-    executeCommand(`:codec load ${currentPreviewFile}`);
-  } else {
-    executeCommand(`:load ${currentPreviewFile}`);
-  }
+  closeModal(vfsModal);
+  const isCodec = /\.m?js$/.test(currentPreviewFile) || currentPreviewFile.startsWith("codecs/");
+  executeCommand(`:${isCodec ? "codec load" : "load"} ${currentPreviewFile}`);
+}
+
+function download(filename, content, type) {
+  const url = URL.createObjectURL(new Blob([content], { type }));
+  element("a", { href: url, download: filename }).click();
+  URL.revokeObjectURL(url);
 }
 
 function downloadPreviewedFile() {
   if (!currentPreviewFile) return;
   const content = getVfsFile(currentPreviewFile);
-  const blob = typeof content === "string"
-    ? new Blob([content], { type: "text/plain;charset=utf-8" })
-    : new Blob([content], { type: "application/octet-stream" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = currentPreviewFile.split("/").pop();
-  a.click();
-  URL.revokeObjectURL(url);
+  const type = typeof content === "string" ? "text/plain;charset=utf-8" : "application/octet-stream";
+  download(currentPreviewFile.split("/").pop(), content, type);
 }
 
 // File Upload Handler (adds file to VFS without auto-loading)
 function handleFileUpload(file) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
-    const isBinary = file.name.endsWith(".klib") ||
-      file.name.endsWith(".ko") ||
-      file.name.endsWith(".wasm");
+    const isBinary = /\.(klib|ko|wasm)$/.test(file.name);
 
     reader.onload = (e) => {
-      let data;
-      if (isBinary) {
-        data = new Uint8Array(e.target.result);
-      } else {
-        data = e.target.result;
-      }
+      const { result } = e.target;
+      const data = isBinary ? new Uint8Array(result) : result;
       setVfsFile(file.name, data);
       appendSystemMessage(
         `📁 Uploaded <b>${escapeHtml(file.name)}</b> into VFS (` +
@@ -519,7 +436,7 @@ function handleFileUpload(file) {
         false,
         true
       );
-      if (vfsModal && vfsModal.classList.contains("open")) {
+      if (isOpen(vfsModal)) {
         renderVfsFileList();
         showVfsFilePreview(file.name);
       }
@@ -545,15 +462,7 @@ function handleFileUpload(file) {
 // Export State as .klib
 function exportKlib() {
   try {
-    const lib = savedLibrary(state);
-    const encoded = encodeLibrary(lib);
-    const blob = new Blob([encoded], { type: "application/octet-stream" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "session.klib";
-    a.click();
-    URL.revokeObjectURL(url);
+    download("session.klib", encodeLibrary(savedLibrary(state)), "application/octet-stream");
     appendSystemMessage("💾 Exported current session state to <b>session.klib</b>.");
   } catch (err) {
     appendSystemMessage(`Failed to export .klib: ${err.message}`, true);
@@ -564,119 +473,100 @@ function exportKlib() {
 // CODECS SUBSYSTEM UI & CONTROLS
 // ==========================================
 
+const CODEC_TARGETS = new Map([
+  ["int.mjs", "Pattern Family: $ int & lists"],
+  ["utf8.mjs", "$ string"],
+  ["ieee.mjs", "$ float64"],
+  ["unit.mjs", "{}"],
+  ["json.mjs", "Self-describing JSON"],
+  ["djson.mjs", "$ json (binary bit-trie)"]
+]);
+
+function codecTarget({ name, patterns, pattern }) {
+  if (CODEC_TARGETS.has(name)) return CODEC_TARGETS.get(name);
+  if (Array.isArray(patterns) && patterns.length > 0) return `Pattern Family (${patterns.length})`;
+  return pattern ? "Pattern Recipe" : "Self-describing";
+}
+
 function openCodecsModal() {
   if (!codecsModal) return;
   renderCodecsModal();
-  codecsModal.classList.add("open");
-}
-
-function closeCodecsModal() {
-  if (codecsModal) codecsModal.classList.remove("open");
+  openModal(codecsModal);
 }
 
 function renderCodecsModal() {
   updateCodecsBadge();
-  const grid = enabledCodecsGrid || document.getElementById("enabled-codecs-grid");
-  if (!grid) return;
-  grid.innerHTML = "";
+  if (!enabledCodecsGrid) return;
+  enabledCodecsGrid.innerHTML = "";
 
-  const store = state.codecs || {};
-  const entries = Object.values(store).sort((a, b) => a.name.localeCompare(b.name));
-
+  const entries = Object.values(state.codecs || {}).sort((a, b) => a.name.localeCompare(b.name));
   if (entries.length === 0) {
-    const empty = document.createElement("div");
-    empty.className = "codecs-empty-state";
-    empty.style.gridColumn = "1 / -1";
-    empty.style.padding = "32px 16px";
-    empty.style.textAlign = "center";
-    empty.style.color = "var(--text-muted)";
-    empty.style.background = "var(--bg-base)";
-    empty.style.border = "1px dashed var(--border-color)";
-    empty.style.borderRadius = "6px";
-    empty.innerHTML = `
+    const empty = element("div", {
+      className: "codecs-empty-state",
+      innerHTML: `
       <div style="font-size: 24px; margin-bottom: 8px;">📦</div>
       <div style="font-size: 13px; font-weight: 600; color: var(--text-main); margin-bottom: 6px;">No codecs currently loaded</div>
       <div style="font-size: 12px; line-height: 1.5;">Codecs are ordinary <code>.mjs</code> files.<br>Load a codec using <code>:codec load &lt;file.mjs&gt;</code> in the terminal, or select a codec file in <b>Files</b> and click <b>Load into REPL</b>.</div>
-    `;
-    grid.appendChild(empty);
+    `
+    });
+    Object.assign(empty.style, {
+      gridColumn: "1 / -1",
+      padding: "32px 16px",
+      textAlign: "center",
+      color: "var(--text-muted)",
+      background: "var(--bg-base)",
+      border: "1px dashed var(--border-color)",
+      borderRadius: "6px"
+    });
+    enabledCodecsGrid.appendChild(empty);
     return;
   }
 
   for (const entry of entries) {
-    const card = document.createElement("div");
-    card.className = "codec-card active";
-    card.id = `card-codec-${entry.name.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
-
-    const titleEl = document.createElement("div");
-    titleEl.className = "codec-card-title";
-    titleEl.innerHTML = `
-      <span class="codec-icon">📦</span>
-      <span class="codec-name">${escapeHtml(entry.name)}</span>
-      <span class="codec-status-badge active">Active</span>
-    `;
-    card.appendChild(titleEl);
-
-    let targetDesc = "Self-describing";
-    if (entry.name === "int.mjs") {
-      targetDesc = "Pattern Family: $ int & lists";
-    } else if (entry.name === "utf8.mjs") {
-      targetDesc = "$ string";
-    } else if (entry.name === "ieee.mjs") {
-      targetDesc = "$ float64";
-    } else if (entry.name === "unit.mjs") {
-      targetDesc = "{}";
-    } else if (entry.name === "json.mjs") {
-      targetDesc = "Self-describing JSON";
-    } else if (entry.name === "djson.mjs") {
-      targetDesc = "$ json (binary bit-trie)";
-    } else if (Array.isArray(entry.patterns) && entry.patterns.length > 0) {
-      targetDesc = `Pattern Family (${entry.patterns.length})`;
-    } else if (entry.pattern) {
-      targetDesc = "Pattern Recipe";
-    }
-
-    const typeDiv = document.createElement("div");
-    typeDiv.className = "codec-types";
-    typeDiv.innerHTML = `Target: <span class="badge-type">${escapeHtml(targetDesc)}</span>`;
-    card.appendChild(typeDiv);
-
-    const descDiv = document.createElement("div");
-    descDiv.className = "codec-desc";
-    const src = entry.source || entry.name;
-    descDiv.innerHTML = `Source: <code>${escapeHtml(src)}</code>`;
-    card.appendChild(descDiv);
-
-    const footer = document.createElement("div");
-    footer.className = "codec-card-footer";
-
-    const capsDiv = document.createElement("div");
-    capsDiv.className = "codec-caps";
     const caps = [];
     if (typeof entry.print === "function") caps.push('<span class="cap-badge print">Serializer</span>');
     if (typeof entry.parse === "function") caps.push('<span class="cap-badge parse">Deserializer</span>');
-    capsDiv.innerHTML = caps.join(" ");
-    footer.appendChild(capsDiv);
 
-    const unloadBtn = document.createElement("button");
-    unloadBtn.className = "btn btn-sm btn-danger";
-    unloadBtn.textContent = "Unload";
-    unloadBtn.onclick = async () => {
-      await executeCommand(`:codec unload ${entry.name}`);
-      renderCodecsModal();
-    };
-    footer.appendChild(unloadBtn);
-
-    card.appendChild(footer);
-    grid.appendChild(card);
+    const unloadBtn = element("button", {
+      className: "btn btn-sm btn-danger",
+      textContent: "Unload",
+      onclick: async () => {
+        await executeCommand(`:codec unload ${entry.name}`);
+        renderCodecsModal();
+      }
+    });
+    enabledCodecsGrid.appendChild(element("div", {
+      className: "codec-card active",
+      id: `card-codec-${entry.name.replace(/[^a-zA-Z0-9_-]/g, "_")}`
+    }, [
+      element("div", {
+        className: "codec-card-title",
+        innerHTML: `
+      <span class="codec-icon">📦</span>
+      <span class="codec-name">${escapeHtml(entry.name)}</span>
+      <span class="codec-status-badge active">Active</span>
+    `
+      }),
+      element("div", {
+        className: "codec-types",
+        innerHTML: `Target: <span class="badge-type">${escapeHtml(codecTarget(entry))}</span>`
+      }),
+      element("div", {
+        className: "codec-desc",
+        innerHTML: `Source: <code>${escapeHtml(entry.source || entry.name)}</code>`
+      }),
+      element("div", { className: "codec-card-footer" }, [
+        element("div", { className: "codec-caps", innerHTML: caps.join(" ") }),
+        unloadBtn
+      ])
+    ]));
   }
 }
 
-function isCodecRegistered(name) {
-  const store = state.codecs || {};
-  return Boolean(store[name]);
+function onClick(id, handler) {
+  const button = document.getElementById(id);
+  if (button) button.onclick = handler;
 }
-
-
 
 // Initialization on DOMContentLoaded
 export function initRepl() {
@@ -711,9 +601,7 @@ export function initRepl() {
     const link = e.target.closest(".quick-link");
     if (link && link.dataset.code) {
       e.preventDefault();
-      inputEl.value = link.dataset.code;
-      adjustInputHeight();
-      executeCommand(link.dataset.code);
+      showAndExecute(link.dataset.code);
     }
   });
 
@@ -726,17 +614,10 @@ export function initRepl() {
   inputEl.addEventListener("keydown", (e) => {
     // Autocomplete popup navigation
     if (autocompleteEl && autocompleteEl.classList.contains("visible")) {
-      if (e.key === "ArrowDown") {
+      const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
+      if (step) {
         e.preventDefault();
-        activeMatchIndex = (activeMatchIndex + 1) % currentMatches.length;
-        Array.from(autocompleteEl.children).forEach((child, i) => {
-          child.classList.toggle("active", i === activeMatchIndex);
-        });
-        return;
-      }
-      if (e.key === "ArrowUp") {
-        e.preventDefault();
-        activeMatchIndex = (activeMatchIndex - 1 + currentMatches.length) % currentMatches.length;
+        activeMatchIndex = (activeMatchIndex + step + currentMatches.length) % currentMatches.length;
         Array.from(autocompleteEl.children).forEach((child, i) => {
           child.classList.toggle("active", i === activeMatchIndex);
         });
@@ -744,9 +625,7 @@ export function initRepl() {
       }
       if (e.key === "Enter" || e.key === "Tab") {
         e.preventDefault();
-        if (activeMatchIndex >= 0 && activeMatchIndex < currentMatches.length) {
-          applyAutocomplete(currentMatches[activeMatchIndex]);
-        }
+        applyAutocomplete(currentMatches[activeMatchIndex]);
         return;
       }
       if (e.key === "Escape") {
@@ -773,10 +652,7 @@ export function initRepl() {
       if (e.ctrlKey || e.metaKey) {
         // Force run
         e.preventDefault();
-        const code = inputEl.value;
-        inputEl.value = "";
-        adjustInputHeight();
-        executeCommand(code);
+        submitInput();
         return;
       }
 
@@ -803,29 +679,20 @@ export function initRepl() {
       }
 
       e.preventDefault();
-      const code = inputEl.value;
-      inputEl.value = "";
-      adjustInputHeight();
-      executeCommand(code);
+      submitInput();
       return;
     }
 
     // Up / Down history
-    if (e.key === "ArrowUp") {
-      const isFirstLine = inputEl.value.slice(0, inputEl.selectionStart).indexOf("\n") === -1;
-      if (isFirstLine) {
-        e.preventDefault();
-        navigateHistory("up");
-        return;
-      }
+    if (e.key === "ArrowUp" && !inputEl.value.slice(0, inputEl.selectionStart).includes("\n")) {
+      e.preventDefault();
+      navigateHistory("up");
+      return;
     }
-    if (e.key === "ArrowDown") {
-      const isLastLine = inputEl.value.slice(inputEl.selectionEnd).indexOf("\n") === -1;
-      if (isLastLine) {
-        e.preventDefault();
-        navigateHistory("down");
-        return;
-      }
+    if (e.key === "ArrowDown" && !inputEl.value.slice(inputEl.selectionEnd).includes("\n")) {
+      e.preventDefault();
+      navigateHistory("down");
+      return;
     }
 
     // Ctrl+L: Clear
@@ -843,83 +710,33 @@ export function initRepl() {
     }
   });
 
-  // Run button
-  const runBtn = document.getElementById("btn-run");
-  if (runBtn) {
-    runBtn.onclick = () => {
-      const code = inputEl.value;
-      if (code.trim()) {
-        inputEl.value = "";
-        adjustInputHeight();
-        executeCommand(code);
-      }
-      inputEl.focus();
-    };
-  }
-
-  // Clear button
-  const clearBtn = document.getElementById("btn-clear");
-  if (clearBtn) clearBtn.onclick = clearOutput;
-
-  // Help button
-  const helpBtn = document.getElementById("btn-help");
-  if (helpBtn) {
-    helpBtn.onclick = () => {
-      if (helpModal) helpModal.classList.add("open");
-    };
-  }
-
-  const closeHelpBtn = document.getElementById("btn-close-help");
-  if (closeHelpBtn) {
-    closeHelpBtn.onclick = () => {
-      if (helpModal) helpModal.classList.remove("open");
-    };
-  }
-
-  // VFS Explorer button
-  const vfsBtn = document.getElementById("btn-vfs");
-  if (vfsBtn) vfsBtn.onclick = openVfsModal;
-
-  const closeVfsBtn = document.getElementById("btn-close-vfs");
-  if (closeVfsBtn) closeVfsBtn.onclick = closeVfsModal;
-
-  const loadVfsFileBtn = document.getElementById("btn-vfs-load");
-  if (loadVfsFileBtn) loadVfsFileBtn.onclick = loadPreviewedFile;
-
-  const downloadVfsFileBtn = document.getElementById("btn-vfs-download");
-  if (downloadVfsFileBtn) downloadVfsFileBtn.onclick = downloadPreviewedFile;
-
-  // Codecs Subsystem button & modal
-  const codecsBtn = document.getElementById("btn-codecs");
-  if (codecsBtn) codecsBtn.onclick = openCodecsModal;
-
-  const closeCodecsBtn = document.getElementById("btn-close-codecs");
-  if (closeCodecsBtn) closeCodecsBtn.onclick = closeCodecsModal;
-
-
-
-  // Export .klib button
-  const exportBtn = document.getElementById("btn-export");
-  if (exportBtn) exportBtn.onclick = exportKlib;
+  onClick("btn-run", () => {
+    if (inputEl.value.trim()) submitInput();
+    inputEl.focus();
+  });
+  onClick("btn-clear", clearOutput);
+  onClick("btn-help", () => openModal(helpModal));
+  onClick("btn-close-help", () => closeModal(helpModal));
+  onClick("btn-vfs", openVfsModal);
+  onClick("btn-close-vfs", () => closeModal(vfsModal));
+  onClick("btn-vfs-load", loadPreviewedFile);
+  onClick("btn-vfs-download", downloadPreviewedFile);
+  onClick("btn-codecs", openCodecsModal);
+  onClick("btn-close-codecs", () => closeModal(codecsModal));
+  onClick("btn-export", exportKlib);
 
   // Example selector
   const exampleSelect = document.getElementById("example-select");
-  const loadExampleBtn = document.getElementById("btn-load-example");
-  if (exampleSelect && loadExampleBtn) {
-    loadExampleBtn.onclick = () => {
-      const val = exampleSelect.value;
-      if (!val) return;
-      if (val.startsWith("expr:")) {
-        const expr = val.slice("expr:".length);
-        inputEl.value = expr;
-        adjustInputHeight();
-        executeCommand(expr);
-      } else {
-        executeCommand(`:load ${val}`);
-      }
-      inputEl.focus();
-    };
-  }
+  onClick("btn-load-example", () => {
+    const val = exampleSelect.value;
+    if (!val) return;
+    if (val.startsWith("expr:")) {
+      showAndExecute(val.slice("expr:".length));
+    } else {
+      executeCommand(`:load ${val}`);
+    }
+    inputEl.focus();
+  });
 
   // File Upload
   const fileInput = document.getElementById("file-upload");
@@ -934,27 +751,23 @@ export function initRepl() {
   // Drag and drop onto window
   window.addEventListener("dragover", (e) => {
     e.preventDefault();
-    if (dropOverlay) dropOverlay.classList.add("visible");
+    dropOverlay?.classList.add("visible");
   });
 
   window.addEventListener("dragleave", (e) => {
-    if (e.target === dropOverlay || !e.relatedTarget) {
-      if (dropOverlay) dropOverlay.classList.remove("visible");
-    }
+    if (e.target === dropOverlay || !e.relatedTarget) dropOverlay?.classList.remove("visible");
   });
 
   window.addEventListener("drop", (e) => {
     e.preventDefault();
-    if (dropOverlay) dropOverlay.classList.remove("visible");
+    dropOverlay?.classList.remove("visible");
     const file = e.dataTransfer?.files?.[0];
     if (file) handleFileUpload(file);
   });
 
   // Modal close when clicking backdrop
   window.addEventListener("click", (e) => {
-    if (e.target === vfsModal) closeVfsModal();
-    if (e.target === helpModal) helpModal.classList.remove("open");
-    if (e.target === codecsModal) closeCodecsModal();
+    if ([vfsModal, helpModal, codecsModal].includes(e.target)) closeModal(e.target);
   });
 
   // Focus input when clicking anywhere in the input bar
@@ -980,13 +793,10 @@ export function initRepl() {
     }
   });
 
-  const engineBadge = document.getElementById("engine-badge");
-  if (engineBadge) {
-    engineBadge.onclick = () => {
-      const nextEngine = REPL_ENGINE_NAMES[(REPL_ENGINE_NAMES.indexOf(state.engine) + 1) % REPL_ENGINE_NAMES.length];
-      executeCommand(`:engine ${nextEngine}`);
-    };
-  }
+  onClick("engine-badge", () => {
+    const nextEngine = REPL_ENGINE_NAMES[(REPL_ENGINE_NAMES.indexOf(state.engine) + 1) % REPL_ENGINE_NAMES.length];
+    executeCommand(`:engine ${nextEngine}`);
+  });
   updateEngineUI();
 
   inputEl.focus();

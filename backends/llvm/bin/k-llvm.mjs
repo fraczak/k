@@ -5,20 +5,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { argv, exit, stdin, stdout } from "node:process";
+import { argv, stdin, stdout } from "node:process";
 import { fileURLToPath } from "node:url";
 
 import { decodeWire } from "@fraczak/k/backend-api.mjs";
-import {
-  compileProgramInputToObject,
-  parseCompileOptions,
-  readAll,
-  resolveProgramInput
-} from "../src/cli.mjs";
-import {
-  compileKVMToExecutable,
-  compileObjectToExecutable
-} from "../src/executable.mjs";
+import { runCommand, splitOptions } from "../../../codecs/runtime/cli-entry.mjs";
+import { parseCompileOptions, readAll, resolveProgramInput } from "../src/cli.mjs";
+import { compileInputToExecutable } from "../src/executable.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -62,53 +55,24 @@ function helpText() {
   ].join("\n");
 }
 
-function usage(stream = console.error) {
-  stream(helpText());
+function sha256(parts) {
+  const hash = crypto.createHash("sha256");
+  for (const part of parts) {
+    hash.update(part);
+    hash.update("\0");
+  }
+  return hash.digest("hex");
 }
 
-let cachedFingerprint = null;
 function getBackendFingerprint() {
-  if (cachedFingerprint != null) return cachedFingerprint;
-  const hash = crypto.createHash("sha256");
-  for (const relPath of [
+  const files = [
     "src/llvm.mjs",
     "src/kvm2llvm.mjs",
     "src/executable.mjs",
     "runtime/krt.c",
     "runtime/krt.h"
-  ]) {
-    const full = path.join(root, relPath);
-    if (fs.existsSync(full)) {
-      hash.update(relPath);
-      hash.update("\0");
-      hash.update(fs.readFileSync(full));
-      hash.update("\0");
-    }
-  }
-  cachedFingerprint = hash.digest("hex").slice(0, 16);
-  return cachedFingerprint;
-}
-
-function computeCacheKey({
-  fingerprint,
-  inputKey,
-  relation,
-  inputPattern,
-  clangOpt
-}) {
-  const hash = crypto.createHash("sha256");
-  hash.update("k-llvm-runner-v1\0");
-  hash.update(fingerprint);
-  hash.update("\0");
-  hash.update(String(relation || ""));
-  hash.update("\0");
-  hash.update(JSON.stringify(inputPattern || null));
-  hash.update("\0");
-  hash.update("monomorphic\0");
-  hash.update(String(clangOpt || ""));
-  hash.update("\0");
-  hash.update(inputKey);
-  return hash.digest("hex");
+  ];
+  return sha256(files.flatMap((relPath) => [relPath, fs.readFileSync(path.join(root, relPath))])).slice(0, 16);
 }
 
 function runNativeExecutable(exePath, inputBuffer, { trusted = false } = {}) {
@@ -130,51 +94,19 @@ function runNativeExecutable(exePath, inputBuffer, { trusted = false } = {}) {
   });
 }
 
-async function main() {
-  const rawArgs = argv.slice(2);
-  if (rawArgs.includes("-h") || rawArgs.includes("--help")) {
-    usage(console.log);
-    return;
-  }
-
-  let cacheDir = process.env.K_LLVM_CACHE_DIR ||
+async function main(args) {
+  const { values, rest: remainingArgs } = splitOptions(args, {
+    "--cache-dir": "--cache-dir requires a directory path",
+    "--no-cache": null,
+    "--trusted": null,
+    "--retype": "--retype requires a relation name",
+    "--opt": "--opt requires a flag (e.g. -O1)"
+  });
+  const cacheDir = values["--cache-dir"] || process.env.K_LLVM_CACHE_DIR ||
     path.join(os.tmpdir(), "k-llvm-cache");
-  let useCache = true;
-  let relation = null;
-  let clangOpt = process.env.K_LLVM_CLANG_OPT || "-O1";
-  let trusted = false;
-
-  const remainingArgs = [];
-  while (rawArgs.length > 0) {
-    const arg = rawArgs[0];
-    if (arg === "--cache-dir") {
-      rawArgs.shift();
-      cacheDir = rawArgs.shift();
-      if (!cacheDir) {
-        throw new Error("--cache-dir requires a directory path");
-      }
-    } else if (arg === "--no-cache") {
-      rawArgs.shift();
-      useCache = false;
-    } else if (arg === "--trusted") {
-      rawArgs.shift();
-      trusted = true;
-    } else if (arg === "--retype") {
-      rawArgs.shift();
-      relation = rawArgs.shift();
-      if (!relation) {
-        throw new Error("--retype requires a relation name");
-      }
-    } else if (arg === "--opt") {
-      rawArgs.shift();
-      clangOpt = rawArgs.shift();
-      if (!clangOpt) {
-        throw new Error("--opt requires a flag (e.g. -O1)");
-      }
-    } else {
-      remainingArgs.push(rawArgs.shift());
-    }
-  }
+  const relation = values["--retype"] ?? null;
+  const clangOpt = values["--opt"] || process.env.K_LLVM_CLANG_OPT || "-O1";
+  const trusted = values["--trusted"] === true;
 
   const { libraries, useSpecs } =
     parseCompileOptions(remainingArgs);
@@ -193,70 +125,41 @@ async function main() {
 
   const { pattern: inputEnvelopePattern } = decodeWire(inputBuffer, { trusted });
 
+  const build = (outputPath) => compileInputToExecutable(programInput, outputPath, {
+    libraries,
+    useSpecs,
+    stdin,
+    relation,
+    inputPattern: inputEnvelopePattern,
+    clangOpt
+  });
   let exePath;
   let tempExeDir = null;
 
-  if (useCache) {
+  if (!values["--no-cache"]) {
     fs.mkdirSync(cacheDir, { recursive: true });
-    const fingerprint = getBackendFingerprint();
-    const inputKey = JSON.stringify({
-      programInput,
-      libraries: libraries.map((lib) => Object.keys(lib.rels || {})),
-      useSpecs
-    });
-    const key = computeCacheKey({
-      fingerprint,
-      inputKey,
-      relation,
-      inputPattern: inputEnvelopePattern,
-      clangOpt
-    });
+    const key = sha256([
+      "k-llvm-runner-v1",
+      getBackendFingerprint(),
+      relation || "",
+      JSON.stringify(inputEnvelopePattern),
+      clangOpt,
+      JSON.stringify({
+        programInput,
+        libraries: libraries.map((lib) => Object.keys(lib.rels || {})),
+        useSpecs
+      })
+    ]);
     exePath = path.join(cacheDir, `${key}.exe`);
     if (!fs.existsSync(exePath)) {
       const tmpPath = path.join(cacheDir, `${key}.${process.pid}.tmp`);
-      if (programInput.kind === "kvm") {
-        const kvm = JSON.parse(
-          fs.readFileSync(programInput.path, "utf8")
-        );
-        compileKVMToExecutable(kvm, tmpPath, {
-          inputPattern: inputEnvelopePattern,
-          clangOpt
-        });
-      } else {
-        const object = await compileProgramInputToObject(programInput, {
-          libraries,
-          useSpecs,
-          stdin
-        });
-        compileObjectToExecutable(object, tmpPath, {
-          relation: relation || object.main,
-          inputPattern: inputEnvelopePattern,
-          clangOpt
-        });
-      }
+      await build(tmpPath);
       fs.renameSync(tmpPath, exePath);
     }
   } else {
     tempExeDir = fs.mkdtempSync(path.join(os.tmpdir(), "k-llvm-run-"));
     exePath = path.join(tempExeDir, "prog.exe");
-    if (programInput.kind === "kvm") {
-      const kvm = JSON.parse(fs.readFileSync(programInput.path, "utf8"));
-      compileKVMToExecutable(kvm, exePath, {
-        inputPattern: inputEnvelopePattern,
-        clangOpt
-      });
-    } else {
-      const object = await compileProgramInputToObject(programInput, {
-        libraries,
-        useSpecs,
-        stdin
-      });
-      compileObjectToExecutable(object, exePath, {
-        relation: relation || object.main,
-        inputPattern: inputEnvelopePattern,
-        clangOpt
-      });
-    }
+    await build(exePath);
   }
 
   try {
@@ -269,7 +172,4 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  console.error(error.stack || error.message || String(error));
-  exit(1);
-});
+await runCommand(helpText, main);

@@ -2,15 +2,16 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { argv, exit, stdin, stdout } from "node:process";
+import { argv, stdin } from "node:process";
+import { readAll, runCommand, writeOutput } from "../codecs/runtime/cli-entry.mjs";
 import {
   compileObjectBuffer,
-  compileLibrary,
   compileLibraryBuffer,
   decodeObject,
   loadLibrary
 } from "../object.mjs";
 import { objectToKVMArtifact } from "../kvm.mjs";
+import { addLibrary } from "./compiler-input.mjs";
 
 function helpText() {
   const prog = argv[1] || "compile.mjs";
@@ -53,182 +54,94 @@ function helpText() {
   ].join("\n");
 }
 
-function usage(stream = console.error) {
-  stream(helpText());
-}
+const FORMATS = ["ko", "klib", "kvm"];
 
-async function readStdinBytes() {
-  const chunks = [];
-  for await (const chunk of stdin) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-  }
-  return Buffer.concat(chunks);
-}
-
-function inferFormat(outputPath) {
-  if (!outputPath) return "ko";
-  const ext = path.extname(outputPath).toLowerCase();
-  if (ext === ".klib") return "klib";
-  if (ext === ".kvm") return "kvm";
-  return "ko";
-}
-
-function inferInputType(inputPath) {
-  if (!inputPath) return "k";
-  const ext = path.extname(inputPath).toLowerCase();
-  if (ext === ".ko") return "ko";
-  if (ext === ".klib") return "klib";
-  return "k";
+function extension(filePath) {
+  return path.extname(filePath).toLowerCase().slice(1);
 }
 
 function resolveInput(inputArg) {
   if (inputArg == null) {
-    return { kind: "stdin", type: "k", sourceName: "<stdin>" };
+    return { type: "k", sourceName: "<stdin>", read: () => readAll(stdin) };
   }
 
-  const ext = path.extname(inputArg).toLowerCase();
+  const type = extension(inputArg);
+  const isKnownType = ["k", "ko", "klib"].includes(type);
   if (fs.existsSync(inputArg)) {
-    return {
-      kind: "file",
-      type: inferInputType(inputArg),
-      path: inputArg,
-      sourceName: inputArg
-    };
+    return { type: isKnownType ? type : "k", sourceName: inputArg, read: () => fs.readFileSync(inputArg) };
   }
-
-  if (ext === ".k" || ext === ".ko" || ext === ".klib") {
+  if (isKnownType) {
     throw new Error(`Input file not found: ${inputArg}`);
   }
-
-  return {
-    kind: "inline",
-    type: "k",
-    source: inputArg,
-    sourceName: "<inline>"
-  };
+  return { type: "k", sourceName: "<inline>", read: () => inputArg };
 }
 
 function objectToKVM(object) {
   return JSON.stringify(objectToKVMArtifact(object), null, 2) + "\n";
 }
 
-try {
-  const args = argv.slice(2);
-  if (args.includes("-h") || args.includes("--help")) {
-    usage(console.log);
-    exit(0);
+function convertObject(buffer, type, format) {
+  const object = decodeObject(buffer);
+  if (type === "klib") loadLibrary(object); // rejects an executable
+  if (type === format) return buffer;
+  if (type === "ko" && format === "kvm") return objectToKVM(object);
+  if (type === "ko") {
+    throw new Error("Cannot produce .klib from .ko; provide .k source instead.");
   }
+  throw new Error(format === "kvm"
+    ? "Cannot produce .kvm from .klib alone; use a .ko or .k input."
+    : "Cannot produce .ko from .klib without a main expression; provide .k source instead.");
+}
 
+function compileSource(source, format, options) {
+  if (format === "klib") return compileLibraryBuffer(source, options);
+  const buffer = compileObjectBuffer(source, options);
+  return format === "ko" ? buffer : objectToKVM(decodeObject(buffer));
+}
+
+await runCommand(helpText, async (args) => {
   const libraries = [];
+  const useSpecs = [];
   let format = null;
   let explicitOutput = null;
-  const useSpecs = [];
 
-  while (args.length > 0) {
-    if (args[0] === "--") {
-      args.shift();
-      break;
-    }
-    if (args[0] === "-o" || args[0] === "--output") {
-      args.shift();
+  while (args[0]?.startsWith("-")) {
+    const option = args.shift();
+    if (option === "--") break;
+    if (option === "-o" || option === "--output") {
       explicitOutput = args.shift();
       if (!explicitOutput) {
         throw new Error("-o/--output requires a file argument");
       }
-    } else if (args[0] === "--lib") {
+    } else if (option === "--lib") {
+      addLibrary(libraries, args[0], extension(args[0] ?? "") === "k");
       args.shift();
-      const libPath = args.shift();
-      if (!libPath) throw new Error("--lib requires a file argument");
-      if (libraries.length > 0) throw new Error("--lib may be specified at most once");
-      const ext = path.extname(libPath).toLowerCase();
-      if (ext === ".k") {
-        libraries.push(loadLibrary(compileLibrary(fs.readFileSync(libPath, "utf8"), { source: libPath })));
-      } else {
-        libraries.push(loadLibrary(decodeObject(fs.readFileSync(libPath))));
-      }
-    } else if (args[0] === "--use") {
-      args.shift();
+    } else if (option === "--use") {
       const spec = args.shift();
       if (!spec) throw new Error("--use requires a spec argument (name or libname:localname)");
       useSpecs.push(spec);
-    } else if (args[0] === "--format") {
-      args.shift();
+    } else if (option === "--format") {
       format = args.shift();
-      if (!["ko", "klib", "kvm"].includes(format))
+      if (!FORMATS.includes(format))
         throw new Error(`Unknown format: ${format}. Use ko, klib, or kvm.`);
-    } else if (args[0].startsWith("-")) {
-      throw new Error(`Unknown option: ${args[0]}`);
     } else {
-      break;
+      throw new Error(`Unknown option: ${option}`);
     }
   }
 
-  const inputArg = args.shift() || null;
-  const positionalOutput = args.shift() || null;
-  if (args.length > 0) {
-    throw new Error(`Unexpected argument: ${args[0]}`);
+  const [inputArg, positionalOutput] = args;
+  if (args.length > 2) {
+    throw new Error(`Unexpected argument: ${args[2]}`);
   }
 
   const outputPath = explicitOutput || positionalOutput || null;
-
-  const outputFormat = format || inferFormat(outputPath);
-  const input = resolveInput(inputArg);
-  const inputType = input.type;
-
-  let output;
-
-  if (inputType === "ko" || inputType === "klib") {
-    const buffer = input.kind === "stdin" ? await readStdinBytes() : fs.readFileSync(input.path);
-    const object = decodeObject(buffer);
-    if (inputType === "klib") {
-      libraries.push(loadLibrary(object));
-    }
-
-    if (outputFormat === "kvm") {
-      if (inputType === "klib") {
-        throw new Error("Cannot produce .kvm from .klib alone; use a .ko or .k input.");
-      }
-      output = objectToKVM(object);
-    } else if (outputFormat === "ko") {
-      if (inputType === "ko") {
-        // already a .ko, just copy
-        output = buffer;
-      } else {
-        throw new Error("Cannot produce .ko from .klib without a main expression; provide .k source instead.");
-      }
-    } else if (outputFormat === "klib") {
-      if (inputType === "klib") {
-        output = buffer;
-      } else {
-        throw new Error("Cannot produce .klib from .ko; provide .k source instead.");
-      }
-    }
-  } else {
-    // Input is .k source
-    const rawSource = input.kind === "stdin"
-      ? (await readStdinBytes()).toString("utf8")
-      : input.kind === "inline"
-        ? input.source
-        : fs.readFileSync(input.path, "utf8");
-    const opts = { source: input.sourceName, libraries, useSpecs };
-
-    if (outputFormat === "ko") {
-      output = compileObjectBuffer(rawSource, opts);
-    } else if (outputFormat === "klib") {
-      output = compileLibraryBuffer(rawSource, opts);
-    } else if (outputFormat === "kvm") {
-      const object = decodeObject(compileObjectBuffer(rawSource, opts));
-      output = objectToKVM(object);
-    }
+  if (!format) {
+    const type = extension(outputPath ?? "");
+    format = FORMATS.includes(type) ? type : "ko";
   }
-
-  if (outputPath == null) {
-    stdout.write(output);
-  } else {
-    fs.writeFileSync(outputPath, output);
-  }
-} catch (error) {
-  console.error(error.message || String(error));
-  usage();
-  exit(1);
-}
+  const input = resolveInput(inputArg || null);
+  const content = await input.read();
+  writeOutput(outputPath, input.type === "k"
+    ? compileSource(content.toString("utf8"), format, { source: input.sourceName, libraries, useSpecs })
+    : convertObject(content, input.type, format));
+}, { stack: false, helpOnError: true });

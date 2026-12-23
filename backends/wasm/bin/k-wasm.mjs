@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 
 import fs from "node:fs";
-import { argv, exit, stdin, stdout } from "node:process";
+import { argv, stdin, stdout } from "node:process";
 import { decodeWire } from "@fraczak/k/backend-api.mjs";
-
+import { runCommand } from "../../../codecs/runtime/cli-entry.mjs";
 import {
   compileProgramInput,
   parseCompileOptions,
@@ -44,24 +44,9 @@ function helpText() {
   ].join("\n");
 }
 
-function usage(stream = console.error) {
-  stream(helpText());
-}
-
-async function main() {
-  const rawArgs = argv.slice(2);
-  if (rawArgs.includes("-h") || rawArgs.includes("--help")) {
-    usage(console.log);
-    return;
-  }
-
-  let trusted = false;
-  const args = [];
-  for (const arg of rawArgs) {
-    if (arg === "--trusted") trusted = true;
-    else args.push(arg);
-  }
-
+async function main(rawArgs) {
+  const trusted = rawArgs.includes("--trusted");
+  const args = rawArgs.filter((arg) => arg !== "--trusted");
   const { libraries, useSpecs } = parseCompileOptions(args);
   const programInput = resolveProgramInput(args);
   const inputPath = args.shift();
@@ -83,7 +68,4 @@ async function main() {
   stdout.write(await runWasmArtifact(artifact, inputBuffer, { trusted }));
 }
 
-main().catch((error) => {
-  console.error(error.stack || error.message || String(error));
-  exit(1);
-});
+await runCommand(helpText, main);

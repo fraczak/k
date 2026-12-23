@@ -27,7 +27,7 @@ import {
 } from "../backend-api.mjs";
 import { parse as parseIntValue } from "../codecs/int.mjs";
 import { parse as parseFloatValue } from "../codecs/ieee.mjs";
-import { composePattern, edgeSubpattern } from "../Value.mjs";
+import { composePattern } from "../Value.mjs";
 import {
   compileLibrary,
   loadLibrary,
@@ -36,6 +36,7 @@ import {
 } from "../object.mjs";
 import {
   compileWasmArtifactFromKVM,
+  createTagRegistry,
   metadataFromModule,
   readArenaValue as readWasmArenaValue,
   wasmPtr,
@@ -46,7 +47,6 @@ import { compileLLVMToExecutable, stdioDriverSource } from "../backends/llvm/src
 
 const scriptPath = fileURLToPath(import.meta.url);
 const root = path.resolve(path.dirname(scriptPath), "..");
-const kRoot = root;
 const llvmRoot = path.join(root, "backends/llvm");
 const resultsPath = process.env.K_BENCHMARK_RESULT_PATH
   ? path.resolve(process.env.K_BENCHMARK_RESULT_PATH)
@@ -79,8 +79,6 @@ const modes = [
   { name: "k-llvm-jit", kind: "llvm-jit" }
 ];
 
-let cachedLLVMBackendFingerprint = null;
-
 function csvEnv(name, fallback) {
   return (process.env[name] || fallback)
     .split(",")
@@ -88,23 +86,13 @@ function csvEnv(name, fallback) {
     .filter(Boolean);
 }
 
-function selectedCases() {
-  const selected = csvEnv("BENCHMARK_CASES", cases.map(testCase => testCase.name).join(","));
-  const byName = new Map(cases.map(testCase => [testCase.name, testCase]));
-  return selected.map((name) => {
-    const testCase = byName.get(name);
-    if (!testCase) throw new Error(`Unknown benchmark case '${name}'`);
-    return testCase;
-  });
-}
-
-function selectedModes() {
-  const selected = csvEnv("BENCHMARK_MODES", modes.map(mode => mode.name).join(","));
-  const byName = new Map(modes.map(mode => [mode.name, mode]));
-  return selected.map((name) => {
-    const mode = byName.get(name);
-    if (!mode) throw new Error(`Unknown benchmark mode '${name}'`);
-    return mode;
+/** The entries of `known` that environment variable `variable` names; all of them by default. */
+function selectByName(variable, known, kind) {
+  const byName = new Map(known.map((entry) => [entry.name, entry]));
+  return csvEnv(variable, [...byName.keys()].join(",")).map((name) => {
+    const entry = byName.get(name);
+    if (!entry) throw new Error(`Unknown benchmark ${kind} '${name}'`);
+    return entry;
   });
 }
 
@@ -116,20 +104,10 @@ function maxRssMiB(maxRSS) {
   return process.platform === "darwin" ? maxRSS / 1024 / 1024 : maxRSS / 1024;
 }
 
-function digestValue(value) {
-  const json = JSON.stringify(value);
+function digest(content) {
   return {
-    digest: crypto.createHash("sha256").update(json).digest("hex").slice(0, 16),
-    bytes: Buffer.byteLength(json)
-  };
-}
-
-function digestResult(value, relDef) {
-  const outputPattern = relationPattern(relDef, 1);
-  const wire = encodeToWire(value, outputPattern);
-  return {
-    digest: crypto.createHash("sha256").update(wire).digest("hex").slice(0, 16),
-    bytes: wire.length
+    digest: crypto.createHash("sha256").update(content).digest("hex").slice(0, 16),
+    bytes: Buffer.byteLength(content)
   };
 }
 
@@ -139,11 +117,6 @@ function formatMs(value) {
 
 function formatMiB(value) {
   return value == null ? "-" : value.toFixed(1);
-}
-
-function pad(value, width) {
-  const text = String(value);
-  return text.length >= width ? text : text + " ".repeat(width - text.length);
 }
 
 function sha256() {
@@ -159,39 +132,27 @@ factorial = ?int[] { () n, 1 acc } _factorial ?int[];
 `;
 
 function suiteSourcePath(suite) {
-  return path.join(kRoot, sourceNameForSuite(suite));
+  return path.join(root, sourceNameForSuite(suite));
 }
 
 function sourceNameForSuite(suite) {
   return suite === "ieee" ? "Examples/ieee-arithmetics.k" : "lib/integer.k";
 }
 
-let ieeeDependencies;
 const EXPLICIT_USES = {
   "lib/ieee.k": ["bit[] bits[]"]
 };
-function compileDepChain(files) {
-  let prev = null;
-  for (const f of files) {
-    const src = fs.readFileSync(path.join(kRoot, f), "utf8");
-    const use = EXPLICIT_USES[f] || [];
-    prev = loadLibrary(compileLibrary(src, {
-      source: f,
-      libraries: prev ? [prev] : [],
-      use
-    }));
-  }
-  return [prev];
-}
 
 function dependenciesForSuite(suite) {
-  if (suite === "ieee") {
-    if (!ieeeDependencies) {
-      ieeeDependencies = compileDepChain(["core.k", "lib/ieee.k"]);
-    }
-    return ieeeDependencies;
+  let libraries = [];
+  for (const source of suite === "ieee" ? ["core.k", "lib/ieee.k"] : []) {
+    libraries = [loadLibrary(compileLibrary(fs.readFileSync(path.join(root, source), "utf8"), {
+      source,
+      libraries,
+      use: EXPLICIT_USES[source] || []
+    }))];
   }
-  return [];
+  return libraries;
 }
 
 function stripTrailingUnitMain(source) {
@@ -221,62 +182,23 @@ function wireInput(inputVal, relDef) {
   return { inputPattern, inputWire };
 }
 
+function sourceLabel({ suite, rel }) {
+  return `${sourceNameForSuite(suite)}#${rel}`;
+}
+
 function backendObjectForCase(testCase) {
-  const source = sourceForCase(testCase);
-  return decodeBackendObject(compileBackendObjectBuffer(source, {
-    source: `${sourceNameForSuite(testCase.suite)}#${testCase.rel}`,
+  return decodeBackendObject(compileBackendObjectBuffer(sourceForCase(testCase), {
+    source: sourceLabel(testCase),
     libraries: dependenciesForSuite(testCase.suite)
   }));
 }
 
-function backendKIRP(testCase, inputPattern, object = null) {
-  const backendObject = object || backendObjectForCase(testCase);
-  return retypeObjectRelationForBackend(backendObject, backendObject.main, inputPattern, {
-    source: `${sourceNameForSuite(testCase.suite)}#${testCase.rel}`
-  }).kir;
+function backendKVMArtifact(testCase, inputPattern) {
+  const object = backendObjectForCase(testCase);
+  return objectToKVMArtifact(object, object.main, inputPattern, { source: sourceLabel(testCase) });
 }
 
-function backendKVMArtifact(testCase, inputPattern, object = null) {
-  const backendObject = object || backendObjectForCase(testCase);
-  return objectToKVMArtifact(backendObject, backendObject.main, inputPattern, {
-    source: `${sourceNameForSuite(testCase.suite)}#${testCase.rel}`
-  });
-}
-
-function createTagRegistry(entries) {
-  const tagToId = new Map();
-  const idToTag = new Map();
-  let nextId = 1;
-
-  for (const entry of entries) {
-    if (!entry || typeof entry.tag !== "string" || !Number.isInteger(entry.id) || entry.id < 1) {
-      throw new Error("WebAssembly artifact metadata contains an invalid tag entry");
-    }
-    if (tagToId.has(entry.tag) || idToTag.has(entry.id)) {
-      throw new Error("WebAssembly artifact metadata contains a duplicate tag entry");
-    }
-    tagToId.set(entry.tag, entry.id);
-    idToTag.set(entry.id, entry.tag);
-    nextId = Math.max(nextId, entry.id + 1);
-  }
-
-  return {
-    getId(tag) {
-      if (!tagToId.has(tag)) {
-        tagToId.set(tag, nextId);
-        idToTag.set(nextId, tag);
-        nextId++;
-      }
-      return tagToId.get(tag);
-    },
-    getTag(id) {
-      return idToTag.get(id) ?? null;
-    }
-  };
-}
-
-async function prepareWasmRunner(testCase, relation, inputVal, state) {
-  const relDef = relation.relDef;
+async function prepareWasmRunner(testCase, relDef, inputVal) {
   const { inputPattern, inputWire } = wireInput(inputVal, relDef);
   const kvmArtifact = backendKVMArtifact(testCase, inputPattern);
   const artifact = await compileWasmArtifactFromKVM(kvmArtifact);
@@ -325,16 +247,13 @@ async function prepareWasmRunner(testCase, relation, inputVal, state) {
 }
 
 function llvmBackendFingerprint() {
-  if (cachedLLVMBackendFingerprint != null) return cachedLLVMBackendFingerprint;
   const hash = sha256();
   for (const relPath of ["src/llvm.mjs", "src/executable.mjs", "runtime/krt.c", "runtime/krt.h"]) {
-    hash.update(relPath);
-    hash.update("\0");
+    hash.update(`${relPath}\0`);
     hash.update(fs.readFileSync(path.join(llvmRoot, relPath)));
     hash.update("\0");
   }
-  cachedLLVMBackendFingerprint = hash.digest("hex").slice(0, 16);
-  return cachedLLVMBackendFingerprint;
+  return hash.digest("hex").slice(0, 16);
 }
 
 function llvmRuntimeMode(suite) {
@@ -360,16 +279,11 @@ function llvmCacheDir() {
 function compileLLVMExecutable({ kvmArtifact, testCase }) {
   const runtimeMode = llvmRuntimeMode(testCase.suite);
   const clangOpt = llvmClangOpt(testCase.suite);
-  const artifactBytes = Buffer.from(JSON.stringify(kvmArtifact));
   const hash = sha256();
-  hash.update("k-parent-benchmark-llvm-jit-v3\0");
-  hash.update(llvmBackendFingerprint());
-  hash.update("\0");
-  hash.update(runtimeMode);
-  hash.update("\0");
-  hash.update(clangOpt);
-  hash.update("\0");
-  hash.update(artifactBytes);
+  for (const part of ["k-parent-benchmark-llvm-jit-v3", llvmBackendFingerprint(), runtimeMode, clangOpt]) {
+    hash.update(`${part}\0`);
+  }
+  hash.update(JSON.stringify(kvmArtifact));
   const exePath = path.join(llvmCacheDir(), `${hash.digest("hex")}.exe`);
   if (!fs.existsSync(exePath)) {
     const tmpPath = path.join(llvmCacheDir(), `${path.basename(exePath)}.${process.pid}.tmp`);
@@ -453,7 +367,7 @@ class PersistentExecutable {
   }
 }
 
-async function prepareLLVMJITRunner(testCase, relDef, inputVal, state) {
+async function prepareLLVMJITRunner(testCase, relDef, inputVal) {
   const { inputPattern } = wireInput(inputVal, relDef);
   const kvmArtifact = backendKVMArtifact(testCase, inputPattern);
   const inputWire = encodeToWire(inputVal, canonicalPattern(kvmArtifact.inputPattern));
@@ -476,44 +390,32 @@ function prepareKIRPExportRunner(testCase, relDef, inputVal) {
   const object = backendObjectForCase(testCase);
   return {
     run() {
-      return backendKIRP(testCase, inputPattern, object);
+      return retypeObjectRelationForBackend(object, object.main, inputPattern, {
+        source: sourceLabel(testCase)
+      }).kir;
     },
     cleanup() {}
   };
 }
 
-async function prepareBackendRunner(job, relation, inputVal, state) {
-  if (job.mode.kind === "kir-p") {
-    return prepareKIRPExportRunner(job.case, relation.relDef, inputVal);
-  }
-  if (job.mode.kind === "wasm") {
-    return prepareWasmRunner(job.case, relation, inputVal, state);
-  }
-  if (job.mode.kind === "llvm-jit") {
-    return prepareLLVMJITRunner(job.case, relation.relDef, inputVal, state);
-  }
-  return null;
-}
+const BACKEND_RUNNERS = {
+  "kir-p": prepareKIRPExportRunner,
+  wasm: prepareWasmRunner,
+  "llvm-jit": prepareLLVMJITRunner
+};
 
 async function prepareState(suite) {
   const state = createState();
   if (suite === "ieee") {
     for (const dep of ["core.k", "lib/ieee.k"]) {
-      await evaluateInput(`:load ${path.join(kRoot, dep)}`, state);
+      await evaluateInput(`:load ${path.join(root, dep)}`, state);
     }
     await evaluateInput(`:load ${suiteSourcePath(suite)}`, state);
     return state;
   }
-  await evaluateInput(`:load ${path.join(kRoot, "lib/integer.k")}`, state);
+  await evaluateInput(`:load ${path.join(root, "lib/integer.k")}`, state);
   await evaluateInput(ARITHMETIC_FACTORIAL_SOURCE, state);
   return state;
-}
-
-function ieeeInput(testCase, state) {
-  return typedProduct({
-    x: parseFloatValue(testCase.input.x),
-    y: parseFloatValue(testCase.input.y)
-  });
 }
 
 function typedProduct(fields) {
@@ -521,29 +423,10 @@ function typedProduct(fields) {
     Object.entries(fields).map(([label, value]) => [label, value.pattern])));
 }
 
-function arithmeticInput(testCase) {
-  const { shape } = testCase.input;
-  if (shape === "int") {
-    return parseIntValue(testCase.input.x);
-  }
-  if (shape === "int-pair") {
-    return typedProduct({
-      x: parseIntValue(testCase.input.x),
-      y: parseIntValue(testCase.input.y)
-    });
-  }
-  if (shape === "bits-pair") {
-    const x = parseIntValue(testCase.input.x);
-    const y = parseIntValue(testCase.input.y);
-    return Value.product({
-      x: x.value,
-      y: y.value
-    }, composePattern("closed-product", [
-      ["x", edgeSubpattern(x.pattern, x.tag)],
-      ["y", edgeSubpattern(y.pattern, y.tag)]
-    ]));
-  }
-  throw new Error(`Unknown arithmetic input shape '${shape}'`);
+function inputForCase({ suite, input: { shape, x, y } }) {
+  if (shape === "int") return parseIntValue(x);
+  const parse = suite === "ieee" ? parseFloatValue : parseIntValue;
+  return typedProduct({ x: parse(x), y: parse(y) });
 }
 
 function prepareRelation(testCase, state) {
@@ -579,9 +462,7 @@ async function runOnce(job, prepared) {
     });
   }
 
-  if (job.mode.kind === "kir-p" || job.mode.kind === "wasm" || job.mode.kind === "llvm-jit") {
-    return backend.run();
-  }
+  if (backend) return backend.run();
 
   throw new Error(`Unknown benchmark mode '${job.mode.name}'`);
 }
@@ -591,8 +472,8 @@ async function workerMain() {
   const setupStartedAt = performance.now();
   const state = await prepareState(job.case.suite);
   const relation = prepareRelation(job.case, state);
-  const inputVal = job.case.suite === "ieee" ? ieeeInput(job.case, state) : arithmeticInput(job.case);
-  const backend = await prepareBackendRunner(job, relation, inputVal, state);
+  const inputVal = inputForCase(job.case);
+  const backend = await BACKEND_RUNNERS[job.mode.kind]?.(job.case, relation.relDef, inputVal);
   const prepared = { ...relation, inputVal, state, backend };
   const setupMs = performance.now() - setupStartedAt;
 
@@ -622,8 +503,8 @@ async function workerMain() {
   }
 
   const resultInfo = job.mode.kind === "kir-p"
-    ? digestValue(lastResult)
-    : digestResult(lastResult, relation.relDef);
+    ? digest(JSON.stringify(lastResult))
+    : digest(encodeToWire(lastResult, relationPattern(relation.relDef, 1)));
   const memory = process.memoryUsage();
   const usage = process.resourceUsage();
   const payload = {
@@ -686,30 +567,20 @@ function spawnJob(job, timeoutMs) {
         ? fs.readFileSync(resultPath, "utf8")
         : stdout;
       fs.rmSync(resultDir, { recursive: true, force: true });
+      const report = (status, details) =>
+        resolve({ status, mode: job.mode.name, case: job.case.name, ...details });
       if (timedOut) {
-        resolve({ status: "timeout", mode: job.mode.name, case: job.case.name, timeoutMs });
-        return;
-      }
-      if (code !== 0) {
-        resolve({
-          status: "failed",
-          mode: job.mode.name,
-          case: job.case.name,
-          code,
-          signal,
-          stderr: stderr.trim() || stdout.trim()
-        });
-        return;
-      }
-      try {
-        resolve(JSON.parse(resultText.trim().split("\n").at(-1)));
-      } catch (error) {
-        resolve({
-          status: "failed",
-          mode: job.mode.name,
-          case: job.case.name,
-          stderr: `Could not parse worker output: ${error.message}\n${resultText}\n${stderr}`
-        });
+        report("timeout", { timeoutMs });
+      } else if (code !== 0) {
+        report("failed", { code, signal, stderr: stderr.trim() || stdout.trim() });
+      } else {
+        try {
+          resolve(JSON.parse(resultText.trim().split("\n").at(-1)));
+        } catch (error) {
+          report("failed", {
+            stderr: `Could not parse worker output: ${error.message}\n${resultText}\n${stderr}`
+          });
+        }
       }
     });
   });
@@ -762,20 +633,19 @@ function printSummary(document) {
   console.log(`parallel jobs: ${document.parallelJobs}`);
   console.log(`results file: ${path.relative(root, resultsPath)}`);
   console.log("-------------------------------------------------------------");
-  console.log(`${pad("case", 20)} ${pad("mode", 24)} ${pad("status", 8)} ${pad("avg ms", 10)} ${pad("min", 9)} ${pad("max", 9)} ${pad("warmup", 9)} ${pad("rss MiB", 9)} ${pad("heap MiB", 9)} digest`);
+  const printRow = (cells, last) => {
+    const widths = [20, 24, 8, 10, 9, 9, 9, 9, 9];
+    console.log([...cells.map((cell, index) => cell.padEnd(widths[index])), last].join(" "));
+  };
+  printRow(["case", "mode", "status", "avg ms", "min", "max", "warmup", "rss MiB", "heap MiB"], "digest");
   for (const result of document.results) {
-    console.log([
-      pad(result.case, 20),
-      pad(result.mode, 24),
-      pad(result.status, 8),
-      pad(formatMs(result.avgMs), 10),
-      pad(formatMs(result.minMs), 9),
-      pad(formatMs(result.maxMs), 9),
-      pad(formatMs(result.warmupMs), 9),
-      pad(formatMiB(result.maxRssMiB), 9),
-      pad(formatMiB(result.heapUsedMiB), 9),
-      result.resultDigest || ""
-    ].join(" "));
+    printRow([
+      result.case,
+      result.mode,
+      result.status,
+      ...[result.avgMs, result.minMs, result.maxMs, result.warmupMs].map(formatMs),
+      ...[result.maxRssMiB, result.heapUsedMiB].map(formatMiB)
+    ], result.resultDigest || "");
   }
 
   const failures = document.results.filter(result => result.status !== "ok");
@@ -847,8 +717,8 @@ async function main() {
     return;
   }
 
-  const selected = selectedCases();
-  const selectedBenchmarkModes = selectedModes();
+  const selected = selectByName("BENCHMARK_CASES", cases, "case");
+  const selectedBenchmarkModes = selectByName("BENCHMARK_MODES", modes, "mode");
   const samples = process.env.BENCHMARK_SAMPLES ? Number(process.env.BENCHMARK_SAMPLES) : 3;
   const timeoutMs = process.env.BENCHMARK_TIMEOUT_MS ? Number(process.env.BENCHMARK_TIMEOUT_MS) : 2 * 60 * 1000;
   const requestedJobs = process.env.BENCHMARK_JOBS ? Number(process.env.BENCHMARK_JOBS) : 1;

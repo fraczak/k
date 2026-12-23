@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
-import fs from "node:fs";
-import { argv, exit, stdin, stdout } from "node:process";
+import { argv, stdout } from "node:process";
+import { readInput, runCommand, splitOptions } from "../codecs/runtime/cli-entry.mjs";
 import { decodeObject } from "../object.mjs";
 import { objectToKIRP } from "../kir.mjs";
 
@@ -29,18 +29,6 @@ function helpText() {
   ].join("\n");
 }
 
-function usage(stream = console.error) {
-  stream(helpText());
-}
-
-async function readStdinBytes() {
-  const chunks = [];
-  for await (const chunk of stdin) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-  }
-  return Buffer.concat(chunks);
-}
-
 function inspectSummary(object) {
   const relationEntries = Object.entries(object.rels || {});
   const codeCount = Object.keys(object.codes || {}).length;
@@ -64,38 +52,13 @@ function inspectSummary(object) {
   ].join("\n") + "\n";
 }
 
-try {
-  const args = argv.slice(2);
-  if (args.includes("-h") || args.includes("--help")) {
-    usage(console.log);
-    exit(0);
-  }
-
-  let mode = "summary";
-  let inputPath = null;
-  for (const arg of args) {
-    if (arg === "--kir") {
-      mode = "kir";
-    } else if (arg === "--summary") {
-      mode = "summary";
-    } else if (arg.startsWith("-")) {
-      throw new Error(`Unknown option: ${arg}`);
-    } else if (inputPath == null) {
-      inputPath = arg;
-    } else {
-      throw new Error(`Unexpected argument: ${arg}`);
-    }
-  }
-
-  const buffer = inputPath == null ? await readStdinBytes() : fs.readFileSync(inputPath);
-  const object = decodeObject(buffer);
-  if (mode === "kir") {
+await runCommand(helpText, async (args) => {
+  const { rest: [inputPath] } = splitOptions(args, { "--kir": null, "--summary": null }, { strict: true, maxRest: 1 });
+  const mode = args.findLast((arg) => arg.startsWith("-"));
+  const object = decodeObject(await readInput(inputPath));
+  if (mode === "--kir") {
     stdout.write(JSON.stringify(objectToKIRP(object), null, 2) + "\n");
   } else {
     stdout.write(inspectSummary(object));
   }
-} catch (error) {
-  console.error(error.message || String(error));
-  usage();
-  exit(1);
-}
+}, { stack: false, helpOnError: true });

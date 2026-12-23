@@ -14,14 +14,10 @@ function cleanPath(p) {
   const ktvmWasmIdx = s.lastIndexOf("ktvm/wasm/");
   if (ktvmWasmIdx !== -1) return s.slice(ktvmWasmIdx);
   if (s.endsWith("runtime.wat")) return "backends/wasm/runtime.wat";
-  const libIdx = s.lastIndexOf("lib/");
-  if (libIdx !== -1) return s.slice(libIdx);
-  const exIdx = s.lastIndexOf("Examples/");
-  if (exIdx !== -1) return s.slice(exIdx);
-  const wasmIdx = s.lastIndexOf("backends/wasm/");
-  if (wasmIdx !== -1) return s.slice(wasmIdx);
-  const codecsIdx = s.lastIndexOf("codecs/");
-  if (codecsIdx !== -1) return s.slice(codecsIdx);
+  for (const folder of ["lib/", "Examples/", "backends/wasm/", "codecs/"]) {
+    const start = s.lastIndexOf(folder);
+    if (start !== -1) return s.slice(start);
+  }
   if (s.endsWith("/core.k") || s === "core.k") return "core.k";
   if (s.startsWith("./")) s = s.slice(2);
   while (s.startsWith("/")) s = s.slice(1);
@@ -29,35 +25,20 @@ function cleanPath(p) {
 }
 
 export function setVfsFile(path, content) {
-  const cleaned = cleanPath(path);
-  vfs.set(cleaned, content);
+  vfs.set(cleanPath(path), content);
 }
 
 export function getVfsFile(path) {
   const cleaned = cleanPath(path);
-  if (vfs.has(cleaned)) return vfs.get(cleaned);
-  if (cleaned.startsWith("lib/")) {
-    const stripped = cleaned.slice("lib/".length);
-    if (vfs.has(stripped)) return vfs.get(stripped);
-  } else if (!cleaned.startsWith("Examples/")) {
-    const withLib = `lib/${cleaned}`;
-    if (vfs.has(withLib)) return vfs.get(withLib);
+  const candidates = [cleaned];
+  for (const folder of ["lib/", "Examples/", "codecs/"]) {
+    if (cleaned.startsWith(folder)) {
+      candidates.push(cleaned.slice(folder.length));
+    } else if (folder !== "lib/" || !cleaned.startsWith("Examples/")) {
+      candidates.push(folder + cleaned);
+    }
   }
-  if (cleaned.startsWith("Examples/")) {
-    const stripped = cleaned.slice("Examples/".length);
-    if (vfs.has(stripped)) return vfs.get(stripped);
-  } else if (!cleaned.startsWith("lib/")) {
-    const withEx = `Examples/${cleaned}`;
-    if (vfs.has(withEx)) return vfs.get(withEx);
-  }
-  if (cleaned.startsWith("codecs/")) {
-    const stripped = cleaned.slice("codecs/".length);
-    if (vfs.has(stripped)) return vfs.get(stripped);
-  } else {
-    const withCodecs = `codecs/${cleaned}`;
-    if (vfs.has(withCodecs)) return vfs.get(withCodecs);
-  }
-  return undefined;
+  return vfs.get(candidates.find((name) => vfs.has(name)));
 }
 
 const CURATED_VFS_FILES = [
@@ -99,18 +80,13 @@ export function readFileSync(filePath, options) {
   }
   const encoding = typeof options === "string" ? options : options?.encoding;
   if (encoding === "utf8" || encoding === "utf-8") {
-    if (typeof data === "string") return data;
-    return new TextDecoder().decode(data);
-  }
-  if (typeof data === "string") {
-    return Buffer.from(data, "utf8");
+    return typeof data === "string" ? data : new TextDecoder().decode(data);
   }
   return Buffer.from(data);
 }
 
 export function writeFileSync(filePath, data) {
-  const cleaned = cleanPath(filePath);
-  vfs.set(cleaned, data);
+  setVfsFile(filePath, data);
 }
 
 export function existsSync(filePath) {
@@ -128,25 +104,11 @@ export function readdirSync(dirPath, options = {}) {
       if (name) results.add(name);
     }
   }
-  const withFileTypes = options?.withFileTypes ?? false;
-  if (withFileTypes) {
-    return Array.from(results).map(name => {
-      const subPrefix = prefix + name + "/";
-      let isDir = false;
-      for (const k of vfs.keys()) {
-        if (k.startsWith(subPrefix)) {
-          isDir = true;
-          break;
-        }
-      }
-      return {
-        name,
-        isDirectory: () => isDir,
-        isFile: () => !isDir
-      };
-    });
-  }
-  return Array.from(results);
+  if (!options?.withFileTypes) return Array.from(results);
+  return Array.from(results, (name) => {
+    const isDir = [...vfs.keys()].some((key) => key.startsWith(`${prefix}${name}/`));
+    return { name, isDirectory: () => isDir, isFile: () => !isDir };
+  });
 }
 
 export function realpathSync(p) {

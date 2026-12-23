@@ -1,78 +1,72 @@
 import codes from "./codes.mjs";
 import { getIntrinsic } from "./intrinsics.mjs";
+import { childExps, lineRange, mapFields } from "./expressions.mjs";
 
 const unitCode = codes.unitCode;
 
+// A new open product or union node that has only the edge label -> target.
+function addEdgeNode(graph, pattern, label, target) {
+  return graph.addNewNode({ pattern, fields: [label] }, { [label]: [target] });
+}
+
 export function augment(rel, rootDef, rels, representatives) {
+  const graph = rootDef.typePatternGraph;
   try {
+    childExps(rel).forEach((exp) => augment(exp, rootDef, rels, representatives));
     switch (rel.op) {
       case "product":
-        rel["product"].forEach(({label, exp}) => {
-          augment(exp, rootDef, rels, representatives)
-        });
-        augmentProduct(rel,rootDef);
+        augmentProduct(rel, graph);
         break;
       case "union":
-        rel["union"].forEach((exp) => {
-          augment(exp,rootDef, rels, representatives);
-        });
-        augmentUnion(rel,rootDef);
+        augmentUnion(rel, graph);
         break;
       case "comp":
-        rel["comp"].forEach((exp) => {
-          augment(exp,rootDef, rels, representatives);
-        });
-        augmentComp(rel,rootDef);
+        augmentComp(rel, graph);
         break;
-      case "code":
+      case "code": {
         rel["code"] = representatives[rel.code] || rel.code;
-        rel.patterns = [];
-        rel.patterns[0] = rootDef.typePatternGraph.getTypeId(rel["code"]);
-        rel.patterns[1] = rel.patterns[0]; 
+        const type = graph.getTypeId(rel["code"]);
+        rel.patterns = [type, type];
         break;
+      }
       case "ref":
-          augmentRef(rel, rootDef, rels);
-          break;
-        //----------------
-      case "identity":
-        rel.patterns = [];
-        rel.patterns[0] = rel.patterns[1] = rootDef.typePatternGraph.addNewNode();
+        augmentRef(rel, rootDef, rels);
         break;
+      case "identity": {
+        const node = graph.addNewNode();
+        rel.patterns = [node, node];
+        break;
+      }
       case "dot":
-        rel.patterns = [];
-        rel.patterns[1] = rootDef.typePatternGraph.addNewNode();
-        rel.patterns[0] = rootDef.typePatternGraph.addNewNode({pattern: '{...}', fields: [rel.dot]}, { [rel.dot]: [rel.patterns[1]] }); 
+      case "div": {
+        const output = graph.addNewNode();
+        const pattern = rel.op === "dot" ? '{...}' : '<...>';
+        rel.patterns = [addEdgeNode(graph, pattern, rel[rel.op], output), output];
         break;
-      case "div":
-        rel.patterns = [];
-        rel.patterns[1] = rootDef.typePatternGraph.addNewNode();
-        rel.patterns[0] = rootDef.typePatternGraph.addNewNode({pattern: '<...>', fields: [rel.div]}, { [rel.div]: [rel.patterns[1]] }); 
-        //console.log(`AUGMENTED DIV: patterns=${JSON.stringify(rel.patterns.map(x => rootDef.typePatternGraph.get_pattern(x)))}`);
+      }
+      case "vid": {
+        const input = graph.addNewNode();
+        rel.patterns = [input, addEdgeNode(graph, '<...>', rel.vid, input)];
         break;
-      case "vid":
-        rel.patterns = [];
-        rel.patterns[0] = rootDef.typePatternGraph.addNewNode();
-        rel.patterns[1] = rootDef.typePatternGraph.addNewNode({pattern: '<...>', fields: [rel.vid]}, { [rel.vid]: [rel.patterns[0]] }); 
+      }
+      case "filter": {
+        const node = filterToPattern(rel.filter, rootDef, representatives);
+        rel.patterns = [node, node];
         break;
-      case "filter":
-        rel.patterns = [];
-        rel.patterns[1] = rel.patterns[0] = filterToPattern(rel.filter, rootDef, representatives);
-        break;
+      }
       default:
         console.error("NOT EXPECTED OP for augmentation:", JSON.stringify(rel, null, 2));
         break;
     }
   } catch (e) {
-    e.message = `Type Error in '${rel.op}' (lines ${rel.start?.line}:${rel.start?.column}...${rel.end?.line}:${rel.end?.column})\n - ${e.message}`;
+    e.message = `Type Error in '${rel.op}' (${lineRange(rel)})\n - ${e.message}`;
     throw e;
   }   
 }
 
 function filterToPattern(filter, rootDef, representatives) {
   const context = rootDef.patternVars;
-  const getFields = () => Object.fromEntries(Object.entries(filter.fields || {}).map(([label, child]) => [
-    label, [filterToPattern(child, rootDef, representatives)]
-  ]));
+  const getFields = () => mapFields(filter.fields, (child) => [filterToPattern(child, rootDef, representatives)]);
   if (filter.name && ! (filter.name in context)) {
     context[filter.name] = rootDef.typePatternGraph.addNewNode();
   }
@@ -85,15 +79,13 @@ function filterToPattern(filter, rootDef, representatives) {
       newPatternId = rootDef.typePatternGraph.getTypeId(representatives[filter.code] || filter.code);
       break;
     case "union":
+    case "product": {
+      const [open, close] = filter.type === "union" ? "<>" : "{}";
       newPatternId = rootDef.typePatternGraph.addNewNode(
-        {pattern: filter.open ? '<...>' : '<>', fields: Object.keys(filter.fields || {})},
+        {pattern: filter.open ? `${open}...${close}` : open + close, fields: Object.keys(filter.fields || {})},
         getFields());
       break;
-    case "product": 
-      newPatternId = rootDef.typePatternGraph.addNewNode(
-        {pattern: filter.open ? '{...}' : '{}', fields: Object.keys(filter.fields || {})},
-        getFields());
-      break;
+    }
     default:
       if (!filter.open || Object.keys(filter.fields || {}).length !== 0) {
         throw new Error("Unknown-kind filters must be exactly '(...)'. Use '{}'/'<>' for closed product/union or '{...}'/'<...>' for open product/union.");
@@ -106,62 +98,37 @@ function filterToPattern(filter, rootDef, representatives) {
   return newPatternId;
 }
 
-function augmentProduct(rel,rootDef) {
-  rel.patterns = [];
-  if (rel.product.length == 0) {
-      rel.patterns[0] = rootDef.typePatternGraph.addNewNode();
-      rel.patterns[1] = rootDef.typePatternGraph.getTypeId(unitCode);
-  } else {
-      // product constructor %old_i { %exp0_i exp0 %exp0_o field0, ... %expk_i expk %expk_o fieldk } %old_o
-    rel.patterns[0] = rootDef.typePatternGraph.addNewNode();
-    rootDef.typePatternGraph.unify(
-      "product:input",
-      rel.patterns[0], 
-      ...rel.product.map(({exp}) => exp.patterns[0]));
-    
-    rel.patterns[1] = rootDef.typePatternGraph.addNewNode(
+function augmentProduct(rel, graph) {
+  // product constructor %old_i { %exp0_i exp0 %exp0_o field0, ... %expk_i expk %expk_o fieldk } %old_o
+  const input = graph.addNewNode();
+  graph.unify("product:input", input, ...rel.product.map(({exp}) => exp.patterns[0]));
+  const output = rel.product.length == 0
+    ? graph.getTypeId(unitCode)
+    : graph.addNewNode(
       {pattern: '{}', fields: rel.product.map(({label}) => label)},
-      Object.fromEntries(rel.product.map(({label, exp}) => [label, [rootDef.typePatternGraph.find(exp.patterns[1])]]))
+      Object.fromEntries(rel.product.map(({label, exp}) => [label, [graph.find(exp.patterns[1])]]))
     );
-  };
+  rel.patterns = [input, output];
 }
 
-function augmentUnion(rel,rootDef) {
-  rel.patterns = [];
-  if (rel.union.length == 0) {
-    rel.patterns[0] = rootDef.typePatternGraph.addNewNode();
-    rel.patterns[1] = rootDef.typePatternGraph.addNewNode(); 
-  } else {
-    rel.patterns[0] = rootDef.typePatternGraph.addNewNode();
-    rootDef.typePatternGraph.unify(
-      "union:input",
-      rel.patterns[0],
-      ...rel.union.map(exp => exp.patterns[0]));
-    
-    rel.patterns[1] = rootDef.typePatternGraph.addNewNode();
-    rootDef.typePatternGraph.unify(
-      "union:output",
-      rel.patterns[1],
-      ...rel.union.map(exp => exp.patterns[1]));
-  }
+function augmentUnion(rel, graph) {
+  const input = graph.addNewNode();
+  graph.unify("union:input", input, ...rel.union.map(exp => exp.patterns[0]));
+  const output = graph.addNewNode();
+  graph.unify("union:output", output, ...rel.union.map(exp => exp.patterns[1]));
+  rel.patterns = [input, output];
 }
 
-function augmentComp(rel,rootDef) {
+function augmentComp(rel, graph) {
   // console.log(`AUGMENTING COMP: ${JSON.stringify(rel.comp)}`);
-  rel.patterns = [];
   if (rel.comp.length == 0) { 
-    rel.patterns[0] = rel.patterns[1] = rootDef.typePatternGraph.addNewNode();
+    const node = graph.addNewNode();
+    rel.patterns = [node, node];
   } else {
     for (let i = 0; i < rel.comp.length - 1; i++) {
-      rootDef.typePatternGraph.unify(
-        "comp:chain",
-        rel.comp[i].patterns[1],
-        rel.comp[i+1].patterns[0]
-      );
+      graph.unify("comp:chain", rel.comp[i].patterns[1], rel.comp[i+1].patterns[0]);
     }
-
-    rel.patterns[0] = rel.comp[0].patterns[0];  
-    rel.patterns[1] = rel.comp[rel.comp.length - 1].patterns[1];
+    rel.patterns = [rel.comp[0].patterns[0], rel.comp.at(-1).patterns[1]];
   }
   // console.log(`AUGMENTED COMP: patterns=${JSON.stringify(rel.patterns.map(i => {
   //   const x = rootDef.typePatternGraph.find(i);
@@ -170,7 +137,6 @@ function augmentComp(rel,rootDef) {
 }
 
 function augmentRef(rel,rootDef,rels) { 
-  rel.patterns = [];
   if (rel.ref in rels) {
     rel.patterns = [rootDef.typePatternGraph.addNewNode(), rootDef.typePatternGraph.addNewNode()];
     rootDef.varRefs.push( {
@@ -187,7 +153,8 @@ function augmentRef(rel,rootDef,rels) {
     if (intrinsic.type !== "identity") {
       throw new Error(`No type rule found for intrinsic '${rel.ref}'`);
     }
-    rel.patterns[0] = rel.patterns[1] = rootDef.typePatternGraph.addNewNode();
+    const node = rootDef.typePatternGraph.addNewNode();
+    rel.patterns = [node, node];
     return;
   }
   throw new Error(`No definition found for '${rel.ref}'`);  

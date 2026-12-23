@@ -2,7 +2,7 @@
 
 import fs from "node:fs";
 import { argv, stdin, stdout } from "node:process";
-import { isMainEntrypoint } from "./runtime/cli-entry.mjs";
+import { exitOnClosedPipe, isMainEntrypoint, readAll, runCommand } from "./runtime/cli-entry.mjs";
 import { printValue } from "../valueIO.mjs";
 import { decodeWire } from "./runtime/prefix-codec.mjs";
 
@@ -28,26 +28,7 @@ function helpText() {
   ].join("\n");
 }
 
-function usage(stream = console.error) {
-  stream(helpText());
-}
-
-function readAll(stream) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    stream.on("data", (chunk) => chunks.push(chunk));
-    stream.on("end", () => resolve(Buffer.concat(chunks.map((c) => Buffer.isBuffer(c) ? c : Buffer.from(c)))));
-    stream.on("error", reject);
-  });
-}
-
-async function main() {
-  const args = argv.slice(2);
-  if (args.includes("-h") || args.includes("--help")) {
-    usage(console.log);
-    return;
-  }
-
+async function main(args) {
   let debug = false;
   let trusted = false;
   let fileArg = null;
@@ -60,17 +41,14 @@ async function main() {
     } else if (fileArg == null && !arg.startsWith("-")) {
       fileArg = arg;
     } else {
-      usage();
+      console.error(helpText());
       process.exit(1);
     }
   }
 
-  stdout.on("error", (err) => {
-    if (err.code === "EPIPE") process.exit(0);
-  });
+  exitOnClosedPipe();
 
-  const input = fileArg ? fs.createReadStream(fileArg) : stdin;
-  const buffer = await readAll(input);
+  const buffer = await readAll(fileArg ? fs.createReadStream(fileArg) : stdin);
   const { pattern, value } = decodeWire(buffer, { trusted });
 
   if (debug) {
@@ -82,8 +60,5 @@ async function main() {
 }
 
 if (isMainEntrypoint(import.meta.url, argv[1])) {
-  main().catch((error) => {
-    console.error(error.stack || error.message || String(error));
-    process.exit(1);
-  });
+  runCommand(helpText, main);
 }
