@@ -5,24 +5,20 @@ import {
   annotate,
   decodeWire,
   encodeToWire,
-  exportPatternGraph,
   isProduct,
   isVariant,
   lowerToKVM,
   NODE_KIND,
-  patternToPropertyList,
   propertyListToPattern,
+  relationPatternPropertyList,
   Value,
   specializeKVM,
   specializeObjectRelations
 } from "@fraczak/k/backend-api.mjs";
+import { isClosedPlist } from "@fraczak/k/codecs/runtime/pattern-json.mjs";
 import { makeWireValidator } from "@fraczak/k/codecs/runtime/prefix-codec.mjs";
 import { intersectPropertyListPatterns } from "@fraczak/k/codecs/runtime/codec.mjs";
 import { adaptPolymorphicInput, restorePolymorphicOutput } from "@fraczak/k/codecs/runtime/polymorphic-wire.mjs";
-import { propertyListToFilter } from "@fraczak/k/codecs/runtime/show-value.mjs";
-import { parse } from "@fraczak/k/index.mjs";
-import { compileTypes } from "@fraczak/k/compiler.mjs";
-import codes from "@fraczak/k/codes.mjs";
 import { cloneSubpattern, withPattern } from "@fraczak/k/Value.mjs";
 import { lowerToWasm, getTagEntries, resetTagIds } from "./kvm2wasm.mjs";
 import { assembleWat } from "./assemble.mjs";
@@ -63,164 +59,6 @@ function checkWasmOom(exports) {
 
 const cleanName = (name) => "rel_" + name.replace(/[^a-zA-Z0-9_]/g, "_");
 
-async function compileWat(watText) {
-  return Buffer.from(await assembleWat("k_wasm.wat", watText, { debugNames: true }));
-}
-
-function scanCalls(insts, compiled, queue) {
-  for (const inst of insts) {
-    if (inst.op === "call" && !compiled.has(inst.func) && !queue.includes(inst.func)) {
-      queue.push(inst.func);
-    }
-    if (inst.branches) {
-      for (const branch of inst.branches) {
-        scanCalls(branch.body, compiled, queue);
-      }
-    }
-  }
-}
-
-function injectLibraries(rels, libraries = []) {
-  for (const lib of libraries) {
-    const libRels = lib.rels || lib.defs?.rels || {};
-    for (const [name, rel] of Object.entries(libRels)) {
-      if (!(name in rels)) {
-        rels[name] = { ...rel, _library: true };
-      }
-    }
-  }
-}
-
-function cloneForRetyping(value) {
-  if (Array.isArray(value)) return value.map(cloneForRetyping);
-  if (!value || typeof value !== "object") return value;
-
-  const clone = {};
-  for (const [key, child] of Object.entries(value)) {
-    if (key === "patterns") continue;
-    clone[key] = cloneForRetyping(child);
-  }
-  return clone;
-}
-
-function composeInputFilter(filterExp, exp) {
-  return {
-    op: "comp",
-    comp: [filterExp, exp],
-    ...(filterExp.start ? { start: filterExp.start } : exp.start ? { start: exp.start } : {}),
-    ...(exp.end ? { end: exp.end } : filterExp.end ? { end: filterExp.end } : {})
-  };
-}
-
-function compileParsedDefs(parsed, mainExp, options = {}) {
-  const representatives = codes.register(parsed.defs.codes || {});
-  const rels = Object.fromEntries(
-    Object.entries(parsed.defs.rels || {}).map(([name, rel]) => [
-      name,
-      { ...cloneForRetyping(rel), def: cloneForRetyping(rel.def) }
-    ])
-  );
-  rels.__main__ = { def: mainExp };
-  injectLibraries(rels, options.libraries);
-
-  const { relAlias, compileStats } = compileTypes(representatives, rels, options);
-  return {
-    rels,
-    representatives,
-    relAlias,
-    compileStats,
-    sourceDefs: parsed.defs
-  };
-}
-
-function compileObjectDefs(object, mainRelName, mainExp = null, options = {}) {
-  const representatives = codes.register(object.codes || {});
-  const rels = Object.fromEntries(
-    Object.entries(object.rels || {}).map(([name, rel]) => {
-      if (name === mainRelName) {
-        return [name, { def: cloneForRetyping(mainExp ? mainExp : rel.def) }];
-      }
-      if (rel.typePatternGraph) {
-        return [name, { ...rel, _library: true }];
-      }
-      return [name, { def: cloneForRetyping(rel.def) }];
-    })
-  );
-  injectLibraries(rels, options.libraries);
-
-  const { relAlias, compileStats } = compileTypes(representatives, rels, options);
-  return {
-    rels,
-    representatives,
-    relAlias,
-    compileStats: {
-      ...object.compileStats,
-      ...compileStats,
-      sccs: [
-        ...(object.compileStats?.sccs || []),
-        ...(compileStats?.sccs || [])
-      ]
-    }
-  };
-}
-
-function collectFilterNames(filter, names) {
-  if (!filter || typeof filter !== "object") return;
-  if (filter.name) names.add(filter.name);
-  if (filter.fields) {
-    for (const f of Object.values(filter.fields)) collectFilterNames(f, names);
-  }
-}
-
-function collectFilterVarNames(node, names = new Set()) {
-  if (!node || typeof node !== "object") return names;
-  if (node.op === "filter" && node.filter) {
-    collectFilterNames(node.filter, names);
-  }
-  for (const val of Object.values(node)) {
-    if (Array.isArray(val)) {
-      for (const item of val) collectFilterVarNames(item, names);
-    } else if (typeof val === "object") {
-      collectFilterVarNames(val, names);
-    }
-  }
-  return names;
-}
-
-function freshFilterVarPrefix(node) {
-  const names = collectFilterVarNames(node);
-  let prefix = "__in_";
-  let count = 0;
-  while (Array.from(names).some((name) => name.startsWith(prefix))) {
-    prefix = `__in_${count++}_`;
-  }
-  return prefix;
-}
-
-function annotateSourceWithInputFilter(source, inputPattern, valuePattern, options = {}) {
-  const intersection = intersectInputEnvelope(inputPattern, valuePattern);
-  const parsed = parse(source);
-  const prefix = freshFilterVarPrefix(parsed.exp);
-  const filter = propertyListToFilter(intersection, prefix);
-  const filterExp = parse(`?${filter}`).exp;
-  return compileParsedDefs(
-    parsed,
-    composeInputFilter(filterExp, cloneForRetyping(parsed.exp)),
-    options
-  );
-}
-
-function annotateObjectWithInputFilter(object, mainRelName, inputPattern, valuePattern, options = {}) {
-  const intersection = intersectInputEnvelope(inputPattern, valuePattern);
-  const mainRel = object.rels?.[mainRelName];
-  if (!mainRel) throw new Error(`No main relation (${mainRelName}) defined in object`);
-  const prefix = freshFilterVarPrefix(mainRel.def);
-  const filter = propertyListToFilter(intersection, prefix);
-  const filterExp = parse(`?${filter}`).exp;
-  const mainExp = composeInputFilter(filterExp, cloneForRetyping(mainRel.def));
-  return compileObjectDefs(object, mainRelName, mainExp, options);
-}
-
 function cleanFunctionNameMap(names) {
   const used = new Set();
   const nameMap = new Map();
@@ -237,112 +75,63 @@ function cleanFunctionNameMap(names) {
   return nameMap;
 }
 
-function cleanCallNames(insts, nameMap = null) {
-  for (const inst of insts) {
-    if (inst.op === "call") {
-      inst.func = nameMap?.get(inst.func) || cleanName(inst.func);
-    }
-    if (inst.branches) {
-      for (const branch of inst.branches) {
-        cleanCallNames(branch.body, nameMap);
-      }
-    }
-  }
-}
-
-function cloneKVMInstructions(insts) {
+// A copy of `insts` that calls functions by the names they have in the module.
+function renameCalls(insts, nameMap) {
   return insts.map((inst) => ({
     ...inst,
-    ...(inst.branches
-      ? {
-          branches: inst.branches.map((branch) => ({
-            label: branch.label,
-            body: cloneKVMInstructions(branch.body)
-          }))
-        }
-      : {})
+    ...(inst.op === "call" && { func: nameMap.get(inst.func) || cleanName(inst.func) }),
+    ...(inst.branches && {
+      branches: inst.branches.map(({ label, body }) => ({ label, body: renameCalls(body, nameMap) }))
+    })
   }));
 }
 
-function cloneKVMFunction(kvmFunc) {
-  return {
-    ...kvmFunc,
-    body: cloneKVMInstructions(kvmFunc.body)
-  };
+function collectCalls(insts, reached) {
+  for (const inst of insts) {
+    if (inst.op === "call") reached.add(inst.func);
+    for (const branch of inst.branches || []) collectCalls(branch.body, reached);
+  }
+}
+
+// Compiles `entry` and all it calls, in order of first use. `load` gives the kVM function of a name.
+function compileFunctions(entry, nameMap, load, options) {
+  const reached = new Set([entry]);
+  const wats = [];
+  for (const name of reached) {
+    const kvmFunc = load(name);
+    collectCalls(kvmFunc.body, reached);
+    const cleanFunc = { ...kvmFunc, name: nameMap.get(name), body: renameCalls(kvmFunc.body, nameMap) };
+    wats.push(lowerToWasm(cleanFunc, cleanFunc.name, options));
+  }
+  return { wat: wats.join("\n\n"), relationNames: [...reached], entryName: nameMap.get(entry) };
 }
 
 function compileModule(mainRelName, defs) {
-  const compiled = new Set();
-  const queue = [mainRelName];
-  const wats = [];
-  const nameMap = cleanFunctionNameMap(Object.keys(defs.rels));
   let entryBody;
-
-  while (queue.length > 0) {
-    const name = queue.shift();
-    if (compiled.has(name)) continue;
-    compiled.add(name);
-
+  const compiled = compileFunctions(mainRelName, cleanFunctionNameMap(Object.keys(defs.rels)), (name) => {
     const relDef = defs.rels[name];
     if (!relDef) {
       throw new Error(`Relation ${name} not found`);
     }
-
     const kvmFunc = lowerToKVM(relDef, name);
     if (name === mainRelName) entryBody = kvmFunc.body;
-    kvmFunc.typePatternGraph = relDef.typePatternGraph;
-    scanCalls(kvmFunc.body, compiled, queue);
-
-    kvmFunc.name = nameMap.get(name) || cleanName(name);
-    cleanCallNames(kvmFunc.body, nameMap);
-    const wasmText = lowerToWasm(kvmFunc, kvmFunc.name);
-    wats.push(wasmText);
-  }
-
-  return {
-    wat: wats.join("\n\n"),
-    relationNames: [...compiled],
-    entryBody,
-    entryName: nameMap.get(mainRelName) || cleanName(mainRelName)
-  };
+    return { ...kvmFunc, typePatternGraph: relDef.typePatternGraph };
+  });
+  return { ...compiled, entryBody };
 }
 
 function compileKVMModule(mainRelName, kvmProgram) {
-  const compiled = new Set();
-  const queue = [mainRelName];
-  const wats = [];
   const nameMap = cleanFunctionNameMap(Object.keys(kvmProgram));
   const cleanKVMProgram = Object.fromEntries(
     Object.entries(kvmProgram).map(([name, kvmFunc]) => [nameMap.get(name), kvmFunc])
   );
-
-  while (queue.length > 0) {
-    const name = queue.shift();
-    if (compiled.has(name)) continue;
-    compiled.add(name);
-
-    const originalFunc = kvmProgram[name];
-    if (!originalFunc || !Array.isArray(originalFunc.body)) {
+  return compileFunctions(mainRelName, nameMap, (name) => {
+    const kvmFunc = kvmProgram[name];
+    if (!Array.isArray(kvmFunc?.body)) {
       throw new Error(`kVM function ${name} not found`);
     }
-
-    scanCalls(originalFunc.body, compiled, queue);
-
-    const kvmFunc = cloneKVMFunction(originalFunc);
-    kvmFunc.name = nameMap.get(name);
-    cleanCallNames(kvmFunc.body, nameMap);
-    wats.push(lowerToWasm(kvmFunc, kvmFunc.name, { kvmProgram: cleanKVMProgram }));
-  }
-
-  return {
-    wat: wats.join("\n\n"),
-    entryName: nameMap.get(mainRelName)
-  };
-}
-
-function getPatternPropertyList(graph, patternId) {
-  const nodeId = graph.find(patternId);
-  return patternToPropertyList(exportPatternGraph(graph, nodeId));
+    return kvmFunc;
+  }, { kvmProgram: cleanKVMProgram });
 }
 
 function validateMetadata(metadata) {
@@ -371,14 +160,8 @@ function metadataFromModule(module) {
   return validateMetadata(JSON.parse(Buffer.from(sections[0]).toString("utf8")));
 }
 
-function isMonomorphicPattern(pattern) {
-  return Array.isArray(pattern) &&
-    pattern.length > 0 &&
-    pattern.every(([kind]) => kind === "closed-product" || kind === "closed-union");
-}
-
 function sameClosedPattern(inputPattern, outputPattern) {
-  return isMonomorphicPattern(inputPattern) &&
+  return isClosedPlist(inputPattern) &&
     JSON.stringify(inputPattern) === JSON.stringify(outputPattern);
 }
 
@@ -399,8 +182,8 @@ function isWireIdentity(body, inputPattern, outputPattern) {
 }
 
 function classifyTyping(inputPattern, outputPattern, status = "unknown", mode = "generic") {
-  const input = isMonomorphicPattern(inputPattern) ? "monomorphic" : "polymorphic";
-  const output = isMonomorphicPattern(outputPattern) ? "monomorphic" : "polymorphic";
+  const input = isClosedPlist(inputPattern) ? "monomorphic" : "polymorphic";
+  const output = isClosedPlist(outputPattern) ? "monomorphic" : "polymorphic";
   return {
     status,
     mode,
@@ -451,47 +234,41 @@ function intersectInputEnvelope(inputPattern, valuePattern) {
   }
 }
 
-function validateInputEnvelope(inputPattern, valuePattern) {
-  intersectInputEnvelope(inputPattern, valuePattern);
+async function assembleArtifact(moduleWat, { entry, relation, body, inputPattern, outputPattern, status, typingMode }) {
+  const fullWat = runtimeWat.trim().slice(0, -1) + "\n" + moduleWat + "\n)";
+  const metadata = {
+    format: ARTIFACT_FORMAT,
+    version: ARTIFACT_VERSION,
+    abi: "arena-v1",
+    entry,
+    relation,
+    inputPattern,
+    outputPattern,
+    ...(isWireIdentity(body, inputPattern, outputPattern) && { wireIdentity: true }),
+    typing: classifyTyping(inputPattern, outputPattern, status, typingMode),
+    tags: getTagEntries()
+  };
+  const wasm = await assembleWat("k_wasm.wat", fullWat, { debugNames: true });
+  return appendCustomSection(wasm, METADATA_SECTION, JSON.stringify(metadata));
 }
 
-async function compileWasmArtifactFromDefs(
-  defs,
-  mainRelName = "__main__",
-  { typingMode = "generic" } = {}
-) {
+async function compileWasmArtifactFromDefs(defs, mainRelName, typingMode) {
   resetTagIds();
   const mainRel = defs.rels[mainRelName];
   if (!mainRel) {
     throw new Error(`No main relation (${mainRelName}) defined in script`);
   }
 
-  const { wat: moduleWatBody, relationNames, entryName, entryBody } = compileModule(
-    mainRelName,
-    defs
-  );
+  const { wat, relationNames, entryName, entryBody } = compileModule(mainRelName, defs);
   assertRelationsConverged(defs, relationNames);
-  const fullWat = runtimeWat.trim().slice(0, -1) + "\n" + moduleWatBody + "\n)";
-  const graph = mainRel.typePatternGraph;
-  const inputPattern = getPatternPropertyList(graph, mainRel.def.patterns[0]);
-  const outputPattern = getPatternPropertyList(graph, mainRel.def.patterns[1]);
-  const metadata = {
-    format: ARTIFACT_FORMAT,
-    version: ARTIFACT_VERSION,
-    abi: "arena-v1",
-    entry: entryName || cleanName(mainRelName),
-    inputPattern,
-    outputPattern,
-    ...(isWireIdentity(entryBody, inputPattern, outputPattern) && { wireIdentity: true }),
-    typing: classifyTyping(
-      inputPattern,
-      outputPattern,
-      relTypeStatus(defs, mainRelName),
-      typingMode
-    ),
-    tags: getTagEntries()
-  };
-  return appendCustomSection(await compileWat(fullWat), METADATA_SECTION, JSON.stringify(metadata));
+  return assembleArtifact(wat, {
+    entry: entryName,
+    body: entryBody,
+    inputPattern: relationPatternPropertyList(mainRel, 0),
+    outputPattern: relationPatternPropertyList(mainRel, 1),
+    status: relTypeStatus(defs, mainRelName),
+    typingMode
+  });
 }
 
 function normalizeKVMInput(kvmInput, { entry = "__main__", typingMode = "generic", inputEnvelopePattern = null } = {}) {
@@ -524,10 +301,7 @@ function normalizeKVMInput(kvmInput, { entry = "__main__", typingMode = "generic
 
 async function compileWasmArtifactFromKVM(kvmInput, options = {}) {
   resetTagIds();
-  const normalized = normalizeKVMInput(kvmInput, options);
-  const { program: kvmProgram, relation } = normalized;
-  const entry = normalized.entry;
-  const typingMode = normalized.typingMode;
+  const { program: kvmProgram, entry, relation, typingMode } = normalizeKVMInput(kvmInput, options);
 
   if (!kvmProgram || typeof kvmProgram !== "object" || Array.isArray(kvmProgram)) {
     throw new Error("Expected .kvm input to contain a JSON object of kVM functions");
@@ -541,32 +315,36 @@ async function compileWasmArtifactFromKVM(kvmInput, options = {}) {
     throw new Error(`kVM entry function (${entry}) is missing input/output patterns`);
   }
 
-  const moduleWat = compileKVMModule(entry, kvmProgram);
-  const moduleWatBody = moduleWat.wat;
-  const fullWat = runtimeWat.trim().slice(0, -1) + "\n" + moduleWatBody + "\n)";
-  const metadata = {
-    format: ARTIFACT_FORMAT,
-    version: ARTIFACT_VERSION,
-    abi: "arena-v1",
-    entry: moduleWat.entryName,
+  const { wat, entryName } = compileKVMModule(entry, kvmProgram);
+  return assembleArtifact(wat, {
+    entry: entryName,
     relation,
+    body: mainFunc.body,
     inputPattern: mainFunc.inputPattern,
     outputPattern: mainFunc.outputPattern,
-    ...(isWireIdentity(mainFunc.body, mainFunc.inputPattern, mainFunc.outputPattern) && { wireIdentity: true }),
-    typing: classifyTyping(
-      mainFunc.inputPattern,
-      mainFunc.outputPattern,
-      mainFunc.isConverged ? "converged" : "unknown",
-      typingMode
-    ),
-    tags: getTagEntries()
-  };
-  return appendCustomSection(await compileWat(fullWat), METADATA_SECTION, JSON.stringify(metadata));
+    status: mainFunc.isConverged ? "converged" : "unknown",
+    typingMode
+  });
 }
 
 export async function compilePolymorphicKVMWasm(object, relation) {
   const { kvm, plan } = compilePolymorphicKVM(object, relation);
   return linkPolymorphicWasm(await compileWasmArtifactFromKVM(kvm), plan);
+}
+
+// Compiles a relation of `object`, specialized for `inputPattern` when that is given and the relation is polymorphic.
+function compileForInput(object, mainRelName, inputPattern) {
+  if (inputPattern) {
+    const mainRel = object.rels[mainRelName];
+    if (!mainRel) {
+      throw new Error(`No main relation (${mainRelName}) defined in object`);
+    }
+    if (![0, 1].every((index) => isClosedPlist(relationPatternPropertyList(mainRel, index)))) {
+      const specialized = specializeObjectRelations(object, mainRelName, inputPattern);
+      return compileWasmArtifactFromDefs(specialized, mainRelName, "specialized");
+    }
+  }
+  return compileWasmArtifactFromDefs(object, mainRelName, "generic");
 }
 
 async function compileWasmArtifactFromObject(
@@ -581,42 +359,7 @@ async function compileWasmArtifactFromObject(
       "Cannot compile a .klib library to WebAssembly without a main relation"
     );
   }
-  const mainRelName = entry || object.main || "__main__";
-  let defs = { rels: object.rels, compileStats: object.compileStats };
-  let typingMode = "generic";
-
-  if (inputEnvelopePattern) {
-    const mainRel = object.rels[mainRelName];
-    if (!mainRel) {
-      throw new Error(`No main relation (${mainRelName}) defined in object`);
-    }
-    const inputPattern = getPatternPropertyList(
-      mainRel.typePatternGraph,
-      mainRel.def.patterns[0]
-    );
-    const outputPattern = getPatternPropertyList(
-      mainRel.typePatternGraph,
-      mainRel.def.patterns[1]
-    );
-    const typing = classifyTyping(inputPattern, outputPattern);
-    if (typing.program === "polymorphic") {
-      const specialized = specializeObjectRelations(
-        object,
-        mainRelName,
-        inputEnvelopePattern
-      );
-      defs = {
-        rels: specialized.rels,
-        relAlias: specialized.relAlias,
-        compileStats: specialized.compileStats
-      };
-      typingMode = "specialized";
-    }
-  }
-
-  return compileWasmArtifactFromDefs(defs, mainRelName, {
-    typingMode
-  });
+  return compileForInput(object, entry || object.main || "__main__", inputEnvelopePattern);
 }
 
 async function compileWasmArtifact(
@@ -629,50 +372,16 @@ async function compileWasmArtifact(
     inputEnvelopePattern = null
   } = {}
 ) {
-  const specs = use.length > 0 ? use : exports;
-  const options = {
+  const { rels, relAlias, compileStats } = annotate(source, {
     libraries,
-    useSpecs: specs,
+    useSpecs: use.length > 0 ? use : exports,
     ...(sourceName ? { source: sourceName } : {})
-  };
-  let defs = annotate(source, options);
-
-  let typingMode = "generic";
-  if (inputEnvelopePattern) {
-    const mainRel = defs.rels.__main__;
-    const inputPattern = getPatternPropertyList(
-      mainRel.typePatternGraph,
-      mainRel.def.patterns[0]
-    );
-    const outputPattern = getPatternPropertyList(
-      mainRel.typePatternGraph,
-      mainRel.def.patterns[1]
-    );
-    if (classifyTyping(inputPattern, outputPattern).program === "polymorphic") {
-      const obj = {
-        format: "k-object",
-        rels: defs.rels,
-        relAlias: defs.relAlias,
-        compileStats: defs.compileStats,
-        main: "__main__"
-      };
-      const specialized = specializeObjectRelations(
-        obj,
-        "__main__",
-        inputEnvelopePattern
-      );
-      defs = {
-        rels: specialized.rels,
-        relAlias: specialized.relAlias,
-        compileStats: specialized.compileStats
-      };
-      typingMode = "specialized";
-    }
-  }
-
-  return compileWasmArtifactFromDefs(defs, "__main__", {
-    typingMode
   });
+  return compileForInput(
+    { format: "k-object", main: "__main__", rels, relAlias, compileStats },
+    "__main__",
+    inputEnvelopePattern
+  );
 }
 
 function createTagRegistry(entries) {
@@ -840,46 +549,33 @@ function writeValueToArena(exports, value, pattern, patternNodeId, arenaValues, 
 
     const patternNode = frame.patternNodeId == null ? null : pattern.nodes[frame.patternNodeId];
     if (isProduct(frame.value)) {
+      const { product } = frame.value;
       const isAny = patternNode == null || patternNode.kind === NODE_KIND.ANY;
-      const isOpenProduct = patternNode?.kind === NODE_KIND.OPEN_PRODUCT;
       const isClosedProduct = patternNode?.kind === NODE_KIND.CLOSED_PRODUCT;
-      if (!isAny && !isOpenProduct && !isClosedProduct) {
+      if (!isAny && !isClosedProduct && patternNode.kind !== NODE_KIND.OPEN_PRODUCT) {
         throw new Error(`Cannot encode product value through input pattern node ${frame.patternNodeId}`);
       }
 
-      const fields = isAny
-        ? Object.keys(frame.value.product)
-            .sort()
-            .map((label) => ({ label, patternNodeId: frame.patternNodeId }))
-        : isOpenProduct
-        ? Object.keys(frame.value.product)
-            .sort()
-            .map((label) => {
-              const edge = patternNode.edges.find((e) => e.label === label);
-              return { label, patternNodeId: edge ? edge.target : null };
-            })
-        : patternNode.edges.map((edge) => ({ label: edge.label, patternNodeId: edge.target }));
-      const fieldLabels = new Set(fields.map(({ label }) => label));
+      const edges = isAny ? [] : patternNode.edges;
       if (isClosedProduct) {
-        for (const label of Object.keys(frame.value.product)) {
-          if (!fieldLabels.has(label)) {
+        const labels = new Set(edges.map(({ label }) => label));
+        for (const label of Object.keys(product)) {
+          if (!labels.has(label)) {
             throw new Error(`Product field '${label}' is not present in input pattern node ${frame.patternNodeId}`);
           }
         }
       }
-      if (isOpenProduct) {
-        for (const edge of patternNode.edges) {
-          if (!Object.hasOwn(frame.value.product, edge.label)) {
-            throw new Error(`Product field '${edge.label}' is required by input pattern node ${frame.patternNodeId}`);
-          }
-        }
-      } else {
-        for (const { label } of fields) {
-          if (!Object.hasOwn(frame.value.product, label)) {
-            throw new Error(`Product field '${label}' is required by input pattern node ${frame.patternNodeId}`);
-          }
+      for (const { label } of edges) {
+        if (!Object.hasOwn(product, label)) {
+          throw new Error(`Product field '${label}' is required by input pattern node ${frame.patternNodeId}`);
         }
       }
+      const fields = isClosedProduct
+        ? edges.map(({ label, target }) => ({ label, patternNodeId: target }))
+        : Object.keys(product).sort().map((label) => ({
+            label,
+            patternNodeId: isAny ? frame.patternNodeId : edges.find((edge) => edge.label === label)?.target ?? null
+          }));
 
       const childPtrs = new Array(fields.length);
       const ptr = wasmPtr(exports.alloc(8 + 8 * fields.length));
@@ -895,7 +591,7 @@ function writeValueToArena(exports, value, pattern, patternNodeId, arenaValues, 
       for (let i = fields.length - 1; i >= 0; i--) {
         const field = fields[i];
         stack.push({
-          value: frame.value.product[field.label],
+          value: product[field.label],
           patternNodeId: field.patternNodeId,
           assign(ptr) {
             childPtrs[i] = ptr;
@@ -907,9 +603,8 @@ function writeValueToArena(exports, value, pattern, patternNodeId, arenaValues, 
 
     if (isVariant(frame.value)) {
       const isAny = patternNode == null || patternNode.kind === NODE_KIND.ANY;
-      const isOpenUnion = patternNode?.kind === NODE_KIND.OPEN_UNION;
       const isClosedUnion = patternNode?.kind === NODE_KIND.CLOSED_UNION;
-      if (!isAny && !isOpenUnion && !isClosedUnion) {
+      if (!isAny && !isClosedUnion && patternNode.kind !== NODE_KIND.OPEN_UNION) {
         throw new Error(`Cannot encode variant value through input pattern node ${frame.patternNodeId}`);
       }
 
@@ -941,6 +636,19 @@ function writeValueToArena(exports, value, pattern, patternNodeId, arenaValues, 
   return result;
 }
 
+const WIRE_PHASES = ["decodeNs", "flatInNs", "evalNs", "flatOutNs", "encodeNs"];
+const VALUE_PHASES = ["validateNs", "flatInNs", "evalNs", "flatOutNs"];
+
+// The nanoseconds of each of the `phases` between successive `times`, and of all together.
+function traceOf(phases, times) {
+  const trace = {};
+  phases.forEach((phase, i) => {
+    trace[phase] = Number(times[i + 1] - times[i]);
+  });
+  trace.totalNs = Number(times.at(-1) - times[0]);
+  return trace;
+}
+
 async function instantiateWasmArtifact(wasmBuffer) {
   const module = wasmBuffer instanceof WebAssembly.Module ? wasmBuffer : await WebAssembly.compile(wasmBuffer);
   const metadata = metadataFromModule(module);
@@ -954,12 +662,42 @@ async function instantiateWasmArtifact(wasmBuffer) {
     sameClosedPattern(metadata.inputPattern, metadata.outputPattern)
     ? makeWireValidator(metadata.outputPattern)
     : null;
+  const now = () => process.hrtime.bigint();
+
+  function checkInputEnvelope(valuePattern) {
+    if (!isClosedPlist(metadata.inputPattern)) {
+      intersectInputEnvelope(metadata.inputPattern, valuePattern);
+    }
+  }
+
+  // Runs the entry on a value; undefined when the relation fails. `times` gets the end of each phase.
+  function runInArena(value, times) {
+    const mark = exports.arena_mark ? exports.arena_mark() : 0;
+    const arenaValues = new Map();
+    let result;
+    try {
+      const ptrIn = writeValueToArena(exports, value, inputPattern, 0, arenaValues, tags, metadata.inputPattern);
+      times.push(now());
+      result = exports[metadata.entry](ptrIn);
+    } catch (error) {
+      checkWasmOom(exports);
+      throw error;
+    }
+    let output;
+    if (result[1] === 1) {
+      times.push(now());
+      output = readArenaValue(exports, wasmPtr(result[0]), outputPattern, 0, metadata.outputPattern, arenaValues, tags);
+      times.push(now());
+    }
+    if (exports.arena_reset) exports.arena_reset(mark);
+    return output;
+  }
 
   function executeCarrier(inputBuffer, options = {}) {
     const trusted = Boolean(options?.trusted);
-    const t0 = process.hrtime.bigint();
+    const times = [now()];
     if (validateIdentityWire?.(inputBuffer, { trusted })) {
-      const validated = process.hrtime.bigint();
+      const validated = now();
       let outputWire;
       if (trusted && validateIdentityWire.exactTotalBits >= 0) {
         const totalBits = validateIdentityWire.exactTotalBits;
@@ -971,80 +709,32 @@ async function instantiateWasmArtifact(wasmBuffer) {
         outputWire = Buffer.from(inputBuffer);
       }
       if (!options.trace) return outputWire;
-      const done = process.hrtime.bigint();
-      return {
-        outputWire,
-        trace: {
-          decodeNs: Number(validated - t0),
-          flatInNs: 0,
-          evalNs: 0,
-          flatOutNs: 0,
-          encodeNs: Number(done - validated),
-          totalNs: Number(done - t0)
-        }
-      };
+      // The value never enters the arena.
+      times.push(validated, validated, validated, validated, now());
+      return { outputWire, trace: traceOf(WIRE_PHASES, times) };
     }
 
     const { pattern: valuePattern, value } = decodeWire(inputBuffer, { trusted });
-    if (!isMonomorphicPattern(metadata.inputPattern)) {
-      validateInputEnvelope(metadata.inputPattern, valuePattern);
-    }
-    const t1 = process.hrtime.bigint();
-    const mark = exports.arena_mark ? exports.arena_mark() : 0;
-    const arenaValues = new Map();
-    let ptrIn;
-    try {
-      ptrIn = writeValueToArena(exports, value, inputPattern, 0, arenaValues, tags, metadata.inputPattern);
-    } catch (error) {
-      checkWasmOom(exports);
-      throw error;
-    }
-    const t2 = process.hrtime.bigint();
-    let result;
-    try {
-      result = exports[metadata.entry](ptrIn);
-    } catch (error) {
-      checkWasmOom(exports);
-      throw error;
-    }
-    if (result[1] !== 1) {
-      if (exports.arena_reset) exports.arena_reset(mark);
-      throw new KVMWasmRelationFailure();
-    }
-    const t3 = process.hrtime.bigint();
-    const output = readArenaValue(exports, wasmPtr(result[0]), outputPattern, 0, metadata.outputPattern, arenaValues, tags);
-    const t4 = process.hrtime.bigint();
-    const outWire = encodeToWire(output, output.pattern);
-    const t5 = process.hrtime.bigint();
-    if (exports.arena_reset) exports.arena_reset(mark);
-
-    if (options.trace) {
-      return {
-        outputWire: outWire,
-        trace: {
-          decodeNs: Number(t1 - t0),
-          flatInNs: Number(t2 - t1),
-          evalNs: Number(t3 - t2),
-          flatOutNs: Number(t4 - t3),
-          encodeNs: Number(t5 - t4),
-          totalNs: Number(t5 - t0)
-        }
-      };
-    }
-    return outWire;
+    checkInputEnvelope(valuePattern);
+    times.push(now());
+    const output = runInArena(value, times);
+    if (output === undefined) throw new KVMWasmRelationFailure();
+    const outputWire = encodeToWire(output, output.pattern);
+    times.push(now());
+    return options.trace ? { outputWire, trace: traceOf(WIRE_PHASES, times) } : outputWire;
   }
 
   function execute(inputBuffer, options = {}) {
     if (!plan) return executeCarrier(inputBuffer, options);
-    const start = process.hrtime.bigint();
+    const start = now();
     const state = adaptPolymorphicInput(plan, inputBuffer, { trusted: Boolean(options?.trusted) });
-    const adapted = process.hrtime.bigint();
+    const adapted = now();
     const result = executeCarrier(state.wire, options);
-    const executed = process.hrtime.bigint();
+    const executed = now();
     const wire = restorePolymorphicOutput(plan, state, options.trace ? result.outputWire : result);
     if (!options.trace) return wire;
     const decodeNs = Number(adapted - start);
-    const encodeNs = Number(process.hrtime.bigint() - executed);
+    const encodeNs = Number(now() - executed);
     return {
       outputWire: wire,
       trace: {
@@ -1067,51 +757,12 @@ async function instantiateWasmArtifact(wasmBuffer) {
         throw error;
       }
     }
-    const t0 = process.hrtime.bigint();
-    const valuePattern = inputValue?.pattern || null;
-    if (valuePattern && !isMonomorphicPattern(metadata.inputPattern)) {
-      validateInputEnvelope(metadata.inputPattern, valuePattern);
-    }
-    const t1 = process.hrtime.bigint();
-    const mark = exports.arena_mark ? exports.arena_mark() : 0;
-    const arenaValues = new Map();
-    let ptrIn;
-    try {
-      ptrIn = writeValueToArena(exports, inputValue, inputPattern, 0, arenaValues, tags, metadata.inputPattern);
-    } catch (error) {
-      checkWasmOom(exports);
-      throw error;
-    }
-    const t2 = process.hrtime.bigint();
-    let result;
-    try {
-      result = exports[metadata.entry](ptrIn);
-    } catch (error) {
-      checkWasmOom(exports);
-      throw error;
-    }
-    if (result[1] !== 1) {
-      if (exports.arena_reset) exports.arena_reset(mark);
-      return undefined;
-    }
-    const t3 = process.hrtime.bigint();
-    const output = readArenaValue(exports, wasmPtr(result[0]), outputPattern, 0, metadata.outputPattern, arenaValues, tags);
-    const t4 = process.hrtime.bigint();
-    if (exports.arena_reset) exports.arena_reset(mark);
-
-    if (options.trace) {
-      return {
-        output,
-        trace: {
-          validateNs: Number(t1 - t0),
-          flatInNs: Number(t2 - t1),
-          evalNs: Number(t3 - t2),
-          flatOutNs: Number(t4 - t3),
-          totalNs: Number(t4 - t0)
-        }
-      };
-    }
-    return output;
+    const times = [now()];
+    if (inputValue?.pattern) checkInputEnvelope(inputValue.pattern);
+    times.push(now());
+    const output = runInArena(inputValue, times);
+    if (output === undefined || !options.trace) return output;
+    return { output, trace: traceOf(VALUE_PHASES, times) };
   }
 
   return {
