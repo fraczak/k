@@ -24,13 +24,7 @@ export const KVM_FORMAT = "k-vm";
 export const KVM_VERSION = 1;
 
 const KVM_SINGLETON_INPUT_KINDS = new Set(["closed-product", "closed-union", "type"]);
-const KIR_PATTERN_KIND_TO_PROPERTY_LIST_KIND = Object.freeze({
-  any: "any",
-  "open-product": "open-product",
-  "closed-product": "closed-product",
-  "open-union": "open-union",
-  "closed-union": "closed-union"
-});
+const PROPERTY_LIST_KINDS = new Set(["any", "open-product", "closed-product", "open-union", "closed-union"]);
 
 function isFile(filePath) {
   try {
@@ -54,8 +48,9 @@ function kirTypePatternKind(node, codesTable = {}) {
 
 function kirPatternToPropertyList(patternGraph, codesTable, rootId) {
   if (rootId == null) return null;
-  const nodes = patternGraph?.nodes || [];
-  const nodeById = new Map(nodes.map((node) => [node.id, node]));
+  const nodeById = new Map((patternGraph?.nodes || []).map((node) => [node.id, node]));
+  const sortedEdges = (node) =>
+    [...(node.edges || [])].sort((a, b) => a.label.localeCompare(b.label) || a.target - b.target);
   const ordered = [];
   const idToIndex = new Map();
 
@@ -66,22 +61,15 @@ function kirPatternToPropertyList(patternGraph, codesTable, rootId) {
 
     idToIndex.set(nodeId, ordered.length);
     ordered.push(node);
-    for (const edge of [...(node.edges || [])].sort((a, b) => a.label.localeCompare(b.label) || a.target - b.target)) {
-      visit(edge.target);
-    }
+    for (const edge of sortedEdges(node)) visit(edge.target);
   }
 
   visit(rootId);
 
   return ordered.map((node) => {
-    const kind = node.kind === "type"
-      ? kirTypePatternKind(node, codesTable)
-      : KIR_PATTERN_KIND_TO_PROPERTY_LIST_KIND[node.kind];
-    if (!kind) throw new Error(`Unsupported KIR pattern kind: ${node.kind}`);
-    const edges = [...(node.edges || [])]
-      .sort((a, b) => a.label.localeCompare(b.label) || a.target - b.target)
-      .map((edge) => [edge.label, idToIndex.get(edge.target)]);
-    return [kind, edges];
+    const kind = node.kind === "type" ? kirTypePatternKind(node, codesTable) : node.kind;
+    if (!PROPERTY_LIST_KINDS.has(kind)) throw new Error(`Unsupported KIR pattern kind: ${node.kind}`);
+    return [kind, sortedEdges(node).map((edge) => [edge.label, idToIndex.get(edge.target)])];
   });
 }
 
@@ -132,6 +120,24 @@ class KVMBuilder {
     this.instructions.push(inst);
   }
 
+  // Emits an instruction that writes a new register, which is returned.
+  emitTo({ op, ...operands }) {
+    const dest = this.nextReg();
+    this.emit({ op, dest, ...operands });
+    return dest;
+  }
+
+  // Applies a pattern guard when there is a pattern to check.
+  emitGuard(src, pattern, exp) {
+    return pattern ? this.emitTo({ op: "guard_pattern", src, pattern, exp }) : src;
+  }
+
+  compileBranch(exp) {
+    const branch = new KVMBuilder(this.patternGraph, this.codes);
+    branch.emit({ op: "return", src: compileKIRExp(exp, "%in", branch) });
+    return branch.instructions;
+  }
+
   getStaticPattern(exp, index) {
     if (!this.patternGraph || !exp.patterns) return null;
     return this.getPattern(exp.patterns[index]);
@@ -148,150 +154,63 @@ class KVMBuilder {
 
 function compileKIRExp(exp, inputReg, builder) {
   switch (exp.op) {
-    case "identity": {
-      const dest = builder.nextReg();
-      builder.emit({ op: "id", dest, src: inputReg });
-      return dest;
-    }
+    case "identity":
+      return builder.emitTo({ op: "id", src: inputReg });
     case "empty": {
       builder.emit({ op: "fail" });
       return builder.nextReg();
     }
-    case "filter": {
-      const dest = builder.nextReg();
-      builder.emit({
-        op: "guard_pattern",
-        dest,
-        src: inputReg,
-        pattern: builder.getStaticPattern(exp, 0),
-        exp
-      });
-      return dest;
-    }
-    case "code": {
-      const dest = builder.nextReg();
-      builder.emit({
-        op: "guard_code",
-        dest,
-        src: inputReg,
-        code: exp.code,
-        exp
-      });
-      return dest;
-    }
-    case "dot": {
-      const dest = builder.nextReg();
-      builder.emit({
+    case "filter":
+      return builder.emitTo({ op: "guard_pattern", src: inputReg, pattern: builder.getStaticPattern(exp, 0), exp });
+    case "code":
+      return builder.emitTo({ op: "guard_code", src: inputReg, code: exp.code, exp });
+    case "dot":
+      return builder.emitTo({
         op: "project_field",
-        dest,
         src: inputReg,
         label: exp.label,
         pattern: builder.getStaticPattern(exp, 1),
         exp
       });
-      return dest;
-    }
-    case "div": {
-      const dest = builder.nextReg();
-      builder.emit({
+    case "div":
+      return builder.emitTo({
         op: "project_variant",
-        dest,
         src: inputReg,
         tag: exp.tag,
         pattern: builder.getStaticPattern(exp, 1),
         exp
       });
-      return dest;
-    }
-    case "vid": {
-      const dest = builder.nextReg();
-      builder.emit({
-        op: "make_variant",
-        dest,
-        tag: exp.tag,
-        src: inputReg
-      });
-      return dest;
-    }
-    case "ref": {
-      const dest = builder.nextReg();
-      if (isIntrinsic(exp.ref)) {
-        builder.emit({
+    case "vid":
+      return builder.emitTo({ op: "make_variant", tag: exp.tag, src: inputReg });
+    case "ref":
+      return isIntrinsic(exp.ref)
+        ? builder.emitTo({
           op: "call_intrinsic",
-          dest,
           symbol: exp.ref,
           src: inputReg,
           pattern: builder.getStaticPattern(exp, 0),
           exp
-        });
-      } else {
-        builder.emit({
-          op: "call",
-          dest,
-          func: exp.ref,
-          src: inputReg,
-          exp
-        });
-      }
-      return dest;
-    }
+        })
+        : builder.emitTo({ op: "call", func: exp.ref, src: inputReg, exp });
     case "comp": {
-      let currentReg = inputReg;
-      const compInputPattern = builder.getStaticPattern(exp, 0);
-      if (compInputPattern) {
-        const guarded = builder.nextReg();
-        builder.emit({ op: "guard_pattern", dest: guarded, src: currentReg, pattern: compInputPattern, exp });
-        currentReg = guarded;
-      }
-      for (const subExp of exp.items) {
-        currentReg = compileKIRExp(subExp, currentReg, builder);
-      }
-      return currentReg;
+      const guarded = builder.emitGuard(inputReg, builder.getStaticPattern(exp, 0), exp);
+      return exp.items.reduce((reg, item) => compileKIRExp(item, reg, builder), guarded);
     }
-    case "product": {
-      const dest = builder.nextReg();
-      const branches = [];
-      for (const { label, expr: fieldExp } of exp.fields) {
-        const branchBuilder = new KVMBuilder(builder.patternGraph, builder.codes);
-        const branchInput = "%in";
-        const branchOutput = compileKIRExp(fieldExp, branchInput, branchBuilder);
-        branchBuilder.emit({ op: "return", src: branchOutput });
-        branches.push({
-          label,
-          body: branchBuilder.instructions
-        });
-      }
-      builder.emit({
+    case "product":
+      return builder.emitTo({
         op: "product",
-        dest,
         src: inputReg,
-        branches,
+        branches: exp.fields.map(({ label, expr }) => ({ label, body: builder.compileBranch(expr) })),
         pattern: builder.getStaticPattern(exp, 1),
         exp
       });
-      return dest;
-    }
-    case "union": {
-      const dest = builder.nextReg();
-      const branches = [];
-      for (const branchExp of exp.items) {
-        const branchBuilder = new KVMBuilder(builder.patternGraph, builder.codes);
-        const branchInput = "%in";
-        const branchOutput = compileKIRExp(branchExp, branchInput, branchBuilder);
-        branchBuilder.emit({ op: "return", src: branchOutput });
-        branches.push({
-          body: branchBuilder.instructions
-        });
-      }
-      builder.emit({
+    case "union":
+      return builder.emitTo({
         op: "union",
-        dest,
         src: inputReg,
-        branches,
+        branches: exp.items.map((item) => ({ body: builder.compileBranch(item) })),
         exp
       });
-      return dest;
-    }
     default:
       throw new Error(`Unsupported KIR operation: ${exp.op}`);
   }
@@ -299,27 +218,11 @@ function compileKIRExp(exp, inputReg, builder) {
 
 export function lowerKIRRelationToKVM(kirRel, name, options = {}) {
   const builder = new KVMBuilder(kirRel.patternGraph, options.codes || {});
-  const inputReg = "%in";
-
-  let currentReg = inputReg;
   const inputPattern = builder.getPattern(kirRel.inputPattern);
-  if (inputPattern) {
-    const guarded = builder.nextReg();
-    builder.emit({ op: "guard_pattern", dest: guarded, src: currentReg, pattern: inputPattern, exp: kirRel.body });
-    currentReg = guarded;
-  }
-
-  const bodyOutput = compileKIRExp(kirRel.body, currentReg, builder);
-
-  let finalReg = bodyOutput;
+  const input = builder.emitGuard("%in", inputPattern, kirRel.body);
+  const output = compileKIRExp(kirRel.body, input, builder);
   const outputPattern = builder.getPattern(kirRel.outputPattern);
-  if (outputPattern) {
-    const guarded = builder.nextReg();
-    builder.emit({ op: "guard_pattern", dest: guarded, src: finalReg, pattern: outputPattern, exp: kirRel.body });
-    finalReg = guarded;
-  }
-
-  builder.emit({ op: "return", src: finalReg });
+  builder.emit({ op: "return", src: builder.emitGuard(output, outputPattern, kirRel.body) });
 
   return {
     name,
@@ -334,11 +237,12 @@ export function lowerKIRToKVM(kir) {
   if (kir?.format !== "k-ir" || kir.layer !== "KIR-P") {
     throw new Error("kVM lowering requires a KIR-P object");
   }
-  const kvmProgram = {};
-  for (const [name, relDef] of Object.entries(kir.rels || {})) {
-    kvmProgram[name] = lowerKIRRelationToKVM(relDef, name, { codes: kir.codes || {} });
-  }
-  return kvmProgram;
+  return Object.fromEntries(
+    Object.entries(kir.rels || {}).map(([name, relDef]) => [
+      name,
+      lowerKIRRelationToKVM(relDef, name, { codes: kir.codes || {} })
+    ])
+  );
 }
 
 export function lowerToKVM(relDef, name, options = {}) {
@@ -363,29 +267,36 @@ function assertSingletonKVMInputPattern(pattern) {
   }
 }
 
+function kvmArtifact(object, kir, entry, { layer, relation = entry, isPolymorphic, missing }) {
+  const functions = lowerKIRToKVM(kir);
+  const entryFunc = functions[entry];
+  if (!entryFunc) throw new Error(`${missing} entry relation '${entry}' was not produced`);
+
+  return {
+    format: KVM_FORMAT,
+    version: KVM_VERSION,
+    layer,
+    ...(isPolymorphic ? { isPolymorphic } : {}),
+    sourceFormat: object.format,
+    relation,
+    entry,
+    inputPattern: entryFunc.inputPattern,
+    outputPattern: entryFunc.outputPattern,
+    isConverged: entryFunc.isConverged,
+    functions,
+    ...(isPolymorphic ? { codes: kir.codes || {} } : {}),
+    kir
+  };
+}
+
 export function objectToKVMArtifact(object, relationName, inputPattern, options = {}) {
   if (!inputPattern) {
     const kir = objectToKIRP(object);
-    const entry = relationName || kir.main || object.main;
-    const functions = lowerKIRToKVM(kir);
-    const entryFunc = functions[entry];
-    if (!entryFunc) throw new Error(`kVM entry relation '${entry}' was not produced`);
-
-    return {
-      format: KVM_FORMAT,
-      version: KVM_VERSION,
+    return kvmArtifact(object, kir, relationName || kir.main || object.main, {
       layer: "KVM-P",
       isPolymorphic: true,
-      sourceFormat: object.format,
-      relation: entry,
-      entry,
-      inputPattern: entryFunc.inputPattern,
-      outputPattern: entryFunc.outputPattern,
-      isConverged: entryFunc.isConverged,
-      functions,
-      codes: kir.codes || {},
-      kir
-    };
+      missing: "kVM"
+    });
   }
 
   assertSingletonKVMInputPattern(inputPattern);
@@ -395,24 +306,12 @@ export function objectToKVMArtifact(object, relationName, inputPattern, options 
     inputPattern,
     options
   );
-  const entry = entryName;
-  const functions = lowerKIRToKVM(kir);
-  const entryFunc = functions[entry];
-  if (!entryFunc) throw new Error(`Retyped kVM entry relation '${entry}' was not produced`);
+  return kvmArtifact(object, kir, entryName, { layer: "KVM", relation, missing: "Retyped kVM" });
+}
 
-  return {
-    format: KVM_FORMAT,
-    version: KVM_VERSION,
-    layer: "KVM",
-    sourceFormat: object.format,
-    relation,
-    entry,
-    inputPattern: entryFunc.inputPattern,
-    outputPattern: entryFunc.outputPattern,
-    isConverged: entryFunc.isConverged,
-    functions,
-    kir
-  };
+function labelsNotIn(edges, others) {
+  const known = new Set(others.map(([label]) => label));
+  return edges.map(([label]) => label).filter((label) => !known.has(label));
 }
 
 export function checkEnvelopeCompatibility(targetPattern, inputPattern) {
@@ -422,35 +321,26 @@ export function checkEnvelopeCompatibility(targetPattern, inputPattern) {
   const [targetKind, targetEdges] = targetPattern[0];
   const [inputKind, inputEdges] = inputPattern[0];
 
-  if (targetKind === "any") {
-    return inputPattern;
-  }
+  if (targetKind === "any") return inputPattern;
 
-  if (targetKind === "open-product" || targetKind === "closed-product") {
-    if (inputKind !== "open-product" && inputKind !== "closed-product") {
-      throw new TypeError(`Type Error: expected product envelope, got ${inputKind}`);
-    }
-    const inputLabels = new Set(inputEdges.map(([label]) => label));
-    const missing = targetEdges.filter(([label]) => !inputLabels.has(label));
+  const shape = /^(?:open|closed)-(product|union)$/.exec(targetKind)?.[1];
+  if (shape && !inputKind.endsWith(`-${shape}`)) {
+    throw new TypeError(`Type Error: expected ${shape} envelope, got ${inputKind}`);
+  }
+  if (shape === "product") {
+    const missing = labelsNotIn(targetEdges, inputEdges);
     if (missing.length > 0) {
-      throw new TypeError(`Type Error: input product missing required fields: ${missing.map(([l]) => l).join(", ")}`);
+      throw new TypeError(`Type Error: input product missing required fields: ${missing.join(", ")}`);
     }
-    if (targetKind === "closed-product" && inputKind === "closed-product") {
-      if (inputEdges.length !== targetEdges.length) {
-        throw new TypeError(`Type Error: closed product field mismatch`);
-      }
+    if (targetKind === "closed-product" && inputKind === "closed-product" && inputEdges.length !== targetEdges.length) {
+      throw new TypeError(`Type Error: closed product field mismatch`);
     }
     return inputPattern;
   }
-
-  if (targetKind === "open-union" || targetKind === "closed-union") {
-    if (inputKind !== "open-union" && inputKind !== "closed-union") {
-      throw new TypeError(`Type Error: expected union envelope, got ${inputKind}`);
-    }
-    const targetTags = new Set(targetEdges.map(([tag]) => tag));
-    const unhandled = inputEdges.filter(([tag]) => !targetTags.has(tag));
+  if (shape === "union") {
+    const unhandled = labelsNotIn(inputEdges, targetEdges);
     if (unhandled.length > 0) {
-      throw new TypeError(`Type Error: unhandled variant tags: ${unhandled.map(([t]) => t).join(", ")}`);
+      throw new TypeError(`Type Error: unhandled variant tags: ${unhandled.join(", ")}`);
     }
     return inputPattern;
   }
@@ -481,187 +371,86 @@ export function specializeKVM(artifactOrFunc, inputEnvelope, options = {}) {
   }
 
   // 1. Boundary Type Check & Pattern Intersection
-  let specializedInputPattern;
-  if (targetFunc.inputPattern) {
-    specializedInputPattern = checkEnvelopeCompatibility(targetFunc.inputPattern, inputPattern);
-  } else {
-    specializedInputPattern = inputPattern;
-  }
+  const specializedInputPattern = checkEnvelopeCompatibility(targetFunc.inputPattern, inputPattern);
 
   function specializeInstructionList(instructions, initialEnv) {
     const regPatterns = new Map(initialEnv);
     const specialized = [];
 
     for (const inst of instructions) {
+      const srcPattern = regPatterns.get(inst.src);
+      const specializeBranch = (branch) =>
+        specializeInstructionList(branch.body, new Map(regPatterns).set("%in", srcPattern));
+      let result = { ...inst };
+      let destPattern = null;
+
       switch (inst.op) {
-        case "id": {
-          const srcPattern = regPatterns.get(inst.src);
-          if (srcPattern) regPatterns.set(inst.dest, srcPattern);
-          specialized.push({ ...inst });
+        case "id":
+        case "guard_code":
+          destPattern = srcPattern;
           break;
-        }
-        case "fail": {
-          specialized.push({ ...inst });
+        case "project_field":
+        case "project_variant":
+          destPattern = edgeSubpattern(srcPattern, inst.op === "project_field" ? inst.label : inst.tag);
+          result.pattern = destPattern || inst.pattern;
           break;
-        }
-        case "project_field": {
-          const srcPattern = regPatterns.get(inst.src);
-          let fieldPattern = null;
-          if (srcPattern) {
-            fieldPattern = edgeSubpattern(srcPattern, inst.label);
-            if (fieldPattern) regPatterns.set(inst.dest, fieldPattern);
-          }
-          specialized.push({
-            ...inst,
-            pattern: fieldPattern || inst.pattern
-          });
+        case "make_variant":
+          if (srcPattern) destPattern = composePattern("closed-union", [[inst.tag, srcPattern]]);
           break;
-        }
-        case "project_variant": {
-          const srcPattern = regPatterns.get(inst.src);
-          let variantPattern = null;
-          if (srcPattern) {
-            variantPattern = edgeSubpattern(srcPattern, inst.tag);
-            if (variantPattern) regPatterns.set(inst.dest, variantPattern);
-          }
-          specialized.push({
-            ...inst,
-            pattern: variantPattern || inst.pattern
-          });
-          break;
-        }
-        case "make_variant": {
-          const srcPattern = regPatterns.get(inst.src);
-          if (srcPattern) {
-            const vp = composePattern("closed-union", [[inst.tag, srcPattern]]);
-            regPatterns.set(inst.dest, vp);
-          }
-          specialized.push({ ...inst });
-          break;
-        }
-        case "guard_pattern": {
-          const srcPattern = regPatterns.get(inst.src);
-          if (srcPattern && inst.pattern) {
-            try {
-              const intersected = checkEnvelopeCompatibility(inst.pattern, srcPattern);
-              if (JSON.stringify(intersected) === JSON.stringify(srcPattern)) {
-                // Redundant guard: pattern is already satisfied
-                specialized.push({ op: "id", dest: inst.dest, src: inst.src });
-                regPatterns.set(inst.dest, srcPattern);
-                break;
-              } else {
-                regPatterns.set(inst.dest, intersected);
-                specialized.push({ ...inst, pattern: intersected });
-                break;
-              }
-            } catch {
-              // Disjoint guard: can never succeed
-              specialized.push({ op: "fail", dest: inst.dest });
-              break;
+        case "guard_pattern":
+          if (!srcPattern || !inst.pattern) break;
+          try {
+            destPattern = checkEnvelopeCompatibility(inst.pattern, srcPattern);
+            if (JSON.stringify(destPattern) === JSON.stringify(srcPattern)) {
+              // Redundant guard: pattern is already satisfied
+              result = { op: "id", dest: inst.dest, src: inst.src };
+            } else {
+              result.pattern = destPattern;
             }
+          } catch {
+            // Disjoint guard: can never succeed
+            result = { op: "fail", dest: inst.dest };
           }
-          specialized.push({ ...inst });
           break;
-        }
-        case "guard_code": {
-          const srcPattern = regPatterns.get(inst.src);
-          if (srcPattern) regPatterns.set(inst.dest, srcPattern);
-          specialized.push({ ...inst });
-          break;
-        }
         case "product": {
-          const srcPattern = regPatterns.get(inst.src);
-          const specializedBranches = [];
-          const fieldEntries = [];
-
-          for (const branch of inst.branches) {
-            const branchEnv = new Map(regPatterns);
-            branchEnv.set("%in", srcPattern);
-            const { body: branchBody, returnPattern } = specializeInstructionList(branch.body, branchEnv);
-            specializedBranches.push({
-              label: branch.label,
-              body: branchBody
-            });
-            if (returnPattern) {
-              fieldEntries.push([branch.label, returnPattern]);
-            }
+          const fields = inst.branches.map((branch) => ({ label: branch.label, ...specializeBranch(branch) }));
+          if (fields.every(({ returnPattern }) => returnPattern)) {
+            fields.sort((a, b) => (a.label < b.label ? -1 : a.label > b.label ? 1 : 0));
+            destPattern = composePattern(
+              "closed-product",
+              fields.map(({ label, returnPattern }) => [label, returnPattern])
+            );
           }
-
-          let productPattern = null;
-          if (fieldEntries.length === inst.branches.length) {
-            fieldEntries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
-            specializedBranches.sort((a, b) => (a.label < b.label ? -1 : a.label > b.label ? 1 : 0));
-            productPattern = composePattern("closed-product", fieldEntries);
-            regPatterns.set(inst.dest, productPattern);
-          }
-
-          specialized.push({
-            ...inst,
-            branches: specializedBranches,
-            pattern: productPattern || inst.pattern
-          });
+          result.branches = fields.map(({ label, body }) => ({ label, body }));
+          result.pattern = destPattern || inst.pattern;
           break;
         }
         case "union": {
-          const srcPattern = regPatterns.get(inst.src);
-          const specializedBranches = [];
-          let unionResultPattern = null;
-
-          for (let i = 0; i < inst.branches.length; i++) {
-            const branch = inst.branches[i];
-            const branchEnv = new Map(regPatterns);
-            branchEnv.set("%in", srcPattern);
-
+          result.branches = [];
+          for (const branch of inst.branches) {
             // Dead branch check: if branch begins with project_variant for tag not in srcPattern
-            const firstInst = branch.body?.[0];
-            if (firstInst?.op === "project_variant" && srcPattern) {
-              const tagPattern = edgeSubpattern(srcPattern, firstInst.tag);
-              if (srcPattern[0]?.[0]?.endsWith("union") && !tagPattern) {
-                continue;
-              }
-            }
-
-            const { body: branchBody, returnPattern } = specializeInstructionList(branch.body, branchEnv);
-            if (branchBody.length > 0 && branchBody[0].op === "fail") {
+            const first = branch.body?.[0];
+            if (
+              first?.op === "project_variant" &&
+              srcPattern?.[0]?.[0]?.endsWith("union") &&
+              !edgeSubpattern(srcPattern, first.tag)
+            ) {
               continue;
             }
 
-            specializedBranches.push({
-              label: branch.label,
-              body: branchBody
-            });
-
-            if (returnPattern && !unionResultPattern) {
-              unionResultPattern = returnPattern;
-            }
+            const { body, returnPattern } = specializeBranch(branch);
+            if (body[0]?.op === "fail") continue;
+            result.branches.push({ label: branch.label, body });
+            destPattern ||= returnPattern;
           }
-
-          if (unionResultPattern) {
-            regPatterns.set(inst.dest, unionResultPattern);
-          }
-
-          specialized.push({
-            ...inst,
-            branches: specializedBranches
-          });
           break;
         }
-        case "call": {
-          specialized.push({ ...inst });
-          break;
-        }
-        case "call_intrinsic": {
-          specialized.push({ ...inst });
-          break;
-        }
-        case "return": {
-          const retPattern = regPatterns.get(inst.src);
-          specialized.push({ ...inst });
-          return { body: specialized, returnPattern: retPattern };
-        }
-        default:
-          specialized.push({ ...inst });
+        case "return":
+          return { body: [...specialized, result], returnPattern: srcPattern };
       }
+
+      if (destPattern) regPatterns.set(inst.dest, destPattern);
+      specialized.push(result);
     }
     return { body: specialized, returnPattern: regPatterns.get("%out") };
   }
@@ -720,105 +509,61 @@ function tailValueAfter(insts, startIndex, valueReg) {
   return false;
 }
 
+// Returns the value of a block, undefined when it fails, or a TAIL_CALL to be made by the caller.
 function executeBlock(instructions, inputVal, context, isTail = false) {
   const registers = new Map();
   registers.set("%in", inputVal);
 
   for (let i = 0; i < instructions.length; i++) {
     const inst = instructions[i];
-    const res = executeInstruction(inst, registers, context, instructions, i, isTail);
-    if (res === undefined) {
-      return undefined;
-    }
-    if (res && res[TAIL_CALL]) {
-      return res;
-    }
-    if (res.type === "return") {
-      return res.value;
-    }
+    const val = registers.get(inst.src);
+    if (inst.op === "return") return val;
+    const resultIsTail =
+      isTail && (inst.op === "call" || inst.op === "union") && tailValueAfter(instructions, i + 1, inst.dest);
+    const result = executeInstruction(inst, val, context, resultIsTail);
+    if (result === undefined || result[TAIL_CALL]) return result;
+    registers.set(inst.dest, result);
   }
   return undefined;
 }
 
-function executeInstruction(inst, registers, context, instructions = null, instIndex = -1, isTail = false) {
+// Returns the value for the destination register; undefined when the instruction fails.
+function executeInstruction(inst, val, context, isTail) {
   const options = context.options || {};
   switch (inst.op) {
-    case "id": {
-      registers.set(inst.dest, registers.get(inst.src));
-      return { type: "continue" };
-    }
-    case "fail": {
+    case "id":
+      return val;
+    case "fail":
       return undefined;
-    }
-    case "guard_pattern": {
-      const val = registers.get(inst.src);
-      if (options.envelopeFree) {
-        registers.set(inst.dest, val);
-        return { type: "continue" };
-      }
+    case "guard_pattern":
+      if (options.envelopeFree) return val;
       try {
-        const constrained = constrainWithPattern(val, inst.pattern, inst.exp);
-        registers.set(inst.dest, constrained);
-        return { type: "continue" };
+        return constrainWithPattern(val, inst.pattern, inst.exp);
       } catch (err) {
         if (err instanceof TypeError) {
           throw err;
         }
         return undefined;
       }
-    }
-    case "guard_code": {
-      const val = registers.get(inst.src);
-      if (options.envelopeFree) {
-        registers.set(inst.dest, val);
-        return { type: "continue" };
-      }
-      if (verify(context.findCode, inst.code, val)) {
-        registers.set(inst.dest, val);
-        return { type: "continue" };
-      }
-      return undefined;
-    }
+    case "guard_code":
+      return options.envelopeFree || verify(context.findCode, inst.code, val) ? val : undefined;
     case "project_field": {
-      const val = registers.get(inst.src);
       if (!isProduct(val) || !Object.hasOwn(val.product, inst.label)) return undefined;
       const fieldVal = val.product[inst.label];
-      if (fieldVal === undefined) return undefined;
-
-      if (options.envelopeFree) {
-        registers.set(inst.dest, fieldVal);
-      } else {
-        const pattern = projectionPattern(inst.pattern, val.pattern, inst.label, inst.exp);
-        registers.set(inst.dest, withPattern(fieldVal, pattern));
-      }
-      return { type: "continue" };
+      if (options.envelopeFree || fieldVal === undefined) return fieldVal;
+      return withPattern(fieldVal, projectionPattern(inst.pattern, val.pattern, inst.label, inst.exp));
     }
-    case "project_variant": {
-      const val = registers.get(inst.src);
+    case "project_variant":
       if (!isVariant(val) || val.tag !== inst.tag) return undefined;
-
-      if (options.envelopeFree) {
-        registers.set(inst.dest, val.value);
-      } else {
-        const pattern = projectionPattern(inst.pattern, val.pattern, inst.tag, inst.exp);
-        registers.set(inst.dest, withPattern(val.value, pattern));
-      }
-      return { type: "continue" };
-    }
-    case "make_variant": {
-      const val = registers.get(inst.src);
-      if (options.envelopeFree) {
-        registers.set(inst.dest, Value.variant(inst.tag, val));
-      } else {
-        registers.set(
-          inst.dest,
-          Value.variant(inst.tag, val, composePattern("open-union", [[inst.tag, val.pattern]]))
-        );
-      }
-      return { type: "continue" };
-    }
+      if (options.envelopeFree) return val.value;
+      return withPattern(val.value, projectionPattern(inst.pattern, val.pattern, inst.tag, inst.exp));
+    case "make_variant":
+      return Value.variant(
+        inst.tag,
+        val,
+        options.envelopeFree ? null : composePattern("open-union", [[inst.tag, val.pattern]])
+      );
     case "call": {
-      const val = registers.get(inst.src);
       const relDef = context.rels[inst.func];
       if (!relDef) {
         throw new Error(`Unknown ref: '${inst.func}'`);
@@ -832,22 +577,18 @@ function executeInstruction(inst, registers, context, instructions = null, instI
       if (!relDef._kvmFunc) {
         relDef._kvmFunc = lowerToKVM(relDef, inst.func, { codes: context.codes || {} });
       }
-      if (!options.trace && isTail && instructions && tailValueAfter(instructions, instIndex + 1, inst.dest)) {
+      if (!options.trace && isTail) {
         return { [TAIL_CALL]: true, func: relDef._kvmFunc, val };
       }
       const res = executeKVM(relDef._kvmFunc, val, context);
       if (options.trace) {
         console.log(`[Trace] Returned from ${inst.func} ->:`, res ? res.toString() : "fail");
       }
-      if (res === undefined) return undefined;
-      registers.set(inst.dest, res);
-      return { type: "continue" };
+      return res;
     }
-    case "call_intrinsic": {
+    case "call_intrinsic":
       throw unsupportedIntrinsic("kVM interpreter", inst.symbol);
-    }
     case "product": {
-      const val = registers.get(inst.src);
       const result = {};
       const patternEntries = [];
       for (const branch of inst.branches) {
@@ -858,40 +599,16 @@ function executeInstruction(inst, registers, context, instructions = null, instI
           patternEntries.push([branch.label, branchRes.pattern]);
         }
       }
-      let productValue;
-      if (options.envelopeFree) {
-        productValue = Value.product(result);
-      } else {
-        const staticOutputPattern = inst.pattern;
-        if (staticOutputPattern) {
-          productValue = Value.product(result, staticOutputPattern);
-        } else {
-          productValue = Value.product(result, composePattern("closed-product", patternEntries));
-        }
-      }
-      registers.set(inst.dest, productValue);
-      return { type: "continue" };
+      if (options.envelopeFree) return Value.product(result);
+      return Value.product(result, inst.pattern || composePattern("closed-product", patternEntries));
     }
     case "union": {
-      const val = registers.get(inst.src);
-      const unionIsTail = isTail && instructions && tailValueAfter(instructions, instIndex + 1, inst.dest);
-      for (let i = 0; i < inst.branches.length; i++) {
-        const branch = inst.branches[i];
-        const isLastBranch = i === inst.branches.length - 1;
-        const branchIsTail = unionIsTail && isLastBranch;
-        const branchRes = executeBlock(branch.body, val, context, branchIsTail);
-        if (branchRes !== undefined) {
-          if (branchRes && branchRes[TAIL_CALL]) {
-            return branchRes;
-          }
-          registers.set(inst.dest, branchRes);
-          return { type: "continue" };
-        }
+      const last = inst.branches.length - 1;
+      for (let i = 0; i <= last; i++) {
+        const branchRes = executeBlock(inst.branches[i].body, val, context, isTail && i === last);
+        if (branchRes !== undefined) return branchRes;
       }
       return undefined;
-    }
-    case "return": {
-      return { type: "return", value: registers.get(inst.src) };
     }
     default:
       throw new Error(`Unknown instruction op: ${inst.op}`);
@@ -905,10 +622,8 @@ export function executeKVM(kvmFunc, inputVal, context) {
 
   while (true) {
     if (context.profile) {
-      let name = currentFunc.name || "anon";
-      if (context.hashToName && context.hashToName.has(name)) {
-        name = context.hashToName.get(name);
-      }
+      const funcName = currentFunc.name || "anon";
+      const name = context.hashToName?.get(funcName) ?? funcName;
       context.profile[name] = (context.profile[name] || 0) + 1;
     }
     if (options.requireConverged && !currentFunc.isConverged) {

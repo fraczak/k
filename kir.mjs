@@ -10,6 +10,7 @@ import { patternToPropertyList } from "./codecs/runtime/pattern-json.mjs";
 import { propertyListToFilter } from "./codecs/runtime/show-value.mjs";
 import { TypePatternGraph } from "./TypePatternGraph.mjs";
 import { isFullHash } from "./hash.mjs";
+import { childExps } from "./expressions.mjs";
 
 const KIR_FORMAT = "k-ir";
 const KIR_VERSION = 1;
@@ -64,17 +65,7 @@ function relationPatternIds(rel) {
 
   function addPatternIds(exp) {
     for (const id of exp?.patterns || []) ids.add(id);
-    switch (exp?.op) {
-      case "comp":
-        exp.comp.forEach(addPatternIds);
-        break;
-      case "union":
-        exp.union.forEach(addPatternIds);
-        break;
-      case "product":
-        exp.product.forEach(({ exp: child }) => addPatternIds(child));
-        break;
-    }
+    childExps(exp).forEach(addPatternIds);
   }
 
   addPatternIds(rel.def);
@@ -140,54 +131,41 @@ function normalizedPatternGraph(typePatternGraph, rootIds = []) {
   };
 }
 
-function normalizePatterns(exp, mapPatternId) {
-  return exp?.patterns ? { patterns: exp.patterns.map((id) => mapPatternId(id)) } : {};
-}
-
-function normalizeFilter(filter) {
-  return clone(filter);
-}
-
 function normalizeExp(exp, mapPatternId) {
   if (!exp) return exp;
+  return {
+    op: exp.op,
+    ...normalizeOperands(exp, (child) => normalizeExp(child, mapPatternId)),
+    ...(exp.patterns ? { patterns: exp.patterns.map((id) => mapPatternId(id)) } : {})
+  };
+}
 
+function normalizeOperands(exp, normalizeChild) {
   switch (exp.op) {
     case "identity":
-      return { op: "identity", ...normalizePatterns(exp, mapPatternId) };
     case "empty":
-      return { op: "empty", ...normalizePatterns(exp, mapPatternId) };
+      return {};
     case "dot":
-      return { op: "dot", label: exp.dot, ...normalizePatterns(exp, mapPatternId) };
+      return { label: exp.dot };
     case "div":
-      return { op: "div", tag: exp.div, ...normalizePatterns(exp, mapPatternId) };
+      return { tag: exp.div };
     case "vid":
-      return { op: "vid", tag: exp.vid, ...normalizePatterns(exp, mapPatternId) };
+      return { tag: exp.vid };
     case "code":
-      return { op: "code", code: exp.code, ...normalizePatterns(exp, mapPatternId) };
+      return { code: exp.code };
     case "filter":
-      return { op: "filter", filter: normalizeFilter(exp.filter), ...normalizePatterns(exp, mapPatternId) };
+      return { filter: clone(exp.filter) };
     case "ref":
-      return { op: "ref", ref: exp.ref, ...normalizePatterns(exp, mapPatternId) };
+      return { ref: exp.ref };
     case "comp":
-      return {
-        op: "comp",
-        items: exp.comp.map((child) => normalizeExp(child, mapPatternId)),
-        ...normalizePatterns(exp, mapPatternId)
-      };
     case "union":
-      return {
-        op: "union",
-        items: exp.union.map((child) => normalizeExp(child, mapPatternId)),
-        ...normalizePatterns(exp, mapPatternId)
-      };
+      return { items: childExps(exp).map(normalizeChild) };
     case "product":
       return {
-        op: "product",
         fields: exp.product.map(({ label, exp: child }) => ({
           label,
-          expr: normalizeExp(child, mapPatternId)
-        })),
-        ...normalizePatterns(exp, mapPatternId)
+          expr: normalizeChild(child)
+        }))
       };
     default:
       throw new Error(`Unsupported KIR-P expression op: ${exp.op}`);
@@ -253,16 +231,8 @@ export function objectToKIRP(object, { includeRelationOrigins = false } = {}) {
 export function resolveRelation(object, relationName = null) {
   const name = relationName || object.main;
   if (!name) throw new Error("KIR retyping requires a relation name");
-  if (object.rels?.[name]) return { name, rel: object.rels[name] };
-
-  const alias = object.relAlias?.[name];
-  if (alias && object.rels?.[alias]) return { name: alias, rel: object.rels[alias] };
-  if (alias && object.rels?.[name]) return { name, rel: object.rels[name] };
-  if (alias) {
-    for (const [k, rel] of Object.entries(object.rels || {})) {
-      if (object.relAlias?.[k] === alias) return { name: k, rel };
-    }
-  }
+  const found = findRelation(object.rels || {}, object.relAlias, name);
+  if (found) return found;
 
   throw new Error(`Relation '${name}' not found`);
 }
@@ -287,16 +257,14 @@ function relationLibraryWithTarget(object, targetRel) {
   };
 }
 
+const { type: _, ...STRUCTURAL_KIND } = PATTERN_KIND;
+const KIND_PATTERN = Object.fromEntries(
+  Object.entries(STRUCTURAL_KIND).map(([pattern, kind]) => [kind, pattern])
+);
+
 function addPropertyListToPatternGraph(graph, propertyList) {
-  const kindToPattern = {
-    any: "(...)",
-    "open-product": "{...}",
-    "open-union": "<...>",
-    "closed-product": "{}",
-    "closed-union": "<>"
-  };
   const nodes = propertyList.map(([kind]) =>
-    graph.addNewNode({ pattern: kindToPattern[kind] })
+    graph.addNewNode({ pattern: KIND_PATTERN[kind] })
   );
 
   propertyList.forEach(([, edges], nodeIndex) => {
@@ -306,6 +274,16 @@ function addPropertyListToPatternGraph(graph, propertyList) {
   });
 
   return nodes[0];
+}
+
+// Specializes a pattern of `rel`; on a type conflict the pattern stays as it is.
+function unifyWithPropertyList(rel, patternId, propertyList) {
+  const root = addPropertyListToPatternGraph(rel.typePatternGraph, propertyList);
+  try {
+    rel.typePatternGraph.unify("specialize", patternId, root);
+  } catch {
+    // Unification failure: keep the pattern unspecialized
+  }
 }
 
 export function cloneRelation(rel) {
@@ -334,19 +312,8 @@ export function cloneRelation(rel) {
   return result;
 }
 
-function findCallSites(exp) {
-  const calls = [];
-  function visit(node) {
-    if (!node) return;
-    if (node.op === "ref") calls.push(node);
-    if (node.comp) node.comp.forEach(visit);
-    if (node.items) node.items.forEach(visit);
-    if (node.union) node.union.forEach(visit);
-    if (node.product) node.product.forEach((item) => visit(item.exp));
-    if (node.fields) node.fields.forEach((item) => visit(item.expr));
-  }
-  visit(exp);
-  return calls;
+function findExps(exp, op) {
+  return [...(exp.op === op ? [exp] : []), ...childExps(exp).flatMap((child) => findExps(child, op))];
 }
 
 function findRelation(rels, relAlias, name) {
@@ -362,40 +329,16 @@ function findRelation(rels, relAlias, name) {
   return null;
 }
 
-function findDots(exp, res = []) {
-  if (!exp || typeof exp !== "object") return res;
-  if (exp.op === "dot") res.push(exp);
-  if (Array.isArray(exp.comp)) exp.comp.forEach((c) => findDots(c, res));
-  if (Array.isArray(exp.items)) exp.items.forEach((c) => findDots(c, res));
-  if (Array.isArray(exp.union)) exp.union.forEach((c) => findDots(c, res));
-  if (Array.isArray(exp.product)) {
-    exp.product.forEach((c) => findDots(c?.exp || c?.expr, res));
-  }
-  if (Array.isArray(exp.fields)) {
-    exp.fields.forEach((c) => findDots(c?.expr || c?.exp, res));
-  }
-  return res;
-}
-
-function getDotIndex(rel, dotExp) {
-  const label = dotExp.dot || dotExp.label;
-  if (!label) return -1;
-  const propList = expPatternPropertyList(rel, dotExp, 0);
-  if (Array.isArray(propList?.[0]?.[1])) {
-    return propList[0][1].findIndex(([l]) => l === label);
-  }
-  return -1;
+function dotIndex(rel, dotExp) {
+  const edges = expPatternPropertyList(rel, dotExp, 0)?.[0]?.[1];
+  return edges && dotExp.dot ? edges.findIndex(([label]) => label === dotExp.dot) : -1;
 }
 
 function relationLayoutSignature(rel) {
   const inPropList = relationPatternPropertyList(rel, 0);
   if (!Array.isArray(inPropList)) return "";
 
-  const dots = findDots(rel.def);
-  const dotIndices = dots.map((d) => {
-    const lbl = d.dot || d.label || "";
-    return [lbl, getDotIndex(rel, d)];
-  });
+  const dotIndices = findExps(rel.def, "dot").map((exp) => [exp.dot, dotIndex(rel, exp)]);
   return JSON.stringify([dotIndices, productShapeSignature(inPropList)]);
 }
 
@@ -469,12 +412,7 @@ export function specializeObjectRelations(object, entryRelationName = null, inpu
     }
 
     if (Array.isArray(argPropList) && argPropList.length > 0) {
-      const tInRoot = addPropertyListToPatternGraph(candidateRel.typePatternGraph, argPropList);
-      try {
-        candidateRel.typePatternGraph.unify("specialize", candidateRel.def.patterns[0], tInRoot);
-      } catch {
-        // Unification failure: keep target unspecialized
-      }
+      unifyWithPropertyList(candidateRel, candidateRel.def.patterns[0], argPropList);
     }
 
     if (relName === entry.name && (!entryCandidate || Array.isArray(argPropList))) {
@@ -482,37 +420,20 @@ export function specializeObjectRelations(object, entryRelationName = null, inpu
     }
 
     let anyCallChanged = false;
-    const calls = findCallSites(candidateRel.def);
-    for (const call of calls) {
-      const argPatternId = call.patterns?.[0];
-      if (argPatternId != null) {
-        const argRoot = candidateRel.typePatternGraph.find(argPatternId);
-        const childArgPropList = patternToPropertyList(
-          exportPatternGraph(candidateRel.typePatternGraph, argRoot)
-        );
-        const childSpecName = specializeRelation(call.ref, childArgPropList);
-        if (childSpecName !== call.ref) {
-          call.ref = childSpecName;
-          anyCallChanged = true;
-        }
+    for (const call of findExps(candidateRel.def, "ref")) {
+      const childArgPropList = expPatternPropertyList(candidateRel, call, 0);
+      if (childArgPropList == null) continue;
+      const childSpecName = specializeRelation(call.ref, childArgPropList);
+      if (childSpecName !== call.ref) {
+        call.ref = childSpecName;
+        anyCallChanged = true;
+      }
 
-        const childRel = newRels[childSpecName] || baseRels[childSpecName];
-        if (childRel) {
-          const outPatternId = childRel.def.patterns?.[1];
-          const retPatternId = call.patterns?.[1];
-          if (outPatternId != null && retPatternId != null) {
-            const outRoot = childRel.typePatternGraph.find(outPatternId);
-            const retPropList = patternToPropertyList(
-              exportPatternGraph(childRel.typePatternGraph, outRoot)
-            );
-            const rRetRoot = addPropertyListToPatternGraph(candidateRel.typePatternGraph, retPropList);
-            try {
-              candidateRel.typePatternGraph.unify("specialize", retPatternId, rRetRoot);
-            } catch {
-              // Keep existing call return pattern on unification error
-            }
-          }
-        }
+      const childRel = newRels[childSpecName] || baseRels[childSpecName];
+      const retPropList = childRel && relationPatternPropertyList(childRel, 1);
+      const retPatternId = call.patterns[1];
+      if (retPropList != null && retPatternId != null) {
+        unifyWithPropertyList(candidateRel, retPatternId, retPropList);
       }
     }
 
@@ -575,15 +496,18 @@ function expPatternPropertyList(rel, exp, index) {
   return patternToPropertyList(exportPatternGraph(rel.typePatternGraph, root));
 }
 
-export function retypeObjectRelationForBackend(object, relationName, inputPattern, options = {}) {
+function retypeTarget(object, relationName, inputPattern) {
   if (object?.format !== "k-object") {
     throw new Error("KIR retyping requires a k object");
   }
   if (!Array.isArray(inputPattern)) {
     throw new Error("KIR retyping requires an input pattern property list");
   }
+  return resolveRelation(object, relationName);
+}
 
-  const target = resolveRelation(object, relationName);
+export function retypeObjectRelationForBackend(object, relationName, inputPattern, options = {}) {
+  const target = retypeTarget(object, relationName, inputPattern);
   const specializedObject = specializeObjectRelations(object, target.name, inputPattern);
   const specializedRel = resolveRelation(specializedObject, target.name);
   const kir = objectToKIRP(specializedObject, options);
@@ -599,14 +523,7 @@ export function retypeObjectRelationForBackend(object, relationName, inputPatter
 }
 
 export function retypeObjectRelation(object, relationName, inputPattern, options = {}) {
-  if (object?.format !== "k-object") {
-    throw new Error("KIR retyping requires a k object");
-  }
-  if (!Array.isArray(inputPattern)) {
-    throw new Error("KIR retyping requires an input pattern property list");
-  }
-
-  const target = resolveRelation(object, relationName);
+  const target = retypeTarget(object, relationName, inputPattern);
   const source = `?${propertyListToFilter(inputPattern)} __kir_target__`;
   const helperRels = Object.keys(object.rels || {}).filter((k) => k !== "__main__");
   const retypedObject = hydrateObject(compileObject(source, {
