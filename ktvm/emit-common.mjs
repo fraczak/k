@@ -180,7 +180,7 @@ function entryKindCode(kind, missingKind) {
 }
 
 /** Rows of a table given as `packed_base64`, as `[w0, w1]` pairs, or null if it lists its entries. */
-export function unpackTableRows(t) {
+function unpackTableRows(t) {
   if (!t.packedBase64) return null;
   const words = unpackInt32Base64(t.packedBase64);
   const stride = t.props?.stride || 2;

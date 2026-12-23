@@ -19,7 +19,6 @@ import {
   isUnitSchema,
   productFields,
   schemasEquivalent,
-  subPlist,
   unionTagInfo
 } from "./schema.mjs";
 import {

@@ -16,7 +16,6 @@
 
 import { KTVMSchemaError, S, cloneAst, createModule, walkStmts } from "./ast.mjs";
 import {
-  compareLabels,
   compileSchemaExprToPlist,
   intersectSchemas,
   isClosedPlist,

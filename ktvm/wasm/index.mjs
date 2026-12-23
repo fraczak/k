@@ -12,7 +12,6 @@ import { linkPolymorphicWasm, readPolymorphicWasmPlan } from "../../backends/was
 import { adaptPolymorphicInput, restorePolymorphicOutput } from "../../codecs/runtime/polymorphic-wire.mjs";
 import { checkCarrierInterface, planPolymorphicRelation } from "../../objects/polymorphic.mjs";
 import { validateModule } from "../validator.mjs";
-import { specializeKTVM } from "../specialize.mjs";
 import { optimizeKTVM } from "../optimize/index.mjs";
 import { compileKIRToKTVM } from "../lower-kir.mjs";
 import { KTVMQuotaError, KTVMSchemaError } from "../ast.mjs";
