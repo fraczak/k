@@ -49,6 +49,10 @@ function isVariant(value) {
     Object.hasOwn(value, "value");
 }
 
+export function isUnit(value) {
+  return isProduct(value) && Object.keys(value.product).length === 0;
+}
+
 function isValue(value) {
   return isProduct(value) || isVariant(value);
 }
@@ -65,22 +69,24 @@ function toVector(m) {
   return vector;
 }
 
-function cloneSubpattern(pattern, root = 0) {
-  if (!pattern || pattern.length === 0) return null;
-  const visited = new Map();
-  const nodes = [];
-
-  function visit(nodeId) {
-    if (visited.has(nodeId)) return visited.get(nodeId);
+// Returns a function that copies the node it is given, and all below it, from pattern to nodes.
+function patternCopier(pattern, nodes) {
+  const copied = new Map();
+  return function copy(nodeId) {
+    if (copied.has(nodeId)) return copied.get(nodeId);
     const newId = nodes.length;
-    visited.set(nodeId, newId);
+    copied.set(nodeId, newId);
     const [kind, edges] = pattern[nodeId];
     nodes.push([kind, []]);
-    nodes[newId][1] = edges.map(([label, target]) => [label, visit(target)]);
+    nodes[newId][1] = edges.map(([label, target]) => [label, copy(target)]);
     return newId;
-  }
+  };
+}
 
-  visit(root);
+function cloneSubpattern(pattern, root = 0) {
+  if (!pattern || pattern.length === 0) return null;
+  const nodes = [];
+  patternCopier(pattern, nodes)(root);
   return nodes;
 }
 
@@ -114,23 +120,13 @@ function mergePatterns(declared, observed) {
   if (!declared || declared.length === 0) return observed;
   if (!observed || observed.length === 0) return declared;
   const nodes = [];
-  const cloneMemo = new Map();
   const mergeMemo = new Map();
-
-  function cloneInto(sourceTag, pattern, nodeId) {
-    const key = `${sourceTag}:${nodeId}`;
-    if (cloneMemo.has(key)) return cloneMemo.get(key);
-    const newId = nodes.length;
-    cloneMemo.set(key, newId);
-    const [kind, edges] = pattern[nodeId];
-    nodes.push([kind, []]);
-    nodes[newId][1] = edges.map(([label, target]) => [label, cloneInto(sourceTag, pattern, target)]);
-    return newId;
-  }
+  const copyDeclared = patternCopier(declared, nodes);
+  const copyObserved = patternCopier(observed, nodes);
 
   function visit(declaredId, observedId) {
-    if (declaredId == null) return cloneInto("o", observed, observedId);
-    if (observedId == null) return cloneInto("d", declared, declaredId);
+    if (declaredId == null) return copyObserved(observedId);
+    if (observedId == null) return copyDeclared(declaredId);
 
     const key = `${declaredId}|${observedId}`;
     if (mergeMemo.has(key)) return mergeMemo.get(key);
@@ -138,9 +134,8 @@ function mergePatterns(declared, observed) {
     const [declaredKind, declaredEdges] = declared[declaredId];
     const [observedKind, observedEdges] = observed[observedId];
 
-    if (declaredKind === "any") return cloneInto("o", observed, observedId);
-    if (observedKind === "any") return cloneInto("d", declared, declaredId);
-    if (declaredKind !== observedKind) return cloneInto("d", declared, declaredId);
+    if (declaredKind === "any") return copyObserved(observedId);
+    if (observedKind === "any" || declaredKind !== observedKind) return copyDeclared(declaredId);
 
     const newId = nodes.length;
     mergeMemo.set(key, newId);
@@ -187,8 +182,7 @@ class Value {
         tags.push(pLabel(curr.tag));
         curr = curr.value;
       }
-      const base = curr ? curr.toString() : "";
-      return tags.length === 0 ? base : `${base}|${tags.reverse().join("|")}`;
+      return `${curr ? curr.toString() : ""}|${tags.reverse().join("|")}`;
     }
     if (isProduct(this)) {
       return `{${Object.entries(this.product).map(([k, v]) => `${JSON.stringify(k)}:${v.toString()}`).join(',')}}`;
@@ -198,35 +192,16 @@ class Value {
 
   toJSON() {
     if (isVariant(this)) {
-      if (
-        isProduct(this.value) &&
-        Object.keys(this.value.product).length === 0
-      ) {
-        return this.tag;
-      }
       const tags = [];
       let curr = this;
-      while (isVariant(curr)) {
-        if (
-          isProduct(curr.value) &&
-          Object.keys(curr.value.product).length === 0
-        ) {
-          let res = curr.tag;
-          for (let i = tags.length - 1; i >= 0; i--) {
-            res = { [tags[i]]: res };
-          }
-          return res;
-        }
+      while (isVariant(curr) && !isUnit(curr.value)) {
         tags.push(curr.tag);
         curr = curr.value;
       }
-      let res = curr
-        ? (typeof curr.toJSON === "function" ? curr.toJSON() : curr)
-        : null;
-      for (let i = tags.length - 1; i >= 0; i--) {
-        res = { [tags[i]]: res };
-      }
-      return res;
+      let result = curr || null;
+      if (isVariant(curr)) result = curr.tag;
+      else if (typeof curr?.toJSON === "function") result = curr.toJSON();
+      return tags.reduceRight((inner, tag) => ({ [tag]: inner }), result);
     }
     if (!isProduct(this)) return { type: this.type };
     let vector = toVector(this.product);

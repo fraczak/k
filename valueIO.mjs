@@ -1,6 +1,6 @@
 // Textual K values. The parser and printer share the wire codecs' string[].
 import { parse as parseValueText } from "./valueParser.mjs";
-import { fromObject, isProduct, isVariant } from "./Value.mjs";
+import { fromObject, isProduct, isUnit, isVariant } from "./Value.mjs";
 import { STRING_PATTERN_PROPERTY_LIST, stringValueToText } from "./codecs/string-codec.mjs";
 import { schemasEquivalent } from "./ktvm/schema.mjs";
 
@@ -45,7 +45,7 @@ export function printValue(value) {
         }
       }
       const label = labelText(v.tag);
-      if (isProduct(v.value) && Object.keys(v.value.product).length === 0) {
+      if (isUnit(v.value)) {
         out.push(label);
       } else {
         out.push("{", label, ":");
