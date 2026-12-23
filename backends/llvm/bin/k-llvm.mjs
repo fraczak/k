@@ -55,49 +55,24 @@ function helpText() {
   ].join("\n");
 }
 
-let cachedFingerprint = null;
-function getBackendFingerprint() {
-  if (cachedFingerprint != null) return cachedFingerprint;
+function sha256(parts) {
   const hash = crypto.createHash("sha256");
-  for (const relPath of [
+  for (const part of parts) {
+    hash.update(part);
+    hash.update("\0");
+  }
+  return hash.digest("hex");
+}
+
+function getBackendFingerprint() {
+  const files = [
     "src/llvm.mjs",
     "src/kvm2llvm.mjs",
     "src/executable.mjs",
     "runtime/krt.c",
     "runtime/krt.h"
-  ]) {
-    const full = path.join(root, relPath);
-    if (fs.existsSync(full)) {
-      hash.update(relPath);
-      hash.update("\0");
-      hash.update(fs.readFileSync(full));
-      hash.update("\0");
-    }
-  }
-  cachedFingerprint = hash.digest("hex").slice(0, 16);
-  return cachedFingerprint;
-}
-
-function computeCacheKey({
-  fingerprint,
-  inputKey,
-  relation,
-  inputPattern,
-  clangOpt
-}) {
-  const hash = crypto.createHash("sha256");
-  hash.update("k-llvm-runner-v1\0");
-  hash.update(fingerprint);
-  hash.update("\0");
-  hash.update(String(relation || ""));
-  hash.update("\0");
-  hash.update(JSON.stringify(inputPattern || null));
-  hash.update("\0");
-  hash.update("monomorphic\0");
-  hash.update(String(clangOpt || ""));
-  hash.update("\0");
-  hash.update(inputKey);
-  return hash.digest("hex");
+  ];
+  return sha256(files.flatMap((relPath) => [relPath, fs.readFileSync(path.join(root, relPath))])).slice(0, 16);
 }
 
 function runNativeExecutable(exePath, inputBuffer, { trusted = false } = {}) {
@@ -163,19 +138,18 @@ async function main(args) {
 
   if (!values["--no-cache"]) {
     fs.mkdirSync(cacheDir, { recursive: true });
-    const fingerprint = getBackendFingerprint();
-    const inputKey = JSON.stringify({
-      programInput,
-      libraries: libraries.map((lib) => Object.keys(lib.rels || {})),
-      useSpecs
-    });
-    const key = computeCacheKey({
-      fingerprint,
-      inputKey,
-      relation,
-      inputPattern: inputEnvelopePattern,
-      clangOpt
-    });
+    const key = sha256([
+      "k-llvm-runner-v1",
+      getBackendFingerprint(),
+      relation || "",
+      JSON.stringify(inputEnvelopePattern),
+      clangOpt,
+      JSON.stringify({
+        programInput,
+        libraries: libraries.map((lib) => Object.keys(lib.rels || {})),
+        useSpecs
+      })
+    ]);
     exePath = path.join(cacheDir, `${key}.exe`);
     if (!fs.existsSync(exePath)) {
       const tmpPath = path.join(cacheDir, `${key}.${process.pid}.tmp`);
