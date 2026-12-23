@@ -1,4 +1,4 @@
-import { cloneRelation } from "../kir.mjs";
+import { cloneRelation, findExps } from "../kir.mjs";
 import { ABSENT_LABEL, PRESENT_LABEL } from "../codecs/runtime/polymorphic-wire.mjs";
 
 function nodesWithPresence(graph, labels) {
@@ -28,27 +28,13 @@ function nodesWithPresence(graph, labels) {
   return affected;
 }
 
-function hasAffectedCodeTest(exp, graph, affected) {
-  switch (exp.op) {
-    case "code":
-      return affected.has(graph.find(exp.patterns[0]));
-    case "comp":
-    case "union":
-      return exp[exp.op].some((child) => hasAffectedCodeTest(child, graph, affected));
-    case "product":
-      return exp.product.some(({ exp: child }) => hasAffectedCodeTest(child, graph, affected));
-    default:
-      return false;
-  }
-}
-
 // Each selected field label has the same representation in projections,
 // products and relation calls. Retaining a product retains its presence bits.
 export function liftProductPresence(rel, labels) {
   const original = rel.typePatternGraph;
   const affected = nodesWithPresence(original, labels);
   if (affected.size === 0) return rel;
-  if (hasAffectedCodeTest(rel.def, original, affected)) return null;
+  if (findExps(rel.def, "code").some(({ patterns }) => affected.has(original.find(patterns[0])))) return null;
 
   const lifted = cloneRelation(rel);
   const graph = lifted.typePatternGraph;
@@ -91,7 +77,7 @@ export function liftProductPresence(rel, labels) {
           { op: "div", div: PRESENT_LABEL, patterns: [option, output] }
         ] };
       }
-      case "product": {
+      case "product":
         return { ...exp, product: exp.product.map(({ label, exp: child }) => {
           const expression = rewrite(child);
           if (!labels.has(label)) return { label, exp: expression };
@@ -102,7 +88,6 @@ export function liftProductPresence(rel, labels) {
             { op: "vid", vid: PRESENT_LABEL, patterns: [payload, option] }
           ] } };
         }) };
-      }
       case "comp":
       case "union":
         return { ...exp, [exp.op]: exp[exp.op].map(rewrite) };

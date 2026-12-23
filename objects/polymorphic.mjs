@@ -1,4 +1,4 @@
-import { relationBoundaryPropertyList, resolveRelation } from "../kir.mjs";
+import { findExps, relationBoundaryPropertyList, resolveRelation } from "../kir.mjs";
 import {
   buildPolymorphicPlan, isPolymorphicAdapterLabel, UnsupportedPolymorphicRelationError
 } from "../codecs/runtime/polymorphic-wire.mjs";
@@ -22,22 +22,7 @@ function checkDerivation(object, entry) {
         throw new TypeError("Relation uses an internal handle carrier label");
       }
     }
-    const expressions = [rel.def];
-    while (expressions.length) {
-      const exp = expressions.pop();
-      switch (exp.op) {
-        case "ref":
-          pending.push(resolveRelation(object, exp.ref));
-          break;
-        case "comp":
-        case "union":
-          for (const child of exp[exp.op]) expressions.push(child);
-          break;
-        case "product":
-          for (const field of exp.product) expressions.push(field.exp);
-          break;
-      }
-    }
+    for (const { ref } of findExps(rel.def, "ref").reverse()) pending.push(resolveRelation(object, ref));
   }
   return relations;
 }
