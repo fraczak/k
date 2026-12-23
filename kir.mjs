@@ -319,7 +319,7 @@ export function cloneRelation(rel) {
   return result;
 }
 
-function findExps(exp, op) {
+export function findExps(exp, op) {
   return [...(exp.op === op ? [exp] : []), ...childExps(exp).flatMap((child) => findExps(child, op))];
 }
 

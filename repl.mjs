@@ -7,6 +7,7 @@ import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import { argv, exit, stdin, stdout } from "node:process";
 
+import { isMainEntrypoint as isMainModule } from "./codecs/runtime/cli-entry.mjs";
 import { annotate, parse } from "./index.mjs";
 import run, { constrainWithPattern, run_rel } from "./run.mjs";
 import {
@@ -14,32 +15,22 @@ import {
 } from "./backends/wasm/src/wasm.mjs";
 import { compileObjectToKTVMWasm, instantiateKTVMWasm } from "./ktvm/wasm/index.mjs";
 import { KTVMSchemaError } from "./ktvm/ast.mjs";
-import { relationBoundaryPropertyList, relationPatternPropertyList, specializeObjectRelations } from "./kir.mjs";
+import {
+  findExps, relationBoundaryPropertyList, relationPatternPropertyList, specializeObjectRelations
+} from "./kir.mjs";
 import { compareLabels, isClosedPlist } from "./ktvm/schema.mjs";
 import { decodeEnvelopedWireToValue, encodeValueToEnvelopedWire } from "./ktvm/wire.mjs";
 import {
   DEFAULT_REPL_ENGINE, REPL_ENGINES, REPL_ENGINE_ALIASES, REPL_ENGINE_NAMES,
   resolveEngine
 } from "./repl-engines.mjs";
-import { exportPatternGraph } from "./codecs/runtime/codec.mjs";
 import { encodeToWire } from "./codecs/runtime/prefix-codec.mjs";
 import { UnsupportedPolymorphicRelationError } from "./codecs/runtime/polymorphic-wire.mjs";
-import { patternToPropertyList } from "./codecs/runtime/pattern-json.mjs";
 import codes from "./codes.mjs";
 import { Value, isProduct, isVariant, withPattern } from "./Value.mjs";
 import { patternFromFilter } from "./codecs/runtime/pattern-k.mjs";
-if (typeof globalThis !== "undefined") {
-  globalThis.Value = Value;
-  globalThis.isProduct = isProduct;
-  globalThis.isVariant = isVariant;
-  globalThis.patternFromFilter = patternFromFilter;
-}
-import {
-  patternGraphToCanonical,
-  patterns2filters,
-  prettyCode,
-  prettyFilter
-} from "./pretty.mjs";
+import { libraryHash } from "./libraries.mjs";
+import { prettyFilter } from "./pretty.mjs";
 import {
   canonicalBoundaryFilterSources,
   instantiateCanonicalFilter,
@@ -73,6 +64,9 @@ import {
   valueForPattern,
   ensureEnveloped
 } from "./repl-codecs.mjs";
+
+// Codec modules can use these without imports.
+Object.assign(globalThis, { Value, isProduct, isVariant, patternFromFilter });
 
 const NAME_RE = /^[a-zA-Z0-9_+-][a-zA-Z0-9_?!+-]*$/;
 const COMMAND_NAMES = [
@@ -152,90 +146,44 @@ function restoreCodes(state) {
   codes.load(state.codes);
 }
 
-function aliasLine(kind, name, hash) {
-  if (!NAME_RE.test(name)) return null;
-  const body = hash.startsWith("@") ? hash.slice(1) : hash;
-  return `${name} = @${body};`;
+function hashReference(hash) {
+  return hash.startsWith("@") ? hash : `@${hash}`;
 }
 
-function shouldOmitAlias(name, omit) {
-  if (!omit) return false;
-  if (omit instanceof Set) return omit.has(name);
-  if (typeof omit === "string") return name === omit;
-  return false;
+function namedPattern(state, name) {
+  return state.patterns?.[name] || state.patterns?.[state.patternAliases?.[name]];
 }
 
-function aliasPreamble(state, omit = null) {
+function aliasPreamble(state, omit = new Set()) {
   const lines = [];
   for (const [name, hash] of Object.entries(state.relAliases).sort()) {
-    if (!shouldOmitAlias(name, omit)) {
-      lines.push(aliasLine("rel", name, hash));
+    if (NAME_RE.test(name) && !omit.has(name)) {
+      lines.push(`${name} = ${hashReference(hash)};`);
     }
   }
-  for (const [name, hash] of Object.entries(
-    state.patternAliases || {}
-  ).sort()) {
-    if (
-      name.startsWith("@") ||
-      name === hash ||
-      shouldOmitAlias(name, omit)
-    ) {
-      continue;
-    }
-    const pat = state.patterns?.[name] || state.patterns?.[hash];
+  for (const [name, hash] of Object.entries(state.patternAliases || {}).sort()) {
+    if (name.startsWith("@") || name === hash || omit.has(name)) continue;
+    const pat = namedPattern(state, name);
     const params = pat?.params || [];
-    const paramStr =
-      params.length > 0 ? `[${params.join(", ")}]` : "[]";
-    const body = hash.startsWith("@") ? hash.slice(1) : hash;
     const info = resolvePatternCanonicalInfo(state, name, pat);
-    const args = info?.aliasArgs || pat?._aliasArgs || params;
-    const argStr =
-      args && args.length > 0 ? `[${args.join(", ")}]` : paramStr;
-    lines.push(`${name}${paramStr} = @${body}${argStr};`);
+    const args = info.aliasArgs || pat?._aliasArgs || [];
+    lines.push(`${name}[${params.join(", ")}] = ${hashReference(hash)}[${(args.length > 0 ? args : params).join(", ")}];`);
   }
-  return lines.filter(Boolean).join("\n");
+  return lines.join("\n");
 }
 
 function preambleLineCount(preamble) {
-  if (!preamble) return 0;
-  return preamble.split("\n").length;
-}
-
-function remapLineNumber(line, offset) {
-  return Math.max(1, line - offset);
+  return preamble ? preamble.split("\n").length : 0;
 }
 
 function remapDiagnosticMessage(message, lineOffset) {
-  if (!lineOffset) return message;
-
-  let rewritten = message.replace(
-    /\(lines (\d+):(\d+)(?:\.\.\.(\d+):(\d+))?\)/g,
-    (_, startLine, startCol, endLine, endCol) => {
-      const remStart = remapLineNumber(Number(startLine), lineOffset);
-      if (endLine != null && endCol != null) {
-        const remEnd = remapLineNumber(Number(endLine), lineOffset);
-        return `(lines ${remStart}:${startCol}...${remEnd}:${endCol})`;
-      }
-      return `(lines ${remStart}:${startCol})`;
-    }
-  );
-
-  rewritten = rewritten.replace(
-    /(?:Parse|Lexical) error on line (\d+):/g,
-    (_, line) =>
-      `Parse error on line ${remapLineNumber(Number(line), lineOffset)}:`
-  );
-
-  rewritten = rewritten.replace(
-    /(?<!\()lines (\d+):(\d+)\.\.\.(\d+):(\d+)/g,
-    (_, startLine, startCol, endLine, endCol) => {
-      const remStart = remapLineNumber(Number(startLine), lineOffset);
-      const remEnd = remapLineNumber(Number(endLine), lineOffset);
-      return `lines ${remStart}:${startCol}...${remEnd}:${endCol}`;
-    }
-  );
-
-  return rewritten;
+  const remap = (line) => Math.max(1, Number(line) - lineOffset);
+  return message
+    .replace(
+      /\(lines \d+:\d+(?:\.\.\.\d+:\d+)?\)|(?<!\()lines \d+:\d+\.\.\.\d+:\d+/g,
+      (range) => range.replace(/\d+(?=:)/g, remap)
+    )
+    .replace(/(?:Parse|Lexical) error on line (\d+):/g, (_, line) => `Parse error on line ${remap(line)}:`);
 }
 
 function remapError(error, lineOffset) {
@@ -249,47 +197,32 @@ function remapError(error, lineOffset) {
   return remapped;
 }
 
-function compileWithOptionalIdentity(source, options) {
+// Calls `read` with `source`, and with "()" as the main expression when it only has definitions.
+function withOptionalIdentity(source, read) {
   try {
-    return hydrateObject(compileLibrary(source, options));
+    return read(source);
   } catch (error) {
     if (!/got 'EOF'|Expecting/.test(error.message)) throw error;
-    return hydrateObject(compileLibrary(`${ensureSemicolon(source)}\n()`, options));
+    return read(`${ensureSemicolon(source)}\n()`);
   }
 }
 
-function annotateWithOptionalIdentity(source, options) {
-  try {
-    return annotate(source, options);
-  } catch (error) {
-    if (!/got 'EOF'|Expecting/.test(error.message)) throw error;
-    return annotate(`${ensureSemicolon(source)}\n()`, options);
-  }
+function metaEntry(meta, hash, type, details = {}) {
+  meta[hash] ||= { type, ...details, origins: [] };
+  if (type != null) meta[hash].type ??= type;
+  return meta[hash];
 }
 
 function mergeMeta(state, meta = {}) {
   for (const [hash, entry] of Object.entries(meta)) {
-    const origins = entry?.origins || [];
-    const entryType = entry?.type;
-    if (!state.meta[hash]) state.meta[hash] = { type: entryType, origins: [] };
-    if (state.meta[hash].type == null && entryType != null) state.meta[hash].type = entryType;
-    state.meta[hash].origins.push(...origins.map((origin) => ({ ...origin })));
+    const { origins } = metaEntry(state.meta, hash, entry?.type);
+    origins.push(...(entry?.origins || []).map((origin) => ({ ...origin })));
   }
 }
 
-function rememberOrigin(state, hash, name, type, source = "<repl>") {
-  if (!state.meta[hash]) state.meta[hash] = { type, origins: [] };
-  if (state.meta[hash].type == null) state.meta[hash].type = type;
-  const existing = state.meta[hash].origins.find((origin) =>
-    origin.name === name
-  );
-  if (!existing) {
-    state.meta[hash].origins.push({
-      source,
-      name,
-      compiledAt: new Date().toISOString()
-    });
-  }
+function rememberOrigin(meta, hash, type, origin) {
+  const { origins } = metaEntry(meta, hash, type);
+  if (!origins.some(({ name }) => name === origin.name)) origins.push(origin);
 }
 
 function recoverAliasesFromMeta(state, lib) {
@@ -337,6 +270,7 @@ function mergeLibrary(state, lib, source = "<load>", options = {}) {
   mergeMeta(state, lib.meta);
 
   if (loadAliases) {
+    const compiledAt = new Date().toISOString();
     state.relAliases = { ...state.relAliases, ...(lib.relAlias || {}) };
     for (const [name, hash] of Object.entries(lib.relAlias || {})) {
       if (
@@ -344,60 +278,33 @@ function mergeLibrary(state, lib, source = "<load>", options = {}) {
         NAME_RE.test(name) &&
         hash in state.rels
       ) {
-        state.relAliases[name] = hash;
-        rememberOrigin(state, hash, name, "rel", source);
+        rememberOrigin(state.meta, hash, "rel", { source, name, compiledAt });
       }
     }
     for (const [name, hash] of Object.entries(lib.patternAlias || {})) {
       if (NAME_RE.test(name)) {
         state.patternAliases[name] = hash;
-        rememberOrigin(state, hash, name, "pattern", source);
+        rememberOrigin(state.meta, hash, "pattern", { source, name, compiledAt });
       }
     }
     recoverAliasesFromMeta(state, lib);
-    if (state.typeAliases.string && !state.typeAliases.utf8) {
-      state.typeAliases.utf8 = state.typeAliases.string;
-    } else if (state.typeAliases.utf8 && !state.typeAliases.string) {
-      state.typeAliases.string = state.typeAliases.utf8;
-    }
-    if (state.typeAliases.float64 && !state.typeAliases.ieee) {
-      state.typeAliases.ieee = state.typeAliases.float64;
-    } else if (state.typeAliases.ieee && !state.typeAliases.float64) {
-      state.typeAliases.float64 = state.typeAliases.ieee;
+    for (const [name, synonym] of [["string", "utf8"], ["float64", "ieee"]]) {
+      const hash = state.typeAliases[name] || state.typeAliases[synonym];
+      if (hash) {
+        state.typeAliases[name] ||= hash;
+        state.typeAliases[synonym] ||= hash;
+      }
     }
   }
   restoreCodes(state);
 }
 
 function reachableRelations(rels, roots) {
-  const reachable = new Set();
-  const queue = [...roots];
-
-  function walkExp(exp) {
-    if (!exp) return;
-    switch (exp.op) {
-      case "ref":
-        if (exp.ref in rels && !reachable.has(exp.ref)) queue.push(exp.ref);
-        break;
-      case "comp":
-        exp.comp.forEach(walkExp);
-        break;
-      case "union":
-        exp.union.forEach(walkExp);
-        break;
-      case "product":
-        exp.product.forEach(({ exp: child }) => walkExp(child));
-        break;
-    }
+  const reachable = new Set(roots);
+  for (const hash of reachable) {
+    if (!(hash in rels)) continue;
+    for (const { ref } of findExps(rels[hash].def, "ref")) reachable.add(ref);
   }
-
-  while (queue.length > 0) {
-    const hash = queue.shift();
-    if (reachable.has(hash) || !(hash in rels)) continue;
-    reachable.add(hash);
-    walkExp(rels[hash].def);
-  }
-
   return Object.fromEntries(
     Object.entries(rels).filter(([hash]) => reachable.has(hash))
   );
@@ -405,61 +312,25 @@ function reachableRelations(rels, roots) {
 
 function savedLibrary(state) {
   const meta = cloneJSON(state.meta);
-  const now = new Date().toISOString();
-  for (const [name, hash] of Object.entries(state.typeAliases)) {
-    if (!meta[hash]) meta[hash] = { type: "code", origins: [] };
-    if (meta[hash].type == null) meta[hash].type = "code";
-    if (!meta[hash].origins.some((o) => o.name === name)) {
-      meta[hash].origins.push({
-        source: "<repl>",
-        name,
-        compiledAt: now
-      });
+  const source = "<repl>";
+  const compiledAt = new Date().toISOString();
+  for (const [type, aliases] of [["code", state.typeAliases], ["rel", state.relAliases]]) {
+    for (const [name, hash] of Object.entries(aliases)) {
+      rememberOrigin(meta, hash, type, { source, name, compiledAt });
     }
   }
-  for (const [name, hash] of Object.entries(state.relAliases)) {
-    if (!meta[hash]) meta[hash] = { type: "rel", origins: [] };
-    if (meta[hash].type == null) meta[hash].type = "rel";
-    if (!meta[hash].origins.some((o) => o.name === name)) {
-      meta[hash].origins.push({
-        source: "<repl>",
-        name,
-        compiledAt: now
-      });
-    }
-  }
-  for (const [name, hash] of Object.entries(
-    state.patternAliases || {}
-  )) {
-    const pat = state.patterns?.[name] || state.patterns?.[hash];
+  for (const [name, hash] of Object.entries(state.patternAliases || {})) {
+    const pat = namedPattern(state, name);
     const info = resolvePatternCanonicalInfo(state, name, pat);
-    if (!meta[hash]) {
-      meta[hash] = {
-        type: "pattern",
-        params: info.canonicalParams || pat?.params || [],
-        origins: []
-      };
-    }
-    if (meta[hash].type == null) meta[hash].type = "pattern";
-    if (!meta[hash].params && info.canonicalParams) {
-      meta[hash].params = info.canonicalParams;
-    }
-    const existing = meta[hash].origins.find((o) => o.name === name);
+    const params = pat?.params || [];
+    const entry = metaEntry(meta, hash, "pattern", { params: info.canonicalParams || params });
+    if (info.canonicalParams) entry.params ||= info.canonicalParams;
+    const existing = entry.origins.find((o) => o.name === name);
     if (!existing) {
-      meta[hash].origins.push({
-        source: "<repl>",
-        name,
-        params: pat?.params || [],
-        aliasArgs: info.aliasArgs || pat?.params || [],
-        compiledAt: now
-      });
+      entry.origins.push({ source, name, params, aliasArgs: info.aliasArgs || params, compiledAt });
     } else {
-      if (!existing.params && pat?.params) {
-        existing.params = pat.params;
-      }
-      if (!existing.aliasArgs && info.aliasArgs) {
-        existing.aliasArgs = info.aliasArgs;
-      }
+      if (pat?.params) existing.params ||= pat.params;
+      if (info.aliasArgs) existing.aliasArgs ||= info.aliasArgs;
     }
   }
   const rels = reachableRelations(state.rels, Object.values(state.relAliases));
@@ -484,18 +355,10 @@ function savedLibrary(state) {
 }
 
 function executableObject(state, mainExpression) {
-  const main = (mainExpression || state.lastMain || "").trim();
-  if (!main) {
-    throw new Error(
-      ":ko file expr requires a main expression unless one has " +
-      "already been evaluated or defined"
-    );
-  }
-
   restoreCodes(state);
   const preamble = aliasPreamble(state);
   try {
-    return compileObject([preamble, main].filter(Boolean).join("\n"), {
+    return compileObject([preamble, mainExpression].filter(Boolean).join("\n"), {
       source: "<repl>",
       libraries: [stateLibrary(state)],
       patterns: state.patterns
@@ -508,8 +371,8 @@ function executableObject(state, mainExpression) {
 }
 
 function resolveRel(state, name) {
-  const hash = state.relAliases[name] || (name.startsWith("@") ? name : null);
-  return hash ? { hash, rel: state.rels[hash] } : { hash: null, rel: null };
+  const hash = libraryHash(state.relAliases, name);
+  return { hash, rel: state.rels[hash] };
 }
 
 function listAliases(aliases) {
@@ -534,100 +397,50 @@ function resolvePatternCanonicalName(state, name, pat) {
   return resolvePatternCanonicalInfo(state, name, pat).hash;
 }
 
+function patternBody(pat) {
+  return pat?.filter ? prettyFilter(pat.filter) : "()";
+}
+
 function prettyPattern(name, pat, state = null) {
   const info = resolvePatternCanonicalInfo(state, name, pat);
   const isHash = typeof name === "string" && name.startsWith("@");
+  const canonicalPat = info.hash ? state?.patterns?.[info.hash] : null;
 
-  const paramList =
-    isHash && (info.canonicalParams || pat?.params)
-      ? (info.canonicalParams || pat.params)
-      : (pat?.params || info.params || []);
-  const params = paramList.join(", ");
-
+  const params = (isHash && info.canonicalParams) || pat?.params || info.params || [];
   const aliasArgs = info.aliasArgs || pat?.params || [];
-  const canonicalAst =
-    info.canonicalFilterAst ||
-    (info.hash ? state?.patterns?.[info.hash]?._canonicalFilterAst : null);
-  const canonicalParams =
-    info.canonicalParams ||
-    (info.hash ? state?.patterns?.[info.hash]?._graphParams : null) ||
-    [];
+  const canonicalAst = info.canonicalFilterAst || canonicalPat?._canonicalFilterAst;
+  const canonicalParams = info.canonicalParams || canonicalPat?._graphParams || [];
 
-  let filterStr;
-  if (isHash) {
-    filterStr =
-      info.def || (pat?.filter ? prettyFilter(pat.filter) : "()");
-  } else if (canonicalAst) {
-    filterStr = prettyFilter(
-      instantiateCanonicalFilter(canonicalAst, canonicalParams, aliasArgs)
-    );
-  } else {
-    filterStr =
-      info.def || (pat?.filter ? prettyFilter(pat.filter) : "()");
-  }
-
-  const argStr = aliasArgs.join(", ");
+  const body = isHash || !canonicalAst
+    ? info.def || patternBody(pat)
+    : prettyFilter(instantiateCanonicalFilter(canonicalAst, canonicalParams, aliasArgs));
   const suffix =
-    info.hash && !isHash ? `  -- ${info.hash}[${argStr}]` : "";
-  return `${name}[${params}] = ${filterStr};${suffix}`;
+    info.hash && !isHash ? `  -- ${info.hash}[${aliasArgs.join(", ")}]` : "";
+  return `${name}[${params.join(", ")}] = ${body};${suffix}`;
+}
+
+function paramList(params) {
+  return `[${params.join(",")}]`;
+}
+
+// The named patterns that have a canonical hash, in order of their names.
+function canonicalAliases(state) {
+  const names = new Set([
+    ...Object.keys(state?.patternAliases || {}),
+    ...Object.keys(state?.patterns || {})
+  ]);
+  return [...names].filter((name) => !name.startsWith("@")).sort().flatMap((name) => {
+    const pat = namedPattern(state, name);
+    const info = resolvePatternCanonicalInfo(state, name, pat);
+    const hash = info.hash || state?.patternAliases?.[name];
+    if (!hash) return [];
+    const params = pat?.params || [];
+    return [{ hash, info, alias: `${name}${paramList(params)}`, args: paramList(info.aliasArgs || params) }];
+  });
 }
 
 function listPatternAliases(state) {
-  const aliases = [];
-  const names = [
-    ...new Set([
-      ...Object.keys(state?.patternAliases || {}),
-      ...Object.keys(state?.patterns || {})
-    ])
-  ].filter((name) => !name.startsWith("@")).sort();
-
-  for (const name of names) {
-    const pat =
-      state?.patterns?.[name] ||
-      (state?.patternAliases?.[name]
-        ? state?.patterns?.[state.patternAliases[name]]
-        : null);
-    const info = resolvePatternCanonicalInfo(state, name, pat);
-    const hash =
-      info?.hash || state?.patternAliases?.[name] || null;
-    if (!hash) continue;
-    const formalParams = pat?.params || [];
-    const paramStr =
-      formalParams.length > 0
-        ? `[${formalParams.join(",")}]`
-        : "[]";
-    const args = info?.aliasArgs || formalParams;
-    const argStr =
-      args.length > 0
-        ? `[${args.join(",")}]`
-        : "[]";
-    aliases.push(`${name}${paramStr} = ${hash}${argStr}`);
-  }
-  if (aliases.length === 0) return "(none)";
-  return aliases.join("\n");
-}
-
-function collectRelFilterPairs(exp, pairs = []) {
-  if (!exp) return pairs;
-  switch (exp.op) {
-    case "filter":
-      if (exp.patterns?.length >= 2) {
-        pairs.push([exp.patterns[0], exp.patterns[1]]);
-      }
-      break;
-    case "comp":
-      exp.comp.forEach((child) => collectRelFilterPairs(child, pairs));
-      break;
-    case "union":
-      exp.union.forEach((child) => collectRelFilterPairs(child, pairs));
-      break;
-    case "product":
-      exp.product.forEach(({ exp: child }) =>
-        collectRelFilterPairs(child, pairs)
-      );
-      break;
-  }
-  return pairs;
+  return canonicalAliases(state).map(({ hash, alias, args }) => `${alias} = ${hash}${args}`).join("\n") || "(none)";
 }
 
 function registerRelationPatterns(state) {
@@ -643,7 +456,9 @@ function registerRelationPatterns(state) {
     if (rel.typePatternGraph && rel.def?.patterns?.length >= 2) {
       const pairs = [
         [rel.def.patterns[0], rel.def.patterns[1]],
-        ...collectRelFilterPairs(rel.def)
+        ...findExps(rel.def, "filter")
+          .filter(({ patterns }) => patterns?.length >= 2)
+          .map(({ patterns }) => [patterns[0], patterns[1]])
       ];
       for (const pair of pairs) {
         canonicalBoundaryFilterSources(rel.typePatternGraph, pair, {
@@ -668,79 +483,28 @@ function registerRelationPatterns(state) {
 function listAllPatterns(state) {
   registerRelationPatterns(state);
   const byHash = new Map();
-  const names = [
-    ...new Set([
-      ...Object.keys(state?.patternAliases || {}),
-      ...Object.keys(state?.patterns || {})
-    ])
-  ].filter((name) => !name.startsWith("@")).sort();
+  const addCanonical = (hash, info) => {
+    const pat = state?.patterns?.[hash];
+    const params =
+      info.canonicalParams || pat?._graphParams || pat?.params || state?.meta?.[hash]?.params || [];
+    const body = info.def || pat?._canonicalDef || patternBody(pat);
+    byHash.set(hash, { definition: `${hash}${paramList(params)} = ${body};`, aliases: [] });
+  };
 
-  for (const name of names) {
-    const pat =
-      state?.patterns?.[name] ||
-      (state?.patternAliases?.[name]
-        ? state?.patterns?.[state.patternAliases[name]]
-        : null);
-    const info = resolvePatternCanonicalInfo(state, name, pat);
-    const hash =
-      info?.hash || state?.patternAliases?.[name] || null;
-    if (!hash) continue;
-    const canonicalPat = state?.patterns?.[hash];
-    if (!byHash.has(hash)) {
-      const canonicalParams =
-        info?.canonicalParams ||
-        canonicalPat?._graphParams ||
-        canonicalPat?.params ||
-        state?.meta?.[hash]?.params ||
-        [];
-      const def =
-        info?.def ||
-        canonicalPat?._canonicalDef ||
-        (canonicalPat?.filter ? prettyFilter(canonicalPat.filter) : "()");
-      byHash.set(hash, { canonicalParams, def, aliases: [] });
-    }
-    const formalParams = pat?.params || [];
-    const paramStr =
-      formalParams.length > 0
-        ? `[${formalParams.join(",")}]`
-        : "[]";
-    const args = info?.aliasArgs || formalParams;
-    const argStr =
-      args.length > 0
-        ? `[${args.join(",")}]`
-        : "[]";
-    byHash.get(hash).aliases.push(`${name}${paramStr} = @${argStr}`);
+  for (const { hash, info, alias, args } of canonicalAliases(state)) {
+    if (!byHash.has(hash)) addCanonical(hash, info);
+    byHash.get(hash).aliases.push(`${alias} = @${args}`);
   }
-
   for (const [key, pat] of Object.entries(state?.patterns || {})) {
-    if (!key.startsWith("@") || byHash.has(key)) continue;
-    const info = resolvePatternCanonicalInfo(state, key, pat);
-    const canonicalParams =
-      info?.canonicalParams ||
-      pat?._graphParams ||
-      pat?.params ||
-      state?.meta?.[key]?.params ||
-      [];
-    const def =
-      info?.def ||
-      pat?._canonicalDef ||
-      (pat?.filter ? prettyFilter(pat.filter) : "()");
-    byHash.set(key, { canonicalParams, def, aliases: [] });
+    if (key.startsWith("@") && !byHash.has(key)) {
+      addCanonical(key, resolvePatternCanonicalInfo(state, key, pat));
+    }
   }
 
-  if (byHash.size === 0) return "(none)";
-  const lines = [];
-  for (const hash of [...byHash.keys()].sort()) {
-    const { canonicalParams, def, aliases } = byHash.get(hash);
-    const paramStr =
-      canonicalParams.length > 0
-        ? `[${canonicalParams.join(",")}]`
-        : "[]";
-    const suffix =
-      aliases.length > 0 ? `  -- ${aliases.join(", ")}` : "";
-    lines.push(`${hash}${paramStr} = ${def};${suffix}`);
-  }
-  return lines.join("\n");
+  return [...byHash.keys()].sort().map((hash) => {
+    const { definition, aliases } = byHash.get(hash);
+    return aliases.length > 0 ? `${definition}  -- ${aliases.join(", ")}` : definition;
+  }).join("\n") || "(none)";
 }
 
 function listPatterns(stateOrPatterns) {
@@ -819,94 +583,68 @@ function userDefinedNames(source) {
 function definedNamesInSource(source) {
   try {
     const { relNames, patternNames } = userDefinedNames(source);
-    return new Set([...(relNames || []), ...(patternNames || [])]);
+    return new Set([...relNames, ...patternNames]);
   } catch {
     return new Set();
   }
 }
 
-function originFromSourceNode(source, name, compiledAt, node) {
+function sourceRange(node) {
   return {
-    source,
-    name,
-    compiledAt,
     ...(node?.start ? { start: node.start } : {}),
     ...(node?.end ? { end: node.end } : {})
   };
 }
 
-function libraryOriginsFromSource(source, fullSource, lib, options) {
+// Limits the names and origins of `lib` to those that `source` itself defines.
+function withSourceNames(lib, source, annotated, options) {
   const { typeNames, relNames, patternNames } = userDefinedNames(source);
-  const annotated = annotateWithOptionalIdentity(fullSource, options);
   const meta = {};
-  const now = new Date().toISOString();
+  const origin = { source: options.source || null };
+  const compiledAt = new Date().toISOString();
 
   for (const name of typeNames) {
     const hash = annotated.representatives?.[name];
     if (!hash) continue;
-    if (!meta[hash]) meta[hash] = { type: "code", origins: [] };
-    meta[hash].origins.push(originFromSourceNode(
-      options.source || null,
-      name,
-      now,
-      annotated.sourceDefs?.codes?.[name]
-    ));
+    metaEntry(meta, hash, "code").origins.push({
+      ...origin, name, compiledAt, ...sourceRange(annotated.sourceDefs?.codes?.[name])
+    });
   }
 
-  const relAlias = Object.fromEntries(
-    relNames
-      .map((name) => [name, lib.relAlias?.[name]])
-      .filter(([, hash]) => hash != null)
-  );
-
-  for (const [name, hash] of Object.entries(relAlias)) {
-    if (!meta[hash]) meta[hash] = { type: "rel", origins: [] };
-    meta[hash].origins.push(originFromSourceNode(
-      options.source || null,
-      name,
-      now,
-      annotated.rels?.[name]?.def
-    ));
+  const relAlias = {};
+  for (const name of relNames) {
+    const hash = lib.relAlias?.[name];
+    if (hash == null) continue;
+    relAlias[name] = hash;
+    metaEntry(meta, hash, "rel").origins.push({
+      ...origin, name, compiledAt, ...sourceRange(annotated.rels?.[name]?.def)
+    });
   }
 
-  const parsed = parse(`${source}\n()`);
+  const sourcePatterns = parse(`${source}\n()`).defs.patterns || {};
   const patternAlias = {};
   for (const name of patternNames) {
-    const pat = parsed.defs?.patterns?.[name];
+    const pat = sourcePatterns[name];
     if (!pat) continue;
     const info = canonicalPatternInfo(name, pat, {
-      libraries: [
-        ...(options.libraries || []),
-        ...(lib ? [lib] : [])
-      ],
-      patterns: {
-        ...(options.patterns || {}),
-        ...(lib?.patterns || {}),
-        ...(parsed.defs?.patterns || {})
-      }
+      libraries: [...options.libraries, lib],
+      patterns: { ...options.patterns, ...lib.patterns, ...sourcePatterns }
     });
-    if (info.hash) {
-      patternAlias[name] = info.hash;
-      if (!meta[info.hash]) {
-        meta[info.hash] = {
-          type: "pattern",
-          params: info.canonicalParams || pat.params || [],
-          origins: []
-        };
-      }
-      meta[info.hash].origins.push({
-        source: options.source || null,
-        name,
-        params: pat.params || [],
-        aliasArgs: info.aliasArgs || pat.params || [],
-        compiledAt: now,
-        ...(pat.filter?.start ? { start: pat.filter.start } : {}),
-        ...(pat.filter?.end ? { end: pat.filter.end } : {})
-      });
-    }
+    if (!info.hash) continue;
+    patternAlias[name] = info.hash;
+    const params = pat.params || [];
+    metaEntry(meta, info.hash, "pattern", { params: info.canonicalParams || params }).origins.push({
+      ...origin, name, params, aliasArgs: info.aliasArgs || params, compiledAt, ...sourceRange(pat.filter)
+    });
   }
 
-  return { relAlias, patternAlias, meta };
+  const patterns = { ...options.patterns };
+  for (const [name, pat] of Object.entries(lib.patterns || {})) {
+    if (name.startsWith("@") || patternNames.includes(name) || !(name in patterns)) {
+      patterns[name] = pat;
+    }
+  }
+  return { ...lib, relAlias, patternAlias, meta, patterns };
 }
 
 function canonicalNames(state) {
@@ -946,40 +684,27 @@ function expandHome(input) {
   return input;
 }
 
+// The result of a readline completer: `words` that continue `partial`, as whole lines.
+function completions(line, prefix, partial, words) {
+  return [words.filter((word) => word.startsWith(partial)).map((word) => `${prefix}${word}`), line];
+}
+
 function completionTokenStart(text) {
-  for (let i = text.length - 1; i >= 0; i--) {
-    if (/\s/.test(text[i])) return i + 1;
-  }
-  return 0;
+  return text.search(/\S*$/);
 }
 
 function completeCommandName(line) {
-  const partial = line.slice(1);
-  const commands = [...COMMAND_NAMES, ...REPL_ENGINE_NAMES, ...REPL_ENGINE_ALIASES.keys()];
-  const matches = commands
-    .filter((command) => command.startsWith(partial))
-    .map((command) => `:${command}`);
-  return [matches, line];
+  return completions(line, ":", line.slice(1), [
+    ...COMMAND_NAMES, ...REPL_ENGINE_NAMES, ...REPL_ENGINE_ALIASES.keys()
+  ]);
 }
 
-function completeCanonical(line, state) {
-  const match = line.match(/^(.*?)(@[A-Za-z0-9_?!+-]*)$/);
-  if (!match) return [[], line];
-  const [, prefix, partial] = match;
-  const matches = canonicalNames(state)
-    .filter((name) => name.startsWith(partial))
-    .map((name) => `${prefix}${name}`);
-  return [matches, line];
-}
-
-function completeIdentifier(line, state) {
-  const match = line.match(/^(.*?)([A-Za-z0-9_+-][A-Za-z0-9_?!+-]*)$/);
-  if (!match) return [[], line];
-  const [, prefix, partial] = match;
-  const matches = aliasNames(state)
-    .filter((name) => name.startsWith(partial))
-    .map((name) => `${prefix}${name}`);
-  return [matches, line];
+function completeName(line, state) {
+  const [, prefix, partial] =
+    line.match(/^(.*?)(@[A-Za-z0-9_?!+-]*)$/) ??
+    line.match(/^(.*?)([A-Za-z0-9_+-][A-Za-z0-9_?!+-]*)$/) ?? [];
+  if (partial === undefined) return [[], line];
+  return completions(line, prefix, partial, partial.startsWith("@") ? canonicalNames(state) : aliasNames(state));
 }
 
 function completePath(line, tokenStart) {
@@ -1014,73 +739,32 @@ function completePath(line, tokenStart) {
   return [matches, line];
 }
 
-function commandArgIndex(arg) {
-  const trimmed = arg.trimStart();
-  if (trimmed === "") return 0;
-  return trimmed.split(/\s+/).length - 1;
-}
-
-function loadPathCompletionStart(argStart, arg) {
-  const leadingWhitespace = arg.length - arg.trimStart().length;
-  const trimmed = arg.trimStart();
-  if (trimmed === "" || !trimmed.startsWith("--no-alias")) {
-    if (commandArgIndex(arg) !== 0) return null;
-    return argStart + completionTokenStart(arg);
-  }
-  if (!"--no-alias".startsWith(trimmed) && !trimmed.startsWith("--no-alias ")) {
-    return null;
-  }
-  if (trimmed !== "--no-alias" && !trimmed.startsWith("--no-alias ")) {
-    return null;
-  }
-  if (trimmed === "--no-alias") return null;
-  const restStart = leadingWhitespace + "--no-alias".length;
-  const rest = arg.slice(restStart);
-  const restLeadingWhitespace = rest.length - rest.trimStart().length;
-  return argStart + restStart + restLeadingWhitespace + completionTokenStart(rest.trimStart());
+// Where the path at the end of `arg` starts in the line, or null when no path can be there.
+function pathArgumentStart(command, argStart, arg) {
+  const words = arg.trimStart();
+  const isPath = command === "load" && words.startsWith("--no-alias")
+    ? words.startsWith("--no-alias ")
+    : !/\s/.test(words);
+  return isPath ? argStart + completionTokenStart(arg) : null;
 }
 
 function completeCommandWord(line, argStart, arg, words) {
-  const leadingWhitespace = arg.length - arg.trimStart().length;
-  const trimmed = arg.trimStart();
-  if (/\s/.test(trimmed)) return [[], line];
-  const prefix = line.slice(0, argStart + leadingWhitespace);
-  const matches = words
-    .filter((word) => word.startsWith(trimmed))
-    .map((word) => `${prefix}${word}`);
-  return [matches, line];
-}
-
-function codecLoadPathCompletionStart(argStart, arg) {
-  const match = arg.match(/^(\s*)load(?:\s+(.*))?$/);
-  if (!match) return null;
-  if (match[2] == null) return null;
-  const [, leading, rest] = match;
-  const restLeadingWhitespace = rest.length - rest.trimStart().length;
-  return argStart + leading.length + "load".length + 1 + restLeadingWhitespace + completionTokenStart(rest.trimStart());
+  const partial = arg.trimStart();
+  if (/\s/.test(partial)) return [[], line];
+  return completions(line, line.slice(0, line.length - partial.length), partial, words);
 }
 
 function completeCodecCommand(line, argStart, arg, state) {
-  const trimmed = arg.trimStart();
-  if (trimmed === "" || !/\s/.test(trimmed)) {
+  if (!/\s/.test(arg.trimStart())) {
     return completeCommandWord(line, argStart, arg, CODEC_COMMAND_NAMES);
   }
 
-  const unloadMatch = arg.match(/^(\s*)unload(?:\s+(.*))?$/);
-  if (unloadMatch) {
-    const [, leading, partial = ""] = unloadMatch;
-    const prefix = line.slice(0, argStart + leading.length + "unload".length + 1);
-    const names = state ? codecNames(state) : [];
-    const matches = names
-      .filter((name) => name.startsWith(partial.trim()))
-      .map((name) => `${prefix}${name}`);
-    return [matches, line];
-  }
-
-  const tokenStart = codecLoadPathCompletionStart(argStart, arg);
-  if (tokenStart == null) return [[], line];
-  const [pathMatches] = completePath(line, tokenStart);
-  return [pathMatches, line];
+  const [, leading, command, rest = ""] = arg.match(/^(\s*)(load|unload)\s+(.*)$/) ?? [];
+  if (!command) return [[], line];
+  const restStart = argStart + leading.length + command.length + 1;
+  return command === "unload"
+    ? completions(line, line.slice(0, restStart), rest.trim(), codecNames(state))
+    : completePath(line, restStart + completionTokenStart(rest));
 }
 
 function resolveTypeHash(state, rawName) {
@@ -1095,32 +779,35 @@ function isSimpleTypeReference(rawType) {
   return /^\$?\s*[a-zA-Z0-9_+-][a-zA-Z0-9_?!+-]*$/.test(rawType.trim());
 }
 
-function resolveTypeExpressionHash(state, rawType) {
+// Annotates `source` with the names of the session in scope and returns what `read` finds in the result.
+function annotateInState(state, source, omit, read) {
   restoreCodes(state);
-  const preamble = aliasPreamble(state, INPUT_TYPE_NAME);
-  const source = [
-    preamble,
-    ensureSemicolon(`$ ${INPUT_TYPE_NAME} = ${rawType.trim()}`),
-    "()"
-  ].filter(Boolean).join("\n");
-
+  const preamble = aliasPreamble(state, omit);
   try {
-    const annotated = annotate(source, {
+    const annotated = annotate([preamble, source].filter(Boolean).join("\n"), {
       libraries: [stateLibrary(state)],
       patterns: state.patterns
     });
-    const hash = annotated.representatives[INPUT_TYPE_NAME];
+    const result = read(annotated);
+    state.codes = codes.dump();
+    return result;
+  } catch (error) {
+    restoreCodes(state);
+    throw remapError(error, preambleLineCount(preamble));
+  }
+}
+
+function resolveTypeExpressionHash(state, rawType) {
+  const source = `${ensureSemicolon(`$ ${INPUT_TYPE_NAME} = ${rawType.trim()}`)}\n()`;
+  return annotateInState(state, source, new Set([INPUT_TYPE_NAME]), ({ representatives }) => {
+    const hash = representatives[INPUT_TYPE_NAME];
     if (!hash) {
       throw new Error(
         ":input type expression did not produce a code hash"
       );
     }
-    state.codes = codes.dump();
     return hash;
-  } catch (error) {
-    restoreCodes(state);
-    throw remapError(error, preambleLineCount(preamble));
-  }
+  });
 }
 
 function resolveInputTypeHash(state, rawType) {
@@ -1132,18 +819,8 @@ function resolveInputTypeHash(state, rawType) {
   return resolveTypeExpressionHash(state, rawType);
 }
 
-function resolvePatternExpression(state, patternExpr) {
-  restoreCodes(state);
-  const preamble = aliasPreamble(state);
-  const source = [
-    preamble,
-    patternExpr
-  ].filter(Boolean).join("\n");
-  try {
-    const annotated = annotate(source, {
-      libraries: [stateLibrary(state)],
-      patterns: state.patterns
-    });
+function resolvePatternExpression(state, patternExpr, display) {
+  return annotateInState(state, patternExpr, undefined, (annotated) => {
     const mainRel = annotated.rels.__main__;
     if (!mainRel || !mainRel.typePatternGraph) {
       throw new Error(`Invalid pattern expression '${patternExpr}'`);
@@ -1151,15 +828,14 @@ function resolvePatternExpression(state, patternExpr) {
     if (mainRel.def.op !== "filter" && mainRel.def.op !== "code") {
       throw new Error(`Expected a pattern expression, got ${mainRel.def.op}`);
     }
-    const rootPatternId = mainRel.typePatternGraph.find(mainRel.def.patterns[0]);
-    const pattern = patternToPropertyList(exportPatternGraph(mainRel.typePatternGraph, rootPatternId));
-    const codeHash = closedPatternToCodeHash(pattern);
-    state.codes = codes.dump();
-    return { pattern, codeHash, display: codeHash || patternExpr };
-  } catch (error) {
-    restoreCodes(state);
-    throw remapError(error, preambleLineCount(preamble));
-  }
+    const pattern = relationPatternPropertyList(mainRel, 0);
+    return { pattern, codeHash: closedPatternToCodeHash(pattern), display };
+  });
+}
+
+function typePattern(state, hash, display = hash) {
+  const pattern = codeHashToPattern(hash, (h) => state.codes?.[h] || codes.find(h));
+  return { pattern, codeHash: hash, display };
 }
 
 function resolveInputPattern(state, rawExpr) {
@@ -1170,67 +846,32 @@ function resolveInputPattern(state, rawExpr) {
 
   // 1. Explicit filter / pattern expression
   if (token.startsWith("?")) {
-    const res = resolvePatternExpression(state, token);
-    return { ...res, display: token };
+    return resolvePatternExpression(state, token, token);
   }
 
   // 2. Pattern as type prefixed by dollar: $ name, $ {typeExpr}, $ <typeExpr>
   if (token.startsWith("$")) {
     const bare = token.slice(1).trim();
     if (bare in (state.typeAliases || {})) {
-      const hash = state.typeAliases[bare];
-      const pattern = codeHashToPattern(hash, (h) => state.codes?.[h] || codes.find(h));
-      return { pattern, codeHash: hash, display: `$ ${bare}` };
+      return typePattern(state, state.typeAliases[bare], `$ ${bare}`);
     }
     try {
-      const res = resolvePatternExpression(state, `? ${token}`);
-      return { ...res, display: token };
+      return resolvePatternExpression(state, `? ${token}`, token);
     } catch {}
   }
 
   // 3. Known type alias or canonical code hash
-  try {
-    const hash = resolveTypeHash(state, token);
-    const pattern = codeHashToPattern(hash, (h) => state.codes?.[h] || codes.find(h));
-    return { pattern, codeHash: hash, display: hash };
-  } catch (aliasErr) {
-    if (isSimpleTypeReference(token)) {
-      try {
-        const res = resolvePatternExpression(state, `? ${token}`);
-        return { ...res, display: token };
-      } catch {}
-      throw aliasErr;
-    }
-  }
-
   // 4. Composite expression ({...}, <...>): try type expression first
   try {
-    const hash = resolveTypeExpressionHash(state, token);
-    const pattern = codeHashToPattern(hash, (h) => state.codes?.[h] || codes.find(h));
-    return { pattern, codeHash: hash, display: hash };
+    return typePattern(state, resolveInputTypeHash(state, token));
   } catch (typeErr) {
     // 5. Fall back to pattern expression: ? <expr>
     try {
-      const res = resolvePatternExpression(state, `? ${token}`);
-      return { ...res, display: token };
+      return resolvePatternExpression(state, `? ${token}`, token);
     } catch {
       throw typeErr;
     }
   }
-}
-
-function completeInputCommand(line, state, argStart, arg) {
-  const match = arg.match(/^(\s*)(\S*)$/);
-  if (match) {
-    const [, leading, partial] = match;
-    const prefix = line.slice(0, argStart + leading.length);
-    const names = codecNames(state);
-    const matches = names
-      .filter((name) => name.startsWith(partial))
-      .map((name) => `${prefix}${name}`);
-    return [matches, line];
-  }
-  return [[], line];
 }
 
 function completeCommandArgument(line, state) {
@@ -1243,29 +884,16 @@ function completeCommandArgument(line, state) {
   const arg = line.slice(argStart);
 
   if (command === "pattern" || command === "pat") {
-    const trimmed = arg.trimStart();
-    const qMatch = trimmed.match(/^(\?\s*)(.*)$/);
-    const qPrefix = qMatch ? qMatch[1] : "";
-    const target = qMatch ? qMatch[2] : trimmed;
-    const leadingWhitespace = arg.length - trimmed.length;
-    const prefix = line.slice(0, argStart + leadingWhitespace) + qPrefix;
+    const target = arg.replace(/^\s*(?:\?\s*)?/, "");
+    const prefix = line.slice(0, line.length - target.length);
     const names = Object.keys(state.patterns || {}).sort();
-    const matches = names
-      .filter((name) => name.startsWith(target))
-      .map((name) => `${prefix}${name}`);
     if (target.startsWith("@")) {
       for (const [name, p] of Object.entries(state.patterns || {})) {
         const hash = resolvePatternCanonicalName(state, name, p);
-        if (
-          hash &&
-          hash.startsWith(target) &&
-          !matches.includes(`${prefix}${hash}`)
-        ) {
-          matches.push(`${prefix}${hash}`);
-        }
+        if (hash && !names.includes(hash)) names.push(hash);
       }
     }
-    return [matches, line];
+    return completions(line, prefix, target, names);
   }
 
   if (command === "codec" || command === "codecs") {
@@ -1277,41 +905,19 @@ function completeCommandArgument(line, state) {
   }
 
   if (command === "input") {
-    return completeInputCommand(line, state, argStart, arg);
+    return completeCommandWord(line, argStart, arg, codecNames(state));
   }
 
   if (PATH_COMMANDS.has(command)) {
-    const tokenStart = command === "load"
-      ? loadPathCompletionStart(argStart, arg)
-      : commandArgIndex(arg) === 0
-        ? argStart + completionTokenStart(arg)
-        : null;
-    if (tokenStart == null) return [[], line];
-    return completePath(line, tokenStart);
+    const tokenStart = pathArgumentStart(command, argStart, arg);
+    return tokenStart == null ? [[], line] : completePath(line, tokenStart);
   }
 
-  if (/@[A-Za-z0-9_?!+-]*$/.test(line)) {
-    return completeCanonical(line, state);
-  }
-
-  if (/[A-Za-z0-9_+-][A-Za-z0-9_?!+-]*$/.test(line)) {
-    return completeIdentifier(line, state);
-  }
-
-  return [[], line];
+  return completeName(line, state);
 }
 
 function completeInput(line, state) {
-  if (line.startsWith(":")) {
-    return completeCommandArgument(line, state);
-  }
-  if (/@[A-Za-z0-9_?!+-]*$/.test(line)) {
-    return completeCanonical(line, state);
-  }
-  if (/[A-Za-z0-9_+-][A-Za-z0-9_?!+-]*$/.test(line)) {
-    return completeIdentifier(line, state);
-  }
-  return [[], line];
+  return line.startsWith(":") ? completeCommandArgument(line, state) : completeName(line, state);
 }
 
 function createCompleter(state) {
@@ -1319,12 +925,7 @@ function createCompleter(state) {
 }
 
 function isMainEntrypoint(entryArg = argv[1]) {
-  if (!entryArg) return false;
-  try {
-    return fs.realpathSync(entryArg) === fs.realpathSync(fileURLToPath(import.meta.url));
-  } catch {
-    return false;
-  }
+  return isMainModule(import.meta.url, entryArg);
 }
 
 function ensureSemicolon(source) {
@@ -1335,121 +936,42 @@ function isEofParseError(error) {
   return /got 'EOF'|Unexpected end of input/.test(error.message || "");
 }
 
-function parseLoadArgs(arg, usagePrefix = ":") {
-  const trimmed = arg.trim();
-  if (!trimmed) throw new Error(`${usagePrefix}load requires a file path`);
-  if (trimmed === "--no-alias") {
-    throw new Error(`${usagePrefix}load --no-alias requires a file path`);
-  }
-  if (trimmed.startsWith("--no-alias ")) {
-    const path = trimmed.slice("--no-alias".length).trim();
-    if (!path) throw new Error(`${usagePrefix}load --no-alias requires a file path`);
-    return { path, loadAliases: false };
-  }
-  return { path: arg.trim(), loadAliases: true };
+function parseLoadArgs(arg) {
+  const [, option, rest] = arg.trim().match(/^(--no-alias(?= |$))?([^]*)$/);
+  const loadPath = rest.trim();
+  if (!loadPath) throw new Error(`:load ${option ? "--no-alias " : ""}requires a file path`);
+  return { loadPath, loadAliases: !option };
 }
 
 function normalizeFilePath(p) {
   return p.replace(/\\/g, "/").replace(/^\.\//, "");
 }
 
+// Looks for a file as given, then in lib/ and Examples/, each in the current folder and in the package.
 function resolveKFilePath(filePath) {
-  try {
-    if (fs.existsSync(filePath)) return filePath;
-  } catch {}
-  try {
-    const fromRepo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), filePath);
-    if (fs.existsSync(fromRepo)) return fromRepo;
-  } catch {}
-  if (!filePath.startsWith("lib/") && !filePath.startsWith("Examples/")) {
-    const withLib = `lib/${filePath}`;
-    try {
-      if (fs.existsSync(withLib)) return withLib;
-    } catch {}
-    try {
-      const fromRepoLib = path.resolve(path.dirname(fileURLToPath(import.meta.url)), withLib);
-      if (fs.existsSync(fromRepoLib)) return fromRepoLib;
-    } catch {}
-  }
-  const withEx = filePath.startsWith("Examples/") ? filePath : `Examples/${filePath}`;
-  try {
-    if (fs.existsSync(withEx)) return withEx;
-  } catch {}
-  try {
-    const fromRepoEx = path.resolve(path.dirname(fileURLToPath(import.meta.url)), withEx);
-    if (fs.existsSync(fromRepoEx)) return fromRepoEx;
-  } catch {}
-  const stripped = filePath.startsWith("lib/")
-    ? filePath.slice("lib/".length)
-    : filePath.startsWith("Examples/")
-      ? filePath.slice("Examples/".length)
-      : filePath;
-  try {
-    if (fs.existsSync(stripped)) return stripped;
-  } catch {}
-  try {
-    const fromRepoStripped = path.resolve(
-      path.dirname(fileURLToPath(import.meta.url)),
-      stripped
-    );
-    if (fs.existsSync(fromRepoStripped)) return fromRepoStripped;
-  } catch {}
-  return filePath;
+  const packageFolder = path.dirname(fileURLToPath(import.meta.url));
+  const bareName = filePath.replace(/^(?:lib|Examples)\//, "");
+  const candidates = [
+    filePath,
+    ...(bareName === filePath ? [`lib/${filePath}`] : []),
+    filePath.startsWith("Examples/") ? filePath : `Examples/${filePath}`,
+    bareName
+  ];
+  return candidates
+    .flatMap((candidate) => [candidate, path.resolve(packageFolder, candidate)])
+    .find((candidate) => fs.existsSync(candidate)) ?? filePath;
 }
 
 function loadSourceOrKlib(state, targetPath, options = {}) {
   const loadAliases = options.loadAliases ?? true;
-  const normKey = normalizeFilePath(targetPath);
-  if (!state.loadedFiles) state.loadedFiles = new Set();
-
   const loadPath = resolveKFilePath(targetPath);
-  if (loadPath.endsWith(".klib")) {
-    const lib = loadLibrary(decodeLibrary(fs.readFileSync(loadPath)));
-    mergeLibrary(state, lib, targetPath, { loadAliases });
-  } else {
-    restoreCodes(state);
-    const source = fs.readFileSync(loadPath, "utf8");
-    const usedNames = new Set(definedNamesInSource(source));
-    const preamble = aliasPreamble(state, usedNames);
-    const fullSource = [preamble, source].filter(Boolean).join("\n");
-    const compileOptions = {
-      source: targetPath,
-      libraries: [stateLibrary(state)],
-      patterns: state.patterns
-    };
-    try {
-      const lib = compileWithOptionalIdentity(fullSource, compileOptions);
-      const { relAlias, patternAlias, meta } = libraryOriginsFromSource(
-        source,
-        fullSource,
-        lib,
-        compileOptions
-      );
-      const { patternNames } = userDefinedNames(source);
-      const definedSet = new Set(patternNames);
-      const patterns = { ...(state.patterns || {}) };
-      for (const [k, v] of Object.entries(lib.patterns || {})) {
-        if (k.startsWith("@") || definedSet.has(k) || !(k in patterns)) {
-          patterns[k] = v;
-        }
-      }
-      mergeLibrary(
-        state,
-        {
-          ...lib,
-          relAlias,
-          patternAlias,
-          meta,
-          patterns
-        },
-        targetPath,
-        { loadAliases }
-      );
-    } catch (error) {
-      throw remapError(error, preambleLineCount(preamble));
-    }
-  }
-  state.loadedFiles.add(normKey);
+  const content = fs.readFileSync(loadPath);
+  const lib = loadPath.endsWith(".klib")
+    ? loadLibrary(decodeLibrary(content))
+    : compileInState(state, content.toString("utf8"), targetPath).lib;
+  mergeLibrary(state, lib, targetPath, { loadAliases });
+  state.loadedFiles ??= new Set();
+  state.loadedFiles.add(normalizeFilePath(targetPath));
   return targetPath;
 }
 
@@ -1466,15 +988,12 @@ function lineTerminatesSnippet(line) {
 }
 
 function explicitSnippetTerminated(source) {
-  const lines = source.split("\n");
-  const lastLine = lines[lines.length - 1] || "";
-  return lineTerminatesSnippet(lastLine);
+  return lineTerminatesSnippet(source.split("\n").at(-1));
 }
 
 function analyzeRawSnippet(source) {
   try {
-    const parsed = parse(source);
-    return { kind: "withMain", parsed };
+    return { kind: "withMain", parsed: parse(source) };
   } catch (error) {
     if (!isEofParseError(error)) throw error;
   }
@@ -1483,72 +1002,35 @@ function analyzeRawSnippet(source) {
 }
 
 function analyzeAcceptedSnippet(source, explicitTerminated = explicitSnippetTerminated(source)) {
+  if (!explicitTerminated) return analyzeRawSnippet(source);
   try {
-    const parsed = parse(source);
-    return { kind: "withMain", parsed };
-  } catch (error) {
-    if (!explicitTerminated) {
-      if (isEofParseError(error)) return { kind: "incomplete", parsed: null };
-      throw error;
-    }
+    return { kind: "withMain", parsed: parse(source) };
+  } catch {
+    return { kind: "definitionsOnly", parsed: parse(`${source}\n()`) };
   }
-
-  const parsed = parse(`${source}\n()`);
-  return { kind: "definitionsOnly", parsed };
 }
 
-function compileSnippetArtifacts(source, state, sourceName = "<repl>") {
+function compileInState(state, source, sourceName) {
   restoreCodes(state);
   const preamble = aliasPreamble(state, definedNamesInSource(source));
   const fullSource = [preamble, source].filter(Boolean).join("\n");
+  const lineOffset = preambleLineCount(preamble);
   const options = {
     source: sourceName,
     libraries: [stateLibrary(state)],
     patterns: state.patterns
   };
   try {
-    const lib = compileWithOptionalIdentity(fullSource, options);
-    const { relAlias, patternAlias, meta } = libraryOriginsFromSource(
-      source,
-      fullSource,
-      lib,
-      options
-    );
-    const annotated = annotateWithOptionalIdentity(fullSource, options);
-    const { patternNames } = userDefinedNames(source);
-    const definedSet = new Set(patternNames);
-    const patterns = { ...(state.patterns || {}) };
-    for (const [k, v] of Object.entries(lib.patterns || {})) {
-      if (k.startsWith("@") || definedSet.has(k) || !(k in patterns)) {
-        patterns[k] = v;
-      }
-    }
-    return {
-      annotated,
-      lib: {
-        ...lib,
-        relAlias,
-        patternAlias,
-        meta,
-        patterns
-      },
-      lineOffset: preambleLineCount(preamble)
-    };
+    const lib = withOptionalIdentity(fullSource, (text) => hydrateObject(compileLibrary(text, options)));
+    const annotateSource = () => withOptionalIdentity(fullSource, (text) => annotate(text, options));
+    return { lib: withSourceNames(lib, source, annotateSource(), options), annotateSource, lineOffset };
   } catch (error) {
-    throw remapError(error, preambleLineCount(preamble));
+    throw remapError(error, lineOffset);
   }
 }
 
 function expressionInput(mainRel, state) {
-  let inputValue = state.value ?? emptyValue();
-  if (mainRel.typePatternGraph && mainRel.def.patterns) {
-    const graph = mainRel.typePatternGraph;
-    const nodeId = graph.find(mainRel.def.patterns[0]);
-    const inputPattern = patternToPropertyList(exportPatternGraph(graph, nodeId));
-    inputValue = constrainWithPattern(inputValue, inputPattern, mainRel.def);
-  }
-
-  return inputValue;
+  return constrainWithPattern(state.value ?? emptyValue(), relationPatternPropertyList(mainRel, 0), mainRel.def);
 }
 
 function expressionObject(annotated, state) {
@@ -1597,11 +1079,10 @@ async function compilePolymorphicReplRunner(annotated, state) {
 }
 
 async function executeExpressionWithPolymorphicWasm(annotated, state) {
-  const main = annotated.rels.__main__;
   const relationId = annotated.relAlias.__main__;
   const input = state.value ?? emptyValue();
-  if (!main || !relationId) return null;
-  const contract = relationBoundaryPropertyList(main);
+  if (!relationId) return null;
+  const contract = relationBoundaryPropertyList(annotated.rels.__main__);
   if (isClosedPlist(input.pattern) && isClosedPlist(contract)) return null;
   // The original input envelope is part of the request. Binding it in
   // expressionInput would add fields before the wire adapter sees the value.
@@ -1640,47 +1121,32 @@ async function executeExpressionWithPolymorphicWasm(annotated, state) {
 }
 
 async function executeExpressionWithKVMWasm(annotated, state) {
-  const mainRel = annotated.rels.__main__;
-  if (!mainRel) return { result: undefined, backendCompileMs: 0, executeMs: 0 };
-
-  const inputValue = expressionInput(mainRel, state);
-  const obj = expressionObject(annotated, state);
-  const backendCompileStart = performance.now();
-  const wasmBytes = await compileWasmArtifactFromObject(obj, {
-    inputEnvelopePattern: inputValue?.pattern
-  });
-  const runner = await instantiateWasmArtifact(wasmBytes);
-  const backendCompileMs = performance.now() - backendCompileStart;
-
+  const input = expressionInput(annotated.rels.__main__, state);
+  const object = expressionObject(annotated, state);
+  const compileStart = performance.now();
+  const artifact = await compileWasmArtifactFromObject(object, { inputEnvelopePattern: input.pattern });
+  const runner = await instantiateWasmArtifact(artifact);
   const executeStart = performance.now();
-  const result = runner.executeValue(inputValue);
-  const executeMs = performance.now() - executeStart;
-
-  return { result, backendCompileMs, executeMs };
+  const result = runner.executeValue(input);
+  return {
+    result,
+    backendCompileMs: executeStart - compileStart,
+    executeMs: performance.now() - executeStart
+  };
 }
 
-function deriveClosedPlistFromValue(val) {
+function deriveClosedPlistFromValue(value) {
   const nodes = [];
   function visit(v) {
-    const id = nodes.length;
-    if (isVariant(v)) {
-      const slot = ["closed-union", []];
-      nodes.push(slot);
-      const childId = visit(v.value);
-      slot[1].push([v.tag, childId]);
-      return id;
-    }
-    const slot = ["closed-product", []];
-    nodes.push(slot);
-    const prod = isProduct(v) ? v.product : {};
-    const keys = Object.keys(prod).sort(compareLabels);
-    for (const k of keys) {
-      const childId = visit(prod[k]);
-      slot[1].push([k, childId]);
-    }
+    const edges = [];
+    const id = nodes.push([isVariant(v) ? "closed-union" : "closed-product", edges]) - 1;
+    const children = isVariant(v)
+      ? [[v.tag, v.value]]
+      : Object.entries(v.product).sort(([a], [b]) => compareLabels(a, b));
+    for (const [label, child] of children) edges.push([label, visit(child)]);
     return id;
   }
-  visit(val);
+  visit(value);
   return nodes;
 }
 
@@ -1691,55 +1157,48 @@ function closedInputPlist(inputValue) {
 }
 
 async function executeExpressionWithKTVM(annotated, state) {
-  const mainRel = annotated.rels.__main__;
-  if (!mainRel) return { result: undefined, backendCompileMs: 0, executeMs: 0 };
-
-  const inputValue = expressionInput(mainRel, state);
-  const obj = expressionObject(annotated, state);
-  const inputPlist = closedInputPlist(inputValue);
-  const backendCompileStart = performance.now();
-  const artifact = await compileObjectToKTVMWasm(obj, "__main__", inputPlist, {
+  const input = expressionInput(annotated.rels.__main__, state);
+  const object = expressionObject(annotated, state);
+  const inputPlist = closedInputPlist(input);
+  const compileStart = performance.now();
+  const artifact = await compileObjectToKTVMWasm(object, "__main__", inputPlist, {
     optimize: true,
     validate: true,
     verifyTables: true
   });
   const runner = await instantiateKTVMWasm(artifact, { quota: KTVM_REPL_QUOTA });
-  const backendCompileMs = performance.now() - backendCompileStart;
+  const backendCompileMs = performance.now() - compileStart;
 
-  const inputWire = encodeValueToEnvelopedWire(inputValue, inputPlist);
+  const inputWire = encodeValueToEnvelopedWire(input, inputPlist);
   const executeStart = performance.now();
-  const exec = runner.executeWire(inputWire, { decodeValue: true });
+  const { status, value } = runner.executeWire(inputWire, { decodeValue: true });
   const executeMs = performance.now() - executeStart;
-
-  const result = exec.status === "OK" ? exec.value : undefined;
-  return { result, backendCompileMs, executeMs };
+  return { result: status === "OK" ? value : undefined, backendCompileMs, executeMs };
 }
 
 async function executeExpressionWithUVM(annotated, state) {
   const mainRel = annotated.rels.__main__;
-  if (!mainRel) return { result: undefined, backendCompileMs: 0, executeMs: 0 };
+  const input = expressionInput(mainRel, state);
+  const object = expressionObject(annotated, state);
+  const inputPlist = closedInputPlist(input);
+  const inputWire = encodeValueToEnvelopedWire(input, inputPlist);
 
-  const inputValue = expressionInput(mainRel, state);
-  const obj = expressionObject(annotated, state);
-  const inputPlist = closedInputPlist(inputValue);
-  const inputWire = encodeValueToEnvelopedWire(inputValue, inputPlist);
-
-  const backendCompileStart = performance.now();
+  const compileStart = performance.now();
   const { compileUVMTarget } = await import("./uvm/index.mjs");
   let runner;
   try {
-    runner = await compileUVMTarget(obj, inputPlist, { target: "wasm" });
+    runner = await compileUVMTarget(object, inputPlist, { target: "wasm" });
   } catch (error) {
-    if (!(error instanceof KTVMSchemaError) || isClosedPlist(inputValue.pattern)) throw error;
-    const backendCompileMs = performance.now() - backendCompileStart;
+    if (!(error instanceof KTVMSchemaError) || isClosedPlist(input.pattern)) throw error;
+    const backendCompileMs = performance.now() - compileStart;
     return { ...executeExpressionWithJs(annotated, state), backendCompileMs, engine: "js-interpreter" };
   }
-  const backendCompileMs = performance.now() - backendCompileStart;
+  const backendCompileMs = performance.now() - compileStart;
 
   try {
     const executeStart = performance.now();
-    const exec = await runner.execute(inputWire);
-    if (exec.status === "FAILED") {
+    const { status, wire } = await runner.execute(inputWire);
+    if (status === "FAILED") {
       const uvmExecuteMs = performance.now() - executeStart;
       const fallback = await executeExpressionWithKVMWasm(annotated, state);
       return {
@@ -1750,11 +1209,11 @@ async function executeExpressionWithUVM(annotated, state) {
       };
     }
     let result;
-    if (exec.status === "OK") {
-      result = decodeEnvelopedWireToValue(exec.wire).value;
+    if (status === "OK") {
+      result = decodeEnvelopedWireToValue(wire).value;
       if (!isClosedPlist(relationPatternPropertyList(mainRel, 1))) {
         // The packed output can be narrower than the envelope carried by the session.
-        const specialized = specializeObjectRelations(obj, "__main__", inputValue.pattern);
+        const specialized = specializeObjectRelations(object, "__main__", input.pattern);
         result = withPattern(result, relationPatternPropertyList(specialized.rels.__main__, 1));
       }
     }
@@ -1766,15 +1225,25 @@ async function executeExpressionWithUVM(annotated, state) {
 
 function executeExpressionWithJs(annotated, state) {
   const mainRel = annotated.rels.__main__;
-  if (!mainRel) return { result: undefined, backendCompileMs: 0, executeMs: 0 };
-
-  const inputValue = expressionInput(mainRel, state);
+  const input = expressionInput(mainRel, state);
   const executeStart = performance.now();
   run.defs = { rels: annotated.rels };
-  const result = run_rel(codes.find, mainRel, inputValue, "__main__");
-  const executeMs = performance.now() - executeStart;
+  const result = run_rel(codes.find, mainRel, input, "__main__");
+  return { result, backendCompileMs: 0, executeMs: performance.now() - executeStart };
+}
 
-  return { result, backendCompileMs: 0, executeMs };
+async function executeExpression(annotated, state) {
+  if (state.engine === "js-interpreter") return executeExpressionWithJs(annotated, state);
+  const outcome = await executeExpressionWithPolymorphicWasm(annotated, state);
+  if (outcome) return outcome;
+  switch (state.engine) {
+    case "ktvm-wasm":
+      return executeExpressionWithKTVM(annotated, state);
+    case "uvm-wasm":
+      return executeExpressionWithUVM(annotated, state);
+    default:
+      return executeExpressionWithKVMWasm(annotated, state);
+  }
 }
 
 async function runSnippet(input, state, options = {}) {
@@ -1782,107 +1251,86 @@ async function runSnippet(input, state, options = {}) {
   if (!snippet) return [];
 
   const explicitTerminated = options.explicitTerminated ?? explicitSnippetTerminated(input);
-  const analysis = analyzeAcceptedSnippet(snippet, explicitTerminated);
+  const { kind } = analyzeAcceptedSnippet(snippet, explicitTerminated);
   const compileStart = performance.now();
-  const { annotated, lib, lineOffset } = compileSnippetArtifacts(snippet, state);
+  const { lib, annotateSource, lineOffset } = compileInState(state, snippet, "<repl>");
+  const annotated = annotateSource();
   const snippetCompileMs = performance.now() - compileStart;
   mergeLibrary(state, lib, "<repl>");
-
-  if (analysis.kind === "definitionsOnly") {
-    restoreCodes(state);
+  const recordTiming = (backendCompileMs, executeMs, engine) => {
+    const compileMs = snippetCompileMs + backendCompileMs;
     state.lastTiming = {
-      compileMs: snippetCompileMs,
-      executeMs: 0,
-      totalMs: snippetCompileMs,
+      compileMs,
+      executeMs,
+      totalMs: compileMs + executeMs,
       snippetCompileMs,
-      backendCompileMs: 0,
-      wasmCompileMs: 0,
-      engine: state.engine
+      backendCompileMs,
+      wasmCompileMs: state.engine.endsWith("-wasm") ? backendCompileMs : 0,
+      engine
     };
-    if (state.showTiming) {
-      return [`/* comp: ${formatDuration(snippetCompileMs)} */`];
-    }
-    return [];
+    return `comp: ${formatDuration(compileMs)}`;
+  };
+
+  if (kind === "definitionsOnly") {
+    const timing = recordTiming(0, 0, state.engine);
+    return state.showTiming ? [`/* ${timing} */`] : [];
   }
 
-  let execRes;
+  let outcome;
   try {
-    if (state.engine === "js-interpreter") {
-      execRes = executeExpressionWithJs(annotated, state);
-    } else {
-      execRes = await executeExpressionWithPolymorphicWasm(annotated, state);
-      if (!execRes) {
-        if (state.engine === "ktvm-wasm") {
-          execRes = await executeExpressionWithKTVM(annotated, state);
-        } else if (state.engine === "uvm-wasm") {
-          execRes = await executeExpressionWithUVM(annotated, state);
-        } else {
-          execRes = await executeExpressionWithKVMWasm(annotated, state);
-        }
-      }
-    }
+    outcome = await executeExpression(annotated, state);
   } catch (error) {
     throw remapError(error, lineOffset);
   }
   state.codes = codes.dump();
   restoreCodes(state);
 
-  const backendCompileMs = execRes.backendCompileMs || 0;
-  const compileMs = snippetCompileMs + backendCompileMs;
-  const executeMs = execRes.executeMs;
-  const executionEngine = execRes.engine ?? state.engine;
-  state.lastTiming = {
-    compileMs,
-    executeMs,
-    totalMs: compileMs + executeMs,
-    snippetCompileMs,
-    backendCompileMs,
-    wasmCompileMs: state.engine.endsWith("-wasm") ? backendCompileMs : 0,
-    engine: executionEngine
-  };
-
-  const committed = commitResult(state, execRes.result, snippet);
+  const { result, backendCompileMs, executeMs, engine = state.engine } = outcome;
+  const timing = recordTiming(backendCompileMs, executeMs, engine);
+  const committed = commitResult(state, result, snippet);
   if (state.showTiming) {
-    committed.push(`/* comp: ${formatDuration(compileMs)}, exec: ${formatDuration(executeMs)} (${executionEngine}) */`);
+    committed.push(`/* ${timing}, exec: ${formatDuration(executeMs)} (${engine}) */`);
   }
   return committed;
 }
 
 async function loadCodec(input, state) {
   const trimmed = input.trim();
-  if (!trimmed || trimmed === "list") {
-    return [listCodecs(state)];
-  }
+  if (!trimmed) return [listCodecs(state)];
 
   const [subcommand, ...rest] = trimmed.split(/\s+/);
+  const argument = rest.join(" ").trim();
   switch (subcommand) {
-    case "load": {
-      const filePath = rest.join(" ").trim();
-      if (!filePath) throw new Error(":codec load requires a file path");
-      const registered = await loadCodecModule(state, expandHome(filePath));
-      return registered.map(({ name }) => `loaded codec ${name}`);
-    }
     case "unload": {
-      const codecName = rest.join(" ").trim();
-      if (!codecName) throw new Error(":codec unload requires a codec name");
-      const removed = unregisterCodec(state, codecName);
-      if (removed === 0) throw new Error(`Codec '${codecName}' is not loaded`);
-      return [`unloaded codec ${codecName}`];
+      if (!argument) throw new Error(":codec unload requires a codec name");
+      const removed = unregisterCodec(state, argument);
+      if (removed === 0) throw new Error(`Codec '${argument}' is not loaded`);
+      return [`unloaded codec ${argument}`];
     }
     case "define":
       throw new Error(":codec define has been removed; all codecs are loaded from files via :codec load <file.mjs>");
     case "list":
-      if (rest.length > 0) throw new Error(":codec list does not accept arguments");
+      if (argument) throw new Error(":codec list does not accept arguments");
       return [listCodecs(state)];
     default: {
-      const registered = await loadCodecModule(state, expandHome(trimmed));
+      const filePath = subcommand === "load" ? argument : trimmed;
+      if (!filePath) throw new Error(":codec load requires a file path");
+      const registered = await loadCodecModule(state, expandHome(filePath));
       return registered.map(({ name }) => `loaded codec ${name}`);
     }
   }
 }
 
+async function acceptCodecInput(state, codec, text) {
+  const parsed = await codec.parse(text, { state, codecName: codec.name });
+  const value = ensureEnveloped(parsed, codec);
+  state.value = value;
+  state.lastResult = value;
+  return [printValue(value, state)];
+}
+
 async function requestCodecInput(input, state) {
-  let trimmed = input.trim();
+  const trimmed = input.trim();
   if (!trimmed) {
     const loaded = Object.keys(state.codecs || {});
     const loadedStr = loaded.length > 0 ? `Loaded: ${loaded.join(", ")}` : "None loaded";
@@ -1892,27 +1340,14 @@ async function requestCodecInput(input, state) {
     ];
   }
 
-  if (trimmed.startsWith("$")) {
-    trimmed = trimmed.slice(1).trim();
-  }
-
-  const match = trimmed.match(/^([a-zA-Z0-9_?!+.-]+)(?:\s+([\s\S]*))?$/);
+  const match = trimmed.replace(/^\$\s*/, "").match(/^([a-zA-Z0-9_?!+.-]+)(?:\s+([\s\S]*))?$/);
   if (!match) {
     throw new Error("Invalid :input syntax. Usage: :input <codec.mjs> [text]");
   }
 
-  const codecName = match[1];
-  const inlineText = match[2];
-
+  const [, codecName, inlineText] = match;
   const codec = resolveCodec(state, codecName, "parse");
-
-  if (inlineText !== undefined) {
-    const parsed = await codec.parse(inlineText, { state, codecName: codec.name });
-    const value = ensureEnveloped(parsed, codec);
-    state.value = value;
-    state.lastResult = value;
-    return [printValue(value, state)];
-  }
+  if (inlineText !== undefined) return acceptCodecInput(state, codec, inlineText);
 
   state.pendingInput = {
     codecName: codec.name,
@@ -1922,20 +1357,10 @@ async function requestCodecInput(input, state) {
 }
 
 async function consumeCodecInput(input, state) {
-  const pending = state.pendingInput;
-  if (!pending) return null;
+  const { codecName } = state.pendingInput;
   state.pendingInput = null;
-
   restoreCodes(state);
-  const codec = resolveCodec(state, pending.codecName, "parse");
-  const parsed = await codec.parse(input, {
-    state,
-    codecName: codec.name
-  });
-  const value = ensureEnveloped(parsed, codec);
-  state.value = value;
-  state.lastResult = value;
-  return [printValue(value, state)];
+  return acceptCodecInput(state, resolveCodec(state, codecName, "parse"), input);
 }
 
 async function evaluateInput(input, state) {
@@ -1961,9 +1386,41 @@ function parseCommand(line) {
   return { command, arg: rest.join(" ") };
 }
 
+function parseCount(text) {
+  const count = parseInt(text, 10);
+  return count >= 0 ? count : null;
+}
+
+function parseLimit(text) {
+  return ["none", "infinity", "off"].includes(text) ? Infinity : parseCount(text);
+}
+
+function updateLimit(state, field, label, arg, invalidMessage) {
+  if (!arg) {
+    return [`Current ${label}: ${Number.isFinite(state[field]) ? state[field] : "none"}`];
+  }
+  const limit = parseLimit(arg.toLowerCase());
+  if (limit === null) throw new Error(invalidMessage);
+  state[field] = limit;
+  return [`${label} ${limit === Infinity ? "disabled" : `set to ${limit}`}`];
+}
+
+function findPattern(state, patternName) {
+  const patterns = state.patterns || {};
+  if (!patternName.startsWith("@")) return namedPattern(state, patternName);
+  if (patterns[patternName]) return patterns[patternName];
+
+  const alias = Object.entries(state.patternAliases || {}).find(([, hash]) => hash === patternName);
+  if (alias && patterns[alias[0]]) return patterns[alias[0]];
+  const equal = Object.entries(patterns).find(([name, pat]) =>
+    !name.startsWith("@") && resolvePatternCanonicalName(state, name, pat) === patternName);
+  if (equal) return patterns[patternName] || equal[1];
+  registerRelationPatterns(state);
+  return state.patterns?.[patternName];
+}
+
 async function evaluateCommand(line, state) {
   const { command, arg } = parseCommand(line);
-  const usagePrefix = ":";
 
   switch (command) {
     case "quit":
@@ -1976,7 +1433,7 @@ async function evaluateCommand(line, state) {
     case "def":
       throw new Error("Relation definitions use syntax: name = relExpr;");
     case "rel": {
-      if (!arg) throw new Error(`${usagePrefix}rel requires a relation name`);
+      if (!arg) throw new Error(":rel requires a relation name");
       if (arg.includes("=")) {
         throw new Error(
           "Relation definitions use syntax: name = relExpr; " +
@@ -2004,57 +1461,14 @@ async function evaluateCommand(line, state) {
       return [listAliases(state.relAliases)];
     case "pattern":
     case "pat": {
-      if (!arg) {
-        throw new Error(`${usagePrefix}pattern requires a pattern name`);
-      }
       restoreCodes(state);
-      const rawName = arg.trim();
-      let patternName = rawName
+      const patternName = arg
         .replace(/^\?\s*/, "")
         .replace(/\[.*\]$/, "")
         .trim();
-      if (!patternName) {
-        throw new Error(`${usagePrefix}pattern requires a pattern name`);
-      }
-      let pat = null;
-      if (patternName.startsWith("@")) {
-        pat = state.patterns?.[patternName];
-        if (!pat) {
-          for (const [name, hash] of Object.entries(
-            state.patternAliases || {}
-          )) {
-            if (hash === patternName) {
-              pat = state.patterns?.[hash] || state.patterns?.[name];
-              break;
-            }
-          }
-        }
-        if (!pat) {
-          for (const [name, p] of Object.entries(
-            state.patterns || {}
-          )) {
-            if (
-              !name.startsWith("@") &&
-              resolvePatternCanonicalName(state, name, p) === patternName
-            ) {
-              pat = state.patterns?.[patternName] || p;
-              break;
-            }
-          }
-        }
-        if (!pat) {
-          registerRelationPatterns(state);
-          pat = state.patterns?.[patternName];
-        }
-      } else {
-        pat = state.patterns?.[patternName];
-        if (!pat && state.patternAliases?.[patternName]) {
-          pat = state.patterns?.[state.patternAliases[patternName]];
-        }
-      }
-      if (!pat) {
-        throw new Error(`Unknown pattern '${rawName}'`);
-      }
+      if (!patternName) throw new Error(":pattern requires a pattern name");
+      const pat = findPattern(state, patternName);
+      if (!pat) throw new Error(`Unknown pattern '${arg}'`);
       return [prettyPattern(patternName, pat, state)];
     }
     case "patterns":
@@ -2071,86 +1485,36 @@ async function evaluateCommand(line, state) {
       return loadCodec(arg, state);
     case "input":
       return requestCodecInput(arg, state);
-    case "engine": {
-      const mode = arg.trim();
-      if (!mode) return [`Current engine: ${state.engine}`];
-      state.engine = resolveEngine(mode);
+    case "engine":
+      if (!arg) return [`Current engine: ${state.engine}`];
+      state.engine = resolveEngine(arg);
       return [`engine set to ${state.engine}`];
-    }
-    case "limit": {
-      const mode = (arg || "").trim().toLowerCase();
-      if (!mode) {
-        const current = Number.isFinite(state.printLimit)
-          ? state.printLimit
-          : "none";
-        return [`Current output limit: ${current}`];
-      }
-      if (mode === "none" || mode === "infinity" || mode === "off") {
-        state.printLimit = Infinity;
-        return ["output limit disabled"];
-      }
-      const n = parseInt(mode, 10);
-      if (Number.isNaN(n) || n < 0) {
-        throw new Error(
-          `Invalid limit '${arg.trim()}'. Usage: :limit [num|none]`
-        );
-      }
-      state.printLimit = n;
-      return [`output limit set to ${n}`];
-    }
+    case "limit":
+      return updateLimit(state, "printLimit", "output limit", arg,
+        `Invalid limit '${arg}'. Usage: :limit [num|none]`);
     case "maxPatLength":
-    case "max-pat-length": {
-      const mode = (arg || "").trim().toLowerCase();
-      if (!mode) {
-        const current = Number.isFinite(state.maxPatLength)
-          ? state.maxPatLength
-          : "none";
-        return [`Current max pattern length: ${current}`];
-      }
-      if (mode === "none" || mode === "infinity" || mode === "off") {
-        state.maxPatLength = Infinity;
-        return ["max pattern length disabled"];
-      }
-      const n = parseInt(mode, 10);
-      if (Number.isNaN(n) || n < 0) {
-        throw new Error(
-          `Invalid max pattern length '${arg.trim()}'. ` +
-          `Usage: :${command} [num|none]`
-        );
-      }
-      state.maxPatLength = n;
-      return [`max pattern length set to ${n}`];
-    }
-    case "reset": {
-      const currentEngine = state.engine;
-      const currentLimit = state.printLimit;
-      const currentMaxPatLength = state.maxPatLength;
-      const fresh = createState({
-        engine: currentEngine,
-        printLimit: currentLimit,
-        maxPatLength: currentMaxPatLength
-      });
-      Object.assign(state, fresh);
+    case "max-pat-length":
+      return updateLimit(state, "maxPatLength", "max pattern length", arg,
+        `Invalid max pattern length '${arg}'. Usage: :${command} [num|none]`);
+    case "reset":
+      Object.assign(state, createState(state));
       return ["reset"];
-    }
-    case "klib": {
-      if (!arg) throw new Error(`${usagePrefix}klib requires a file path`);
+    case "klib":
+      if (!arg) throw new Error(":klib requires a file path");
       fs.writeFileSync(arg, encodeLibrary(savedLibrary(state)));
       return [`saved ${arg}`];
-    }
     case "ko": {
-      if (!arg) throw new Error(`${usagePrefix}ko requires a file path and main expression`);
-      const [path, ...mainParts] = arg.split(/\s+/);
+      if (!arg) throw new Error(":ko requires a file path and main expression");
+      const [outputPath, ...mainParts] = arg.split(/\s+/);
       if (mainParts.length === 0) {
         throw new Error(":ko file expr requires a main expression");
       }
-      const object = executableObject(state, mainParts.join(" "));
-      fs.writeFileSync(path, encodeObject(object));
-      const main = mainParts.join(" ").trim();
-      return [`saved ${path} (${main})`];
+      const main = mainParts.join(" ");
+      fs.writeFileSync(outputPath, encodeObject(executableObject(state, main)));
+      return [`saved ${outputPath} (${main})`];
     }
     case "load": {
-      const { path: loadPath, loadAliases } = parseLoadArgs(arg, usagePrefix);
+      const { loadPath, loadAliases } = parseLoadArgs(arg);
       loadSourceOrKlib(state, loadPath, { loadAliases });
       return [`loaded ${loadPath}`];
     }
@@ -2199,21 +1563,21 @@ function promptForState(state) {
 }
 
 function cliUsage() {
-  console.log("Start the interactive k interpreter.");
-  console.log("Type :help inside the REPL for commands.");
-  console.log("");
-  console.log("Usage: k-repl [options]");
-  console.log("");
-  console.log("Options:");
-  console.log(`  --engine=<name>          Select an engine (default: ${DEFAULT_REPL_ENGINE}).`);
-  for (const engine of REPL_ENGINE_NAMES) {
-    console.log(`    ${engine.padEnd(19)} ${REPL_ENGINES[engine]}`);
-  }
-  console.log("  --uvm                    Shortcut for --engine=uvm-wasm.");
-  console.log("  --limit=<num>            Set maximum characters for output.");
-  console.log("  --max-pat-length=<num>   Set max inline pattern length in :rel");
-  console.log("                           (default: 45).");
-  console.log("  -h, --help               Show this help.");
+  console.log([
+    "Start the interactive k interpreter.",
+    "Type :help inside the REPL for commands.",
+    "",
+    "Usage: k-repl [options]",
+    "",
+    "Options:",
+    `  --engine=<name>          Select an engine (default: ${DEFAULT_REPL_ENGINE}).`,
+    ...REPL_ENGINE_NAMES.map((engine) => `    ${engine.padEnd(19)} ${REPL_ENGINES[engine]}`),
+    "  --uvm                    Shortcut for --engine=uvm-wasm.",
+    "  --limit=<num>            Set maximum characters for output.",
+    "  --max-pat-length=<num>   Set max inline pattern length in :rel",
+    "                           (default: 45).",
+    "  -h, --help               Show this help."
+  ].join("\n"));
 }
 
 function startRepl(options = {}) {
@@ -2230,71 +1594,48 @@ function startRepl(options = {}) {
 
   console.log(`k interpreter (.klib-backed, ${state.engine}). Type :help for commands.`);
   rl.prompt();
-  async function handleLine(line) {
-    if (state.pendingInput && buffer.length === 0) {
-      rl.setPrompt("> ");
-      try {
-        for (const output of await consumeCodecInput(line, state)) {
-          console.log(output);
-        }
-      } catch (error) {
-        console.error(error.message || String(error));
-      }
-      if (!closed) rl.prompt();
-      return;
-    }
+  function showPrompt(prompt = "> ") {
+    rl.setPrompt(prompt);
+    if (!closed) rl.prompt();
+  }
 
-    if (lineHasExplicitContinuation(line)) {
-      buffer.push(lineForContinuation(line));
-      rl.setPrompt("  ");
-      if (!closed) rl.prompt();
-      return;
-    }
-
-    if (buffer.length === 0 && line.trim().startsWith(":")) {
-      rl.setPrompt("> ");
-      try {
-        for (const output of await evaluateInput(line, state)) {
-          console.log(output);
-        }
-      } catch (error) {
-        console.error(error.message || String(error));
-      }
-      rl.setPrompt(promptForState(state));
-      if (!closed) rl.prompt();
-      return;
-    }
-
-    buffer.push(line);
-    const input = buffer.join("\n");
-    const explicitTerminated = lineTerminatesSnippet(line);
-    if (!explicitTerminated) {
-      try {
-        const analysis = analyzeRawSnippet(input);
-        if (analysis.kind !== "withMain") {
-          rl.setPrompt("  ");
-          if (!closed) rl.prompt();
-          return;
-        }
-      } catch (error) {
-        buffer.length = 0;
-        rl.setPrompt("> ");
-        console.error(error.message || String(error));
-        if (!closed) rl.prompt();
-        return;
-      }
-    }
-
-    buffer.length = 0;
+  async function printResults(evaluate) {
     rl.setPrompt("> ");
     try {
-      for (const output of await runSnippet(input, state, { explicitTerminated })) {
+      for (const output of await evaluate()) {
         console.log(output);
       }
     } catch (error) {
       console.error(error.message || String(error));
     }
-    if (!closed) rl.prompt();
+  }
+
+  async function handleLine(line) {
+    if (buffer.length === 0 && state.pendingInput) {
+      await printResults(() => consumeCodecInput(line, state));
+      return showPrompt();
+    }
+
+    if (lineHasExplicitContinuation(line)) {
+      buffer.push(lineForContinuation(line));
+      return showPrompt("  ");
+    }
+
+    if (buffer.length === 0 && line.trim().startsWith(":")) {
+      await printResults(() => evaluateInput(line, state));
+      return showPrompt(promptForState(state));
+    }
+
+    buffer.push(line);
+    const input = buffer.join("\n");
+    const explicitTerminated = lineTerminatesSnippet(line);
+    let incomplete = false;
+    await printResults(async () => {
+      incomplete = !explicitTerminated && analyzeRawSnippet(input).kind === "incomplete";
+      return incomplete ? [] : runSnippet(input, state, { explicitTerminated });
+    });
+    if (!incomplete) buffer.length = 0;
+    showPrompt(incomplete ? "  " : "> ");
   }
 
   rl.on("line", (line) => {
@@ -2305,71 +1646,29 @@ function startRepl(options = {}) {
   });
 }
 
-if (isMainEntrypoint()) {
-  const args = argv.slice(2);
-  let engine = DEFAULT_REPL_ENGINE;
-  let printLimit = Infinity;
-  let maxPatLength = 30;
+function parseArguments(args) {
+  const options = { engine: DEFAULT_REPL_ENGINE, printLimit: Infinity, maxPatLength: 30 };
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
+    const [, name, inlineValue] = arg.match(/^(--[^=]+)=([^]*)$/) ?? [null, arg];
+    const readValue = () => inlineValue ?? args[++i];
     if (arg === "-h" || arg === "--help") {
       cliUsage();
       exit(0);
-    } else if (arg === "--engine" || arg.startsWith("--engine=") ||
-               (arg.startsWith("--") && REPL_ENGINE_ALIASES.has(arg.slice(2)))) {
-      const name = arg === "--engine"
-        ? args[++i] || ""
-        : arg.startsWith("--engine=") ? arg.slice("--engine=".length) : arg.slice(2);
-      try {
-        engine = resolveEngine(name);
-      } catch (error) {
-        console.error(error.message);
-        exit(1);
-      }
-    } else if (arg.startsWith("--limit=")) {
-      const val = parseInt(arg.slice("--limit=".length), 10);
-      if (Number.isNaN(val) || val < 0) {
-        console.error(
-          `Invalid limit '${arg.slice("--limit=".length)}'.`
-        );
-        exit(1);
-      }
-      printLimit = val;
-    } else if (arg === "--limit") {
-      i++;
-      const val = parseInt(args[i] || "", 10);
-      if (Number.isNaN(val) || val < 0) {
-        console.error(`Invalid limit '${args[i]}'.`);
-        exit(1);
-      }
-      printLimit = val;
-    } else if (
-      arg.startsWith("--max-pat-length=") ||
-      arg.startsWith("--maxPatLength=")
-    ) {
-      const raw = arg.slice(arg.indexOf("=") + 1).trim().toLowerCase();
-      if (raw === "none" || raw === "infinity" || raw === "off") {
-        maxPatLength = Infinity;
-      } else {
-        const val = parseInt(raw, 10);
-        if (Number.isNaN(val) || val < 0) {
-          console.error(`Invalid max pattern length '${raw}'.`);
-          exit(1);
-        }
-        maxPatLength = val;
-      }
-    } else if (arg === "--max-pat-length" || arg === "--maxPatLength") {
-      i++;
-      const raw = (args[i] || "").trim().toLowerCase();
-      if (raw === "none" || raw === "infinity" || raw === "off") {
-        maxPatLength = Infinity;
-      } else {
-        const val = parseInt(raw, 10);
-        if (Number.isNaN(val) || val < 0) {
-          console.error(`Invalid max pattern length '${args[i]}'.`);
-          exit(1);
-        }
-        maxPatLength = val;
+    } else if (arg.startsWith("--") && REPL_ENGINE_ALIASES.has(arg.slice(2))) {
+      options.engine = resolveEngine(arg.slice(2));
+    } else if (name === "--engine") {
+      options.engine = resolveEngine(readValue() || "");
+    } else if (name === "--limit") {
+      const value = readValue();
+      options.printLimit = parseCount(value);
+      if (options.printLimit === null) throw new Error(`Invalid limit '${value}'.`);
+    } else if (name === "--max-pat-length" || name === "--maxPatLength") {
+      const value = readValue();
+      const limit = (value || "").trim().toLowerCase();
+      options.maxPatLength = parseLimit(limit);
+      if (options.maxPatLength === null) {
+        throw new Error(`Invalid max pattern length '${inlineValue === undefined ? value : limit}'.`);
       }
     } else {
       console.error(`Unknown option '${arg}'.`);
@@ -2377,7 +1676,18 @@ if (isMainEntrypoint()) {
       exit(1);
     }
   }
-  startRepl({ engine, printLimit, maxPatLength });
+  return options;
+}
+
+if (isMainEntrypoint()) {
+  let options;
+  try {
+    options = parseArguments(argv.slice(2));
+  } catch (error) {
+    console.error(error.message);
+    exit(1);
+  }
+  startRepl(options);
 }
 
 export {
