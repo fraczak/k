@@ -1016,6 +1016,7 @@ export {
   readBitsAt,
   propertyListToPattern,
   patternToPropertyList,
+  patternToKValue,
   choiceWidth,
   CORE_PATTERN_PROPERTY_LIST,
   makeWireValidator
