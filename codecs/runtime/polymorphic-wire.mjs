@@ -3,7 +3,7 @@ import { intersectPropertyListPatterns } from "./codec.mjs";
 import { choiceWidth, readBitsAt } from "./prefix-codec.mjs";
 import { propertyListToPattern } from "./pattern-json.mjs";
 import { BitDeque } from "../../ktvm/bit-deque.mjs";
-import { compareLabels, schemasEquivalent, subPlist } from "../../ktvm/schema.mjs";
+import { compareLabels, fixedSchemaBitWidths, schemasEquivalent, subPlist } from "../../ktvm/schema.mjs";
 import {
   createDpdaCoerce, frameEnvelopedWire, scanBufferAlignedOffset,
   splitWireHeaderOnly, stepDpdaCoerce, DPDA_RESULT
@@ -164,53 +164,6 @@ function readHandle(cursor, handles) {
   throw new Error("Compiled relation returned an invalid opaque handle");
 }
 
-function computeFixedBitWidths(layout) {
-  const n = layout.length;
-  // state: 0 = unvisited, 1 = visiting (cycle -> variable), 2 = computed
-  const state = new Uint8Array(n);
-  const widths = new Int32Array(n).fill(-1);
-
-  function solve(id) {
-    if (state[id] === 2) return widths[id];
-    if (state[id] === 1) return -1;
-    state[id] = 1;
-    const [kind, edges] = layout[id];
-    let result = -1;
-    if (kind === "closed-product") {
-      let sum = 0;
-      for (const [, target] of edges) {
-        const cw = solve(target);
-        if (cw < 0 || sum + cw > 0x3fffffff) {
-          sum = -1;
-          break;
-        }
-        sum += cw;
-      }
-      result = sum;
-    } else if (kind === "closed-union" && edges.length > 0) {
-      const tagBits = choiceWidth(edges.length);
-      let common = -2;
-      for (const [, target] of edges) {
-        const cw = solve(target);
-        if (cw < 0 || (common !== -2 && cw !== common)) {
-          common = -1;
-          break;
-        }
-        common = cw;
-      }
-      if (common >= 0 && tagBits + common <= 0x3fffffff) {
-        result = tagBits + common;
-      }
-    }
-    state[id] = 2;
-    widths[id] = result;
-    return result;
-  }
-
-  for (let i = 0; i < n; i++) solve(i);
-  return widths;
-}
-
 function scan(cursor, node) {
   const result = scanBufferAlignedOffset(cursor.wire, cursor.pos, cursor.layout, node);
   if (!result.ok) throw new TypeError(`Invalid k-wire payload: ${result.reason}`);
@@ -279,7 +232,7 @@ function readFrame(wire, trusted = false) {
   const { rawPlist, plist, headerBitLen, canonicalOrder } = splitWireHeaderOnly(wire);
   if (!canonicalOrder) throw new TypeError("The handle adapter requires canonical label order");
   propertyListToPattern(rawPlist);
-  const fixedBits = trusted ? computeFixedBitWidths(plist) : null;
+  const fixedBits = trusted ? fixedSchemaBitWidths(plist) : null;
   return { wire, rawPlist, layout: plist, fixedBits, pos: headerBitLen };
 }
 

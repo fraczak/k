@@ -1,7 +1,7 @@
 import assert from "assert";
 import { Value, edgeSubpattern, composePattern, withPattern, isProduct, isVariant, setOwnField } from "./Value.mjs"
 import { exportPatternGraph, intersectPropertyListPatterns } from "./codecs/runtime/codec.mjs";
-import { patternToPropertyList } from "./codecs/runtime/pattern-json.mjs";
+import { isClosedPlist, patternToPropertyList } from "./codecs/runtime/pattern-json.mjs";
 import { childExps, positionSuffix } from "./expressions.mjs";
 import { jsIntrinsicFunctions } from "./intrinsics.mjs";
 
@@ -21,7 +21,7 @@ function staticPattern(typePatternGraph, exp, index) {
 
 function isSingletonPattern(pattern) {
   if (singletonCheckCache.has(pattern)) return singletonCheckCache.get(pattern);
-  const result = pattern.every(([kind]) => kind === "closed-product" || kind === "closed-union");
+  const result = isClosedPlist(pattern);
   singletonCheckCache.set(pattern, result);
   return result;
 }

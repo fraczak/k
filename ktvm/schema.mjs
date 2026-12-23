@@ -9,28 +9,12 @@
  * `k-wire` envelopes using K's `intersectPropertyListPatterns`.
  */
 
-import { Buffer } from "node:buffer";
 import { intersectPropertyListPatterns } from "../codecs/runtime/codec.mjs";
+import { compareLabels, isClosedPlist } from "../codecs/runtime/pattern-json.mjs";
 import { choiceWidth } from "../codecs/runtime/prefix-codec.mjs";
 import { KTVMSchemaError, S } from "./ast.mjs";
 
-export function compareLabels(a, b) {
-  // Packed field and tag positions follow the wire codec's UTF-8 order.
-  return Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
-}
-
-export function isClosedSchemaKind(kind) {
-  return kind === "closed-product" || kind === "closed-union";
-}
-
-export function isClosedPlist(plist) {
-  if (!Array.isArray(plist) || plist.length === 0) return false;
-  for (const node of plist) {
-    if (!Array.isArray(node) || node.length !== 2) return false;
-    if (!isClosedSchemaKind(node[0])) return false;
-  }
-  return true;
-}
+export { compareLabels, isClosedPlist, isClosedSchemaKind } from "../codecs/runtime/pattern-json.mjs";
 
 /**
  * Substitute schema parameters `$X -> schemaExpr` inside a schema AST expression.
@@ -898,6 +882,11 @@ export function intersectSchemas(leftPlist, rightPlist) {
  */
 export function fixedSchemaBitWidth(plist, rootId = 0) {
   if (!Array.isArray(plist) || rootId < 0 || rootId >= plist.length) return -1;
+  return fixedSchemaBitWidths(plist)[rootId];
+}
+
+/** The `fixedSchemaBitWidth` of every node of `plist`. */
+export function fixedSchemaBitWidths(plist) {
   const state = new Uint8Array(plist.length); // 0=unvisited, 1=visiting, 2=done
   const widths = new Int32Array(plist.length).fill(-1);
 
@@ -941,5 +930,6 @@ export function fixedSchemaBitWidth(plist, rootId = 0) {
     return result;
   }
 
-  return solve(rootId);
+  plist.forEach((_, id) => solve(id));
+  return widths;
 }

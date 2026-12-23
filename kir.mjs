@@ -12,8 +12,8 @@ import {
   splitOptions,
   writeOutput
 } from "./codecs/runtime/cli-entry.mjs";
-import { exportPatternGraph } from "./codecs/runtime/codec.mjs";
-import { patternToPropertyList } from "./codecs/runtime/pattern-json.mjs";
+import { addPropertyListToPatternGraph, exportPatternGraph } from "./codecs/runtime/codec.mjs";
+import { PATTERN_KIND, patternToPropertyList } from "./codecs/runtime/pattern-json.mjs";
 import { propertyListToFilter } from "./codecs/runtime/show-value.mjs";
 import { TypePatternGraph } from "./TypePatternGraph.mjs";
 import { isFullHash } from "./hash.mjs";
@@ -21,15 +21,6 @@ import { childExps } from "./expressions.mjs";
 
 const KIR_FORMAT = "k-ir";
 const KIR_VERSION = 1;
-
-const PATTERN_KIND = {
-  "(...)": "any",
-  "{...}": "open-product",
-  "{}": "closed-product",
-  "<...>": "open-union",
-  "<>": "closed-union",
-  "type": "type"
-};
 
 function stableObject(value) {
   if (Array.isArray(value)) return value.map(stableObject);
@@ -110,7 +101,7 @@ function normalizedPatternGraph(typePatternGraph, rootIds = []) {
 
   const nodes = orderedSourceIds.map((sourceId) => {
     const pattern = graph.patterns.nodes[sourceId];
-    const kind = PATTERN_KIND[pattern?.pattern];
+    const kind = pattern?.pattern === "type" ? "type" : PATTERN_KIND[pattern?.pattern];
     if (!kind) throw new Error(`Unsupported KIR-P pattern kind: ${pattern?.pattern}`);
 
     const node = {
@@ -262,25 +253,6 @@ function relationLibraryWithTarget(object, targetRel) {
     meta: object.meta || {},
     main: null
   };
-}
-
-const { type: _, ...STRUCTURAL_KIND } = PATTERN_KIND;
-const KIND_PATTERN = Object.fromEntries(
-  Object.entries(STRUCTURAL_KIND).map(([pattern, kind]) => [kind, pattern])
-);
-
-function addPropertyListToPatternGraph(graph, propertyList) {
-  const nodes = propertyList.map(([kind]) =>
-    graph.addNewNode({ pattern: KIND_PATTERN[kind] })
-  );
-
-  propertyList.forEach(([, edges], nodeIndex) => {
-    for (const [label, target] of edges) {
-      graph.edges[nodes[nodeIndex]][label] = [nodes[target]];
-    }
-  });
-
-  return nodes[0];
 }
 
 // Specializes a pattern of `rel`; on a type conflict the pattern stays as it is.
