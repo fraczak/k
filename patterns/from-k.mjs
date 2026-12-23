@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
-import fs from "node:fs";
 import { argv, exit, stdin, stdout } from "node:process";
+import { readAll, readIfFile } from "../codecs/runtime/cli-entry.mjs";
 import { patternFromFilter } from "../codecs/runtime/pattern-k.mjs";
 
 function usage(prog) {
@@ -12,23 +12,6 @@ function usage(prog) {
   console.error("  Example:");
   console.error(`    cat pattern.k | ${prog}`);
   console.error(`    ${prog} '$ bits = < {} _, bits 0, bits 1 >; ?< {} nil, { $bits car, X cdr } cons > = X'`);
-}
-
-function maybeReadFile(s) {
-  if (!s) return s;
-  if (fs.existsSync(s) && fs.statSync(s).isFile()) {
-    return fs.readFileSync(s, "utf8");
-  }
-  return s;
-}
-
-function readAll(stream) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    stream.on("data", (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
-    stream.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
-    stream.on("error", reject);
-  });
 }
 
 async function main() {
@@ -43,7 +26,7 @@ async function main() {
     return exit(1);
   }
 
-  const script = args.length === 1 ? maybeReadFile(args[0]) : await readAll(stdin);
+  const script = args.length === 1 ? readIfFile(args[0]) : (await readAll(stdin)).toString("utf8");
   const propertyList = patternFromFilter(script);
 
   stdout.write(`${JSON.stringify(propertyList)}\n`);

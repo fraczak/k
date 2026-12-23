@@ -1,7 +1,7 @@
-import { existsSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { stdin } from "node:process";
 import { parseArgs } from "node:util";
+import { readIfExists } from "../codecs/runtime/cli-entry.mjs";
 import { propertyListToPattern } from "../codecs/runtime/pattern-json.mjs";
 import { relationPatternPropertyList, resolveRelation } from "../kir.mjs";
 import { isClosedPlist } from "../ktvm/schema.mjs";
@@ -26,9 +26,9 @@ function helpText(engine, acceptsKVM) {
   ].join("\n");
 }
 
-async function readPattern(argument) {
+function readPattern(argument) {
   if (argument === undefined) return null;
-  const plist = JSON.parse(existsSync(argument) ? await readFile(argument, "utf8") : argument);
+  const plist = JSON.parse(readIfExists(argument));
   propertyListToPattern(plist);
   if (plist.length === 0) throw new Error("Input pattern must contain a root node");
   return plist;
@@ -77,7 +77,7 @@ export async function runCompilerCLI(engine, compile, {
       : await compileProgramInputToObject(input, { libraries, useSpecs: values.use, stdin });
 
     let relation = values.relation;
-    let inputPattern = await readPattern(values["input-pattern"]);
+    let inputPattern = readPattern(values["input-pattern"]);
     if (values.polymorphic && (isKVM || inputPattern)) {
       throw new Error("--polymorphic requires K source or an object without --input-pattern");
     }

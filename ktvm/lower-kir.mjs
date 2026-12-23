@@ -23,7 +23,7 @@
 import codes from "../codes.mjs";
 import { isIdentityIntrinsic, isIntrinsic, unsupportedIntrinsic } from "../intrinsics.mjs";
 import {
-  objectToKIRP, relationPatternPropertyList, relationSourceHash, retypeObjectRelationForBackend
+  findRelation, objectToKIRP, relationPatternPropertyList, relationSourceHash, retypeObjectRelationForBackend
 } from "../kir.mjs";
 import { KTVMSchemaError, S, createModule } from "./ast.mjs";
 import { reachableFrom } from "./call-graph.mjs";
@@ -86,16 +86,7 @@ function makeCodeLookup(kir) {
 }
 
 function resolveRelHash(kir, name) {
-  if (!name) return null;
-  if (kir.rels?.[name]) return name;
-  const alias = kir.relAlias?.[name];
-  if (alias && kir.rels?.[alias]) return alias;
-  if (alias) {
-    for (const k of Object.keys(kir.rels || {})) {
-      if (kir.relAlias?.[k] === alias) return k;
-    }
-  }
-  return null;
+  return findRelation(kir.rels ?? {}, kir.relAlias, name)?.name ?? null;
 }
 
 function buildDisplayNameMap(kir) {

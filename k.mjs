@@ -10,19 +10,18 @@ import { splitWireHeaderOnly } from "./ktvm/wire.mjs";
 import { KTVMSchemaError } from "./ktvm/ast.mjs";
 import { UnsupportedPolymorphicRelationError } from "./codecs/runtime/polymorphic-wire.mjs";
 import { relationBoundaryPropertyList, resolveRelation } from "./kir.mjs";
+import { readAll } from "./codecs/runtime/cli-entry.mjs";
 import {
   decodeWire,
   encodeToWire
 } from "./codecs/runtime/prefix-codec.mjs";
 import {
-  compileLibrary,
   compileObject,
-  decodeObject,
   hydrateObject,
   isHydratedObject,
-  objectToFunction,
-  loadLibrary
+  objectToFunction
 } from "./object.mjs";
+import { addLibrary, readProgram } from "./objects/compiler-input.mjs";
 
 const ENGINES = ["js-interpreter", "uvm-wasm", "uvm-native"];
 const UNDEFINED_RESULT = "k expression evaluated to undefined; cannot encode undefined output value";
@@ -58,31 +57,6 @@ function helpText() {
   ].join("\n");
 }
 
-function usage(stream = console.error) {
-  stream(helpText());
-}
-
-function isFile(filePath) {
-  try {
-    return fs.statSync(filePath).isFile();
-  } catch (error) {
-    if (error?.code === "ENOENT" || error?.code === "ENOTDIR") {
-      return false;
-    }
-    throw error;
-  }
-}
-
-function readProgram(argument) {
-  if (!isFile(argument)) return argument;
-  const buffer = fs.readFileSync(argument);
-  try {
-    return decodeObject(buffer);
-  } catch {
-    return buffer.toString("utf8");
-  }
-}
-
 function parseArguments(args) {
   const libraries = [];
   const useSpecs = [];
@@ -91,14 +65,7 @@ function parseArguments(args) {
   while (args[0]?.startsWith("--")) {
     const flag = args.shift();
     if (flag === "--lib") {
-      const libPath = args.shift();
-      if (!libPath) throw new Error("--lib requires a file argument");
-      if (libraries.length > 0) throw new Error("--lib may be specified at most once");
-      const buffer = fs.readFileSync(libPath);
-      const library = libPath.endsWith(".k")
-        ? compileLibrary(buffer.toString("utf8"), { source: libPath })
-        : decodeObject(buffer);
-      libraries.push(loadLibrary(library));
+      addLibrary(libraries, args.shift());
     } else if (flag === "--use") {
       const spec = args.shift();
       if (!spec) throw new Error("--use requires a spec argument");
@@ -116,13 +83,8 @@ function parseArguments(args) {
     }
   }
 
-  const argument = args.shift();
-  if (argument == null) throw new Error("Missing script argument");
-  if (argument === "-k") {
-    throw new Error("-k is no longer supported; pass the source/object file path directly");
-  }
-  const inputPath = args.shift();
-  return { program: readProgram(argument), inputPath, engine, libraries, useSpecs, trusted };
+  const program = readProgram(args.shift());
+  return { program, inputPath: args.shift(), engine, libraries, useSpecs, trusted };
 }
 
 function executeInterpreter(executable, inputWire, { trusted = false } = {}) {
@@ -169,7 +131,7 @@ async function executeWire(executable, inputWire, target, explicitEngine, { trus
 
 async function main(args) {
   if (args.includes("-h") || args.includes("--help")) {
-    usage(console.log);
+    console.log(helpText());
     return;
   }
 
@@ -191,15 +153,12 @@ async function main(args) {
     }
   } catch (error) {
     console.error(error);
-    usage();
+    console.error(helpText());
     process.exitCode = 255;
     return;
   }
 
-  const inputStream = inputPath == null ? stdin : fs.createReadStream(inputPath);
-  const chunks = [];
-  for await (const chunk of inputStream) chunks.push(chunk);
-  const inputWire = Buffer.concat(chunks);
+  const inputWire = await readAll(inputPath == null ? stdin : fs.createReadStream(inputPath));
   if (engine === "js-interpreter") {
     stdout.write(executeInterpreter(executable, inputWire, { trusted }));
   } else {

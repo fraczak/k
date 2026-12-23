@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
-import fs from "node:fs";
-import { argv, exit, stdin, stdout } from "node:process";
+import { argv } from "node:process";
+import { runConverter } from "../codecs/runtime/cli-entry.mjs";
 import { extractAliasesFromObjectBuffer } from "../object.mjs";
 
 function helpText() {
@@ -30,60 +30,4 @@ function helpText() {
   ].join("\n");
 }
 
-function usage(stream = console.error) {
-  stream(helpText());
-}
-
-async function readStdinBuffer() {
-  const chunks = [];
-  for await (const chunk of stdin) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-  }
-  return Buffer.concat(chunks);
-}
-
-try {
-  const rawArgs = argv.slice(2);
-  if (rawArgs.includes("-h") || rawArgs.includes("--help")) {
-    usage(console.log);
-    exit(0);
-  }
-
-  let explicitOutput = null;
-  const remainingArgs = [];
-  while (rawArgs.length > 0) {
-    const arg = rawArgs[0];
-    if (arg === "-o" || arg === "--output") {
-      rawArgs.shift();
-      explicitOutput = rawArgs.shift();
-      if (!explicitOutput) {
-        throw new Error("-o/--output requires a file argument");
-      }
-    } else if (arg.startsWith("-")) {
-      throw new Error(`Unknown option: ${arg}`);
-    } else {
-      remainingArgs.push(rawArgs.shift());
-    }
-  }
-
-  const objectPath = remainingArgs.shift() || null;
-  const positionalOutput = remainingArgs.shift() || null;
-  if (remainingArgs.length > 0) {
-    throw new Error(`Unexpected argument: ${remainingArgs[0]}`);
-  }
-  const outputPath = explicitOutput || positionalOutput || null;
-
-  const objectBuffer = objectPath == null
-    ? await readStdinBuffer()
-    : fs.readFileSync(objectPath);
-  const source = extractAliasesFromObjectBuffer(objectBuffer);
-  if (outputPath == null) {
-    stdout.write(source);
-  } else {
-    fs.writeFileSync(outputPath, source);
-  }
-} catch (error) {
-  console.error(error.message || String(error));
-  usage();
-  exit(1);
-}
+await runConverter(helpText, extractAliasesFromObjectBuffer);

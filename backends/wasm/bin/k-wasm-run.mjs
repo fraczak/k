@@ -3,6 +3,7 @@
 import fs from "node:fs";
 import { argv, exit, stdin, stdout, stderr } from "node:process";
 
+import { readAll, runCommand } from "../../../codecs/runtime/cli-entry.mjs";
 import { instantiateWasmArtifact } from "../src/wasm.mjs";
 import { instantiateKTVMWasm, KTVM_WASM_METADATA_SECTION } from "../../../ktvm/wasm/index.mjs";
 import { instantiateUVMWasm } from "../../../uvm/wasm.mjs";
@@ -34,23 +35,6 @@ function helpText() {
     `  ${prog} prog.wasm input.wire > output.wire`,
     `  ${prog} --server prog.wasm`
   ].join("\n");
-}
-
-function usage(stream = console.error) {
-  stream(helpText());
-}
-
-function readAll(stream) {
-  return new Promise((resolve, reject) => {
-    const chunks = [];
-    stream.on("data", (chunk) => {
-      chunks.push(
-        Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
-      );
-    });
-    stream.on("end", () => resolve(Buffer.concat(chunks)));
-    stream.on("error", reject);
-  });
 }
 
 async function runServer(runner, { trusted = false } = {}) {
@@ -149,13 +133,7 @@ async function instantiateRunner(bytes) {
   };
 }
 
-async function main() {
-  const rawArgs = argv.slice(2);
-  if (rawArgs.includes("-h") || rawArgs.includes("--help")) {
-    usage(console.log);
-    return;
-  }
-
+async function main(rawArgs) {
   const isServer = rawArgs.includes("--server");
   const trusted = rawArgs.includes("--trusted");
   const args = rawArgs.filter((a) => a !== "--server" && a !== "--trusted");
@@ -200,8 +178,4 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  console.error(error.stack || error.message || String(error));
-  usage();
-  exit(1);
-});
+await runCommand(helpText, main, { helpOnError: true });

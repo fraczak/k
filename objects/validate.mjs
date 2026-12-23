@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
-import fs from "node:fs";
-import { argv, exit, stdin, stdout } from "node:process";
+import { argv, stdout } from "node:process";
+import { readInput, runCommand, splitOptions } from "../codecs/runtime/cli-entry.mjs";
 import { decodeObject } from "../object.mjs";
 import { KIR_FORMAT, KIR_VERSION, objectToKIRP } from "../kir.mjs";
 import { isIntrinsic } from "../intrinsics.mjs";
@@ -380,41 +380,10 @@ function helpText() {
   ].join("\n");
 }
 
-function usage(stream = console.error) {
-  stream(helpText());
-}
-
-async function readStdinBytes() {
-  const chunks = [];
-  for await (const chunk of stdin) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-  }
-  return Buffer.concat(chunks);
-}
-
-async function main() {
-  const args = argv.slice(2);
-  if (args.includes("-h") || args.includes("--help")) {
-    usage(console.log);
-    exit(0);
-  }
-
-  let mode = "object";
-  let inputPath = null;
-  for (const arg of args) {
-    if (arg === "--kir") {
-      mode = "kir";
-    } else if (arg.startsWith("-")) {
-      throw new Error(`Unknown option: ${arg}`);
-    } else if (inputPath == null) {
-      inputPath = arg;
-    } else {
-      throw new Error(`Unexpected argument: ${arg}`);
-    }
-  }
-
-  const input = inputPath == null ? await readStdinBytes() : fs.readFileSync(inputPath);
-  if (mode === "kir") {
+async function main(args) {
+  const { values, rest: [inputPath] } = splitOptions(args, { "--kir": null }, { strict: true, maxRest: 1 });
+  const input = await readInput(inputPath);
+  if (values["--kir"]) {
     validateKIRP(JSON.parse(input.toString("utf8")));
     stdout.write("OK KIR-P\n");
     return;
@@ -426,9 +395,5 @@ async function main() {
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
-  main().catch((error) => {
-    console.error(error.message || String(error));
-    usage();
-    exit(1);
-  });
+  runCommand(helpText, main, { stack: false, helpOnError: true });
 }

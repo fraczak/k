@@ -9,31 +9,18 @@ import {
 } from "./run.mjs";
 import { decodeWire, encodeToWire } from "./codecs/runtime/prefix-codec.mjs";
 import { intersectPropertyListPatterns } from "./codecs/runtime/codec.mjs";
-import {
-  compileLibrary,
-  compileObjectBuffer,
-  decodeObject,
-  loadLibrary
-} from "./object.mjs";
+import { compileObjectBuffer, decodeObject } from "./object.mjs";
 import codes from "./codes.mjs";
-import { isMainEntrypoint } from "./codecs/runtime/cli-entry.mjs";
+import { isMainEntrypoint, runCommand } from "./codecs/runtime/cli-entry.mjs";
 import { isIntrinsic, unsupportedIntrinsic } from "./intrinsics.mjs";
 import { objectToKIRP, retypeObjectRelationForBackend } from "./kir.mjs";
+import { addLibrary, readProgram } from "./objects/compiler-input.mjs";
 
 export const KVM_FORMAT = "k-vm";
 export const KVM_VERSION = 1;
 
 const KVM_SINGLETON_INPUT_KINDS = new Set(["closed-product", "closed-union", "type"]);
 const PROPERTY_LIST_KINDS = new Set(["any", "open-product", "closed-product", "open-union", "closed-union"]);
-
-function isFile(filePath) {
-  try {
-    return fs.statSync(filePath).isFile();
-  } catch (error) {
-    if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return false;
-    throw error;
-  }
-}
 
 function kirFindCode(kir) {
   return (hash) => kir.codes?.[hash] || codes.find(hash);
@@ -687,101 +674,41 @@ function helpText() {
   ].join("\n");
 }
 
-function usage(stream = console.error) {
-  stream(helpText());
-}
-
-async function main() {
-  const args = argv.slice(2);
-  if (args.includes("-h") || args.includes("--help")) {
-    usage(console.log);
-    return exit(0);
-  }
-
+async function main(args) {
   let envelopeFree = false;
   let trusted = false;
   const libraries = [];
   const useSpecs = [];
-
-  // Parse options
-  while (args.length > 0) {
-    if (args[0] === "--envelope-free") {
+  while (args[0]?.startsWith("--")) {
+    const flag = args.shift();
+    if (flag === "--envelope-free") {
       envelopeFree = true;
-      args.shift();
-    } else if (args[0] === "--trusted") {
+    } else if (flag === "--trusted") {
       trusted = true;
-      args.shift();
-    } else if (args[0] === "--lib") {
-      args.shift();
-      const libPath = args.shift();
-      if (!libPath) throw new Error("--lib requires a file argument");
-      if (libraries.length > 0) {
-        throw new Error("--lib may be specified at most once");
-      }
-      if (libPath.endsWith(".k")) {
-        const raw = fs.readFileSync(libPath, "utf8");
-        libraries.push(
-          loadLibrary(compileLibrary(raw, { source: libPath }))
-        );
-      } else {
-        const libBuffer = fs.readFileSync(libPath);
-        libraries.push(loadLibrary(decodeObject(libBuffer)));
-      }
-    } else if (args[0] === "--use") {
-      args.shift();
+    } else if (flag === "--lib") {
+      addLibrary(libraries, args.shift());
+    } else if (flag === "--use") {
       const spec = args.shift();
       if (!spec) throw new Error("--use requires a spec argument");
       useSpecs.push(spec);
-    } else if (args[0].startsWith("--")) {
-      throw new Error(`Unknown option: ${args[0]}`);
     } else {
-      break;
+      throw new Error(`Unknown option: ${flag}`);
     }
   }
 
-  const programInput = (function (arg) {
-    if (arg == null) {
-      throw new Error("Missing script argument");
-    }
-    if (arg === "-k") {
-      throw new Error("-k is no longer supported; pass the source/object file path directly");
-    }
-    if (isFile(arg)) {
-      const buffer = fs.readFileSync(arg);
-      try {
-        const object = decodeObject(buffer);
-        if (object.main == null) {
-          throw new Error("Cannot run a .klib library without a main relation; load it with --lib.");
-        }
-        return { kind: "object", object };
-      } catch (error) {
-        if (error.message === "Cannot run a .klib library without a main relation; load it with --lib.") {
-          throw error;
-        }
-        const raw = buffer.toString("utf8");
-        return {
-          kind: "source",
-          source: raw
-        };
-      }
-    }
-    return { kind: "source", source: arg };
-  })(args.shift());
-
-  const inputStream = (function (arg) {
-    if (arg == null) {
-      return stdin;
-    }
-    return fs.createReadStream(arg);
-  })(args.shift());
-
+  const program = readProgram(args.shift());
+  if (typeof program !== "string" && program.main == null) {
+    throw new Error("Cannot run a .klib library without a main relation; load it with --lib.");
+  }
+  const inputPath = args.shift();
+  const inputStream = inputPath == null ? stdin : fs.createReadStream(inputPath);
   if (args.length > 0) {
     throw new Error(`Unexpected argument: ${args[0]}`);
   }
 
-  const object = programInput.kind === "object"
-    ? programInput.object
-    : decodeObject(compileObjectBuffer(programInput.source, { libraries, useSpecs }));
+  const object = typeof program === "string"
+    ? decodeObject(compileObjectBuffer(program, { libraries, useSpecs }))
+    : program;
   const kir = objectToKIRP(object);
   const mainRelName = kir.main;
   const mainRel = kir.rels[mainRelName];
@@ -818,9 +745,5 @@ async function main() {
 }
 
 if (isMainEntrypoint(import.meta.url, argv[1])) {
-  main().catch((error) => {
-    console.error(error.stack || error.message || String(error));
-    usage();
-    exit(1);
-  });
+  runCommand(helpText, main, { helpOnError: true });
 }

@@ -1,10 +1,17 @@
 #!/usr/bin/env node
 
-import fs from "node:fs";
 import path from "node:path";
-import { argv, exit, stdin, stdout } from "node:process";
+import { argv } from "node:process";
 import { fileURLToPath } from "node:url";
 import { compileObject, decodeObject, hydrateObject } from "./object.mjs";
+import {
+  OUTPUT_OPTION,
+  readIfExists,
+  readInput,
+  runCommand,
+  splitOptions,
+  writeOutput
+} from "./codecs/runtime/cli-entry.mjs";
 import { exportPatternGraph } from "./codecs/runtime/codec.mjs";
 import { patternToPropertyList } from "./codecs/runtime/pattern-json.mjs";
 import { propertyListToFilter } from "./codecs/runtime/show-value.mjs";
@@ -316,7 +323,7 @@ function findExps(exp, op) {
   return [...(exp.op === op ? [exp] : []), ...childExps(exp).flatMap((child) => findExps(child, op))];
 }
 
-function findRelation(rels, relAlias, name) {
+export function findRelation(rels, relAlias, name) {
   if (!name) return null;
   if (rels[name]) return { name, rel: rels[name] };
   const alias = relAlias?.[name];
@@ -571,96 +578,27 @@ function helpText() {
   ].join("\n");
 }
 
-function usage(stream = console.error) {
-  stream(helpText());
-}
-
-async function readStdinBytes() {
-  const chunks = [];
-  for await (const chunk of stdin) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-  }
-  return Buffer.concat(chunks);
-}
-
 function isMainModule() {
   return argv[1] != null && path.resolve(argv[1]) === fileURLToPath(import.meta.url);
 }
 
-async function main() {
-  const args = argv.slice(2);
-  if (args.includes("-h") || args.includes("--help")) {
-    usage(console.log);
-    exit(0);
-  }
+async function main(args) {
+  const { values, rest } = splitOptions(args, {
+    ...OUTPUT_OPTION,
+    "--retype": "--retype requires a relation name",
+    "--input-pattern": "--input-pattern requires JSON or a file path"
+  }, { strict: true });
+  if (rest.length > 1) throw new Error(`Unexpected argument: ${rest[1]}`);
 
-  let retypeRelation = null;
-  let inputPatternArg = null;
-  let explicitOutput = null;
-  const remainingArgs = [];
-  while (args.length > 0) {
-    const arg = args[0];
-    if (arg === "-o" || arg === "--output") {
-      args.shift();
-      explicitOutput = args.shift();
-      if (!explicitOutput) {
-        throw new Error("-o/--output requires a file argument");
-      }
-    } else if (arg === "--retype") {
-      args.shift();
-      retypeRelation = args.shift();
-      if (!retypeRelation) throw new Error("--retype requires a relation name");
-    } else if (arg === "--input-pattern") {
-      args.shift();
-      inputPatternArg = args.shift();
-      if (!inputPatternArg) {
-        throw new Error("--input-pattern requires JSON or a file path");
-      }
-    } else if (arg.startsWith("-")) {
-      throw new Error(`Unknown option: ${arg}`);
-    } else {
-      remainingArgs.push(args.shift());
-    }
-  }
-
-  const inputPath = remainingArgs.shift() || null;
-  if (remainingArgs.length > 0) {
-    throw new Error(`Unexpected argument: ${remainingArgs[0]}`);
-  }
-
-  const buffer = inputPath == null
-    ? await readStdinBytes()
-    : fs.readFileSync(inputPath);
-  const object = decodeObject(buffer);
-  let outputData;
-  if (retypeRelation != null) {
-    if (inputPatternArg == null) {
-      throw new Error("--retype requires --input-pattern");
-    }
-    const inputPatternText = fs.existsSync(inputPatternArg)
-      ? fs.readFileSync(inputPatternArg, "utf8")
-      : inputPatternArg;
-    outputData = retypeObjectRelation(
-      object,
-      retypeRelation,
-      JSON.parse(inputPatternText)
-    );
-  } else {
-    outputData = objectToKIRP(object);
-  }
-
-  const json = JSON.stringify(outputData, null, 2) + "\n";
-  if (explicitOutput) {
-    fs.writeFileSync(explicitOutput, json, "utf8");
-  } else {
-    stdout.write(json);
-  }
+  const object = decodeObject(await readInput(rest[0] || null));
+  const { "--retype": retypeRelation, "--input-pattern": inputPattern } = values;
+  if (retypeRelation && !inputPattern) throw new Error("--retype requires --input-pattern");
+  const kir = retypeRelation
+    ? retypeObjectRelation(object, retypeRelation, JSON.parse(readIfExists(inputPattern)))
+    : objectToKIRP(object);
+  writeOutput(values["--output"], JSON.stringify(kir, null, 2) + "\n");
 }
 
 if (isMainModule()) {
-  main().catch((error) => {
-    console.error(error.message || String(error));
-    usage();
-    exit(1);
-  });
+  runCommand(helpText, main, { stack: false, helpOnError: true });
 }
