@@ -1,4 +1,5 @@
 import hash from "./hash.mjs";
+import { childExps, lineRange } from "./expressions.mjs";
 
 const unitCode = hash('$C0={};'); 
 
@@ -9,9 +10,7 @@ function is_identity_rel(rel) {
 }
 
 function is_constant_rel(rel) {
-  if (rel.op == "product")
-    return Object.values(rel[rel.op]).every(({ exp }) => is_constant_rel(exp));
-  return false;
+  return rel.op === "product" && childExps(rel).every(is_constant_rel);
 }
 
 function is_empty_rel(rel) {
@@ -19,19 +18,8 @@ function is_empty_rel(rel) {
 }
 
 function is_full_rel(rel) {
-  if (is_constant_rel(rel)) return true;
-  switch (rel.op) {
-    case "identity":
-      return true;
-    case "comp":
-      return rel.comp.every(is_full_rel);
-    case "product":
-      return Object.values(rel[rel.op]).every(({ exp }) =>
-        is_full_rel(exp)
-      );
-    default:
-      return false;
-  }
+  return rel.op === "identity" ||
+    ((rel.op === "comp" || rel.op === "product") && childExps(rel).every(is_full_rel));
 }
 
 function comp_first(e1, e2) {
@@ -39,27 +27,9 @@ function comp_first(e1, e2) {
   if (is_identity_rel(e2)) return e1;
   if (is_empty_rel(e1)) return e1;
   // if (is_empty_rel(e2)) return e2;
-  if (e1.op === "comp" && e2.op === "comp") {
-    return {
-      op: "comp",
-      comp: [].concat(e1.comp, e2.comp),
-    };
-  }
-  if (e1.op === "comp") {
-    return {
-      op: "comp",
-      comp: [].concat(e1.comp, [e2]),
-    };
-  }
-  if (e2.op === "comp") {
-    return {
-      op: "comp",
-      comp: [].concat([e1], e2.comp),
-    };
-  }
   return {
     op: "comp",
-    comp: [e1, e2],
+    comp: [e1, e2].flatMap((e) => (e.op === "comp" ? e.comp : [e])),
   };
 }
 
@@ -112,9 +82,7 @@ class SymbolTable {
   add_rel(name, rel) {
     if (this.rels[name] != undefined) {
       console.error(
-        `SymbolTable: rel '${name}' is redefined ` +
-        `(lines ${rel.start?.line}:${rel.start?.column}...` +
-        `${rel.end?.line}:${rel.end?.column})`
+        `SymbolTable: rel '${name}' is redefined (${lineRange(rel)})`
       );
     }
 
@@ -124,9 +92,7 @@ class SymbolTable {
   add_pattern(name, params, filter) {
     if (this.patterns[name] != undefined) {
       console.error(
-        `SymbolTable: pattern '${name}' is redefined ` +
-        `(lines ${filter.start?.line}:${filter.start?.column}...` +
-        `${filter.end?.line}:${filter.end?.column})`
+        `SymbolTable: pattern '${name}' is redefined (${lineRange(filter)})`
       );
     }
 

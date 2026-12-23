@@ -1,5 +1,6 @@
 import hash from "./hash.mjs";
 import { prettyRel, patterns2filters } from "./pretty.mjs";
+import { mapChildExps } from "./expressions.mjs";
 
 function logNormalized(label, value, hashValue) {
   if (process.env.K_DUMP_NORMALIZED) {
@@ -14,21 +15,10 @@ function logNormalized(label, value, hashValue) {
 export function simplifyRel(relDef,rels) {
   // remove filters and codes
   const prune = (rel) => {
-    const newRel = {...rel};
+    const newRel = mapChildExps(rel, prune);
     switch (rel.op) {
-      case "product":
-        newRel.product = rel.product.map(({label, exp}) => ({label, exp: prune(exp)}));
-        break;
-      case "union":
-        newRel.union = rel.union.map(exp => prune(exp));
-        break;
       case "comp":
-        newRel.comp = rel.comp.reduce((list, exp) => {
-          const newExp = prune(exp);
-          if (newExp.op != "identity") 
-            list.push(newExp);
-          return list;
-        },[]);
+        newRel.comp = newRel.comp.filter((exp) => exp.op != "identity");
         if (newRel.comp.length == 0) 
           newRel.op = "identity";
         break;
@@ -74,31 +64,18 @@ function theID(alias, rel, scc, name) {
   const auxNames = {[name]: "X0"};
   // rename and remove filters and codes
   const reNameX = (rel) => {
-    const newRel = {...rel};
-    switch (rel.op) {
-      case "product":
-        newRel.product = rel.product.map(({label, exp}) => ({label, exp: reNameX(exp)}));
-        break;
-      case "union":
-        newRel.union = rel.union.map(exp => reNameX(exp));
-        break;
-      case "comp":
-        newRel.comp = rel.comp.map(exp => reNameX(exp));
-        break;
-      case "ref": {
-        const n = rel.ref;
-        if (auxNames[n] != undefined) {
-          newRel.ref = auxNames[n];
-        } else if (sccNames.has(n)) {
-          auxNames[n] = `X${Object.keys(auxNames).length}`;
-          newRel.ref = auxNames[n];
-        } else if (alias[n] != undefined) {
-          newRel.ref = alias[n];
-        };
-      }; break;
-      default:
-        break;
-    };
+    const newRel = mapChildExps(rel, reNameX);
+    if (rel.op === "ref") {
+      const n = rel.ref;
+      if (auxNames[n] != undefined) {
+        newRel.ref = auxNames[n];
+      } else if (sccNames.has(n)) {
+        auxNames[n] = `X${Object.keys(auxNames).length}`;
+        newRel.ref = auxNames[n];
+      } else if (alias[n] != undefined) {
+        newRel.ref = alias[n];
+      }
+    }
     return newRel;
   };
 
@@ -150,30 +127,14 @@ export function exportRelation(rels, alias, name) {
   const inQueue = { [name]: true };
   const result = {};
   const reName = (rel) => {
-    const newRel = {...rel};
-    switch (rel.op) {
-      case "product":
-        newRel.product = rel.product.map(({label, exp}) => ({label, exp: reName(exp)}));
-        break;
-      case "union":
-        newRel.union = rel.union.map(exp => reName(exp));
-        break;
-      case "comp":
-        newRel.comp = rel.comp.map(exp => reName(exp));
-        break;
-      case "ref": {
-        const n = rel.ref;
-        if (alias[n] == undefined) // built-in
-          return newRel; 
-        newRel.ref = alias[n];
-        if (! inQueue[n]) {
-          inQueue[n] = true;
-          queue.push(n);
-        }
-      }; break;
-      default:
-        break;
-    };
+    const newRel = mapChildExps(rel, reName);
+    if (rel.op === "ref" && alias[rel.ref] != undefined) { // not a built-in
+      newRel.ref = alias[rel.ref];
+      if (! inQueue[rel.ref]) {
+        inQueue[rel.ref] = true;
+        queue.push(rel.ref);
+      }
+    }
     return newRel;
   };
   while (queue.length > 0 ) {
