@@ -39,36 +39,11 @@ console.log("=== Building Self-Contained K REPL HTML ===");
 const nodeShimsPlugin = {
   name: "node-shims",
   setup(build) {
-    const shims = {
-      "fs": path.join(projectRoot, "browser/shims/fs.mjs"),
-      "node:fs": path.join(projectRoot, "browser/shims/fs.mjs"),
-      "path": path.join(projectRoot, "browser/shims/path.mjs"),
-      "node:path": path.join(projectRoot, "browser/shims/path.mjs"),
-      "crypto": path.join(projectRoot, "browser/shims/crypto.mjs"),
-      "node:crypto": path.join(projectRoot, "browser/shims/crypto.mjs"),
-      "buffer": path.join(projectRoot, "browser/shims/buffer.mjs"),
-      "node:buffer": path.join(projectRoot, "browser/shims/buffer.mjs"),
-      "os": path.join(projectRoot, "browser/shims/os.mjs"),
-      "node:os": path.join(projectRoot, "browser/shims/os.mjs"),
-      "process": path.join(projectRoot, "browser/shims/process.mjs"),
-      "node:process": path.join(projectRoot, "browser/shims/process.mjs"),
-      "readline": path.join(projectRoot, "browser/shims/readline.mjs"),
-      "node:readline": path.join(projectRoot, "browser/shims/readline.mjs"),
-      "url": path.join(projectRoot, "browser/shims/url.mjs"),
-      "node:url": path.join(projectRoot, "browser/shims/url.mjs"),
-      "assert": path.join(projectRoot, "browser/shims/assert.mjs"),
-      "node:assert": path.join(projectRoot, "browser/shims/assert.mjs"),
-      "child_process": path.join(projectRoot, "browser/shims/child_process.mjs"),
-      "node:child_process": path.join(projectRoot, "browser/shims/child_process.mjs"),
-    };
-
     build.onResolve({ filter: /^\.\/uvm\/index\.mjs$/ }, () => ({
       path: path.join(projectRoot, "browser/uvm-compiler.mjs")
     }));
     build.onResolve({ filter: /^(node:)?(fs|path|crypto|buffer|os|process|readline|url|assert|child_process)$/ }, (args) => {
-      if (shims[args.path]) {
-        return { path: shims[args.path] };
-      }
+      return { path: path.join(projectRoot, `browser/shims/${args.path.replace(/^node:/, "")}.mjs`) };
     });
   }
 };
@@ -77,55 +52,25 @@ const nodeShimsPlugin = {
 console.log("1. Generating VFS data...");
 const vfsFiles = {};
 
-// Add runtime.wat (Wasm & kTVM Wasm)
-const runtimeWatPath = path.join(projectRoot, "backends/wasm/runtime.wat");
-if (fs.existsSync(runtimeWatPath)) {
-  vfsFiles["backends/wasm/runtime.wat"] = fs.readFileSync(runtimeWatPath, "utf8");
-}
-const ktvmRuntimeWatPath = path.join(projectRoot, "ktvm/wasm/runtime.wat");
-if (fs.existsSync(ktvmRuntimeWatPath)) {
-  vfsFiles["ktvm/wasm/runtime.wat"] = fs.readFileSync(ktvmRuntimeWatPath, "utf8");
+function addVfsFile(name, file = name) {
+  const fullPath = path.join(projectRoot, file);
+  if (fs.existsSync(fullPath)) vfsFiles[name] = fs.readFileSync(fullPath, "utf8");
 }
 
-// Add core.k
-const coreKPath = path.join(projectRoot, "core.k");
-if (fs.existsSync(coreKPath)) {
-  vfsFiles["core.k"] = fs.readFileSync(coreKPath, "utf8");
-}
+for (const name of ["backends/wasm/runtime.wat", "ktvm/wasm/runtime.wat", "core.k"]) addVfsFile(name);
 
-// Add verified lib/ k-code files
-const verifiedLibs = [
-  "generic.k",
-  "integer.k",
-  "ieee.k",
-  "djson.k"
-];
-const libDir = path.join(projectRoot, "lib");
-for (const filename of verifiedLibs) {
-  const fullPath = path.join(libDir, filename);
-  if (fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()) {
-    const content = fs.readFileSync(fullPath, "utf8");
-    vfsFiles[filename] = content;
-    vfsFiles[`lib/${filename}`] = content;
-  }
-}
-
-// Add verified Examples/ k-code files
-const verifiedExamples = [
-  "nat.k",
-  "poly.k",
-  "ieee-arithmetics.k"
-];
-const examplesDir = path.join(projectRoot, "Examples");
-for (const filename of verifiedExamples) {
-  const fullPath = path.join(examplesDir, filename);
-  if (fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()) {
-    const content = fs.readFileSync(fullPath, "utf8");
-    if (!(filename in vfsFiles)) {
-      vfsFiles[filename] = content;
-    }
-    vfsFiles[`Examples/${filename}`] = content;
-  }
+// Verified k-code files are found with and without their folder
+for (const file of [
+  "lib/generic.k",
+  "lib/integer.k",
+  "lib/ieee.k",
+  "lib/djson.k",
+  "Examples/nat.k",
+  "Examples/poly.k",
+  "Examples/ieee-arithmetics.k"
+]) {
+  addVfsFile(path.basename(file), file);
+  addVfsFile(file);
 }
 
 // Bundle verified codecs for browser VFS as 100% self-contained ES modules
@@ -174,8 +119,7 @@ for (const filename of verifiedCodecs) {
         }
       }]
     });
-    const bundledContent = buildRes.outputFiles[0].text;
-    vfsFiles[filename] = bundledContent;
+    vfsFiles[filename] = buildRes.outputFiles[0].text;
   }
 }
 
@@ -188,10 +132,8 @@ console.log(`   Generated ${vfsDataPath} with ${Object.keys(vfsFiles).length} fi
 
 // 3. Bundle browser/repl-browser.mjs
 console.log("2. Bundling with esbuild...");
-const entryPoint = path.join(projectRoot, "browser/repl-browser.mjs");
-
 const buildResult = await esbuild.build({
-  entryPoints: [entryPoint],
+  entryPoints: [path.join(projectRoot, "browser/repl-browser.mjs")],
   bundle: true,
   format: "esm",
   platform: "browser",
@@ -225,11 +167,9 @@ const compilerWorker = await esbuild.build({
   external: ["module"], // Emscripten's Node-only branch
   write: false
 });
-const headerArchive = fs.readFileSync(path.join(compilerDist, "sysroot.tar"));
-const headers = compilerHeaders(headerArchive);
 const toolchain = JSON.stringify({
   workerSource: compilerWorker.outputFiles[0].text,
-  headers,
+  headers: compilerHeaders(fs.readFileSync(path.join(compilerDist, "sysroot.tar"))),
   clang: gzipSync(fs.readFileSync(path.join(compilerDist, "clang.wasm"))).toString("base64"),
   lld: gzipSync(fs.readFileSync(path.join(compilerDist, "lld.wasm"))).toString("base64")
 }).replaceAll("<", "\\u003c");
