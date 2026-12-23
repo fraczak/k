@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import path from "node:path";
 import { fileURLToPath } from "node:url";
 import wabtFactory from "wabt";
 
@@ -9,39 +8,28 @@ import {
   decodeWire,
   encodeToWire,
   executeKVM,
-  exportPatternGraph,
-  patternToPropertyList,
   propertyListToPattern,
   run,
   run_converged,
-  valueForCode,
   Value
 } from "@fraczak/k/backend-api.mjs";
 import { compileLibrary, loadLibrary } from "@fraczak/k/object.mjs";
 import { parse as parseIntValue } from "@fraczak/k/codecs/int.mjs";
 
 import {
-  csvEnv,
   formatTiming,
-  createLLVMRunner,
   llvmLaneName,
   makeCacheDir,
   parseNonNegativeIntEnv,
   parsePositiveIntEnv,
   prepareRelation,
   printCompileFailures,
-  runExecutable,
   runKVMCase,
   runKVMIterations,
   runNativeAwareIterations,
   runNativeFreeIterations,
-  runTimedIterations,
-  runTimedIterationsAsync,
-  shouldStrictFail,
-  toPlainObject,
   safeDeepEqual,
   tryCompileCase,
-  wireInput,
   PersistentExecutable
 } from "../backends/llvm/tests/perf-support.mjs";
 
@@ -54,8 +42,20 @@ import {
   writeValueToArena
 } from "../backends/wasm/tests/perf-support.mjs";
 
-import { compileWasmArtifactFromObject } from "../backends/wasm/src/wasm.mjs";
 import { inputPatternForObjectRelation } from "../backends/llvm/src/executable.mjs";
+import {
+  callInArena,
+  checkExecutable,
+  firstLines,
+  printConformance,
+  printDescription,
+  printResults,
+  selectLanes,
+  timeLLVM,
+  timeWasm,
+  tryCompileWasm,
+  wasmSettings
+} from "./perf-lanes.mjs";
 
 function printHelp() {
   console.log(`Usage: node scripts/perf-poly.mjs [options]
@@ -114,33 +114,8 @@ if (process.argv.includes("-h") || process.argv.includes("--help")) {
   process.exit(0);
 }
 
-// Backend selection
-const backendsEnv = process.env.BACKENDS?.toLowerCase();
-const backendsList = backendsEnv
-  ? backendsEnv.split(",").map(s => s.trim())
-  : null;
-const llvmOnly = process.env.LLVM_ONLY === "1"
-  || (backendsList && backendsList.length === 1 &&
-      backendsList[0] === "llvm");
-const wasmOnly = !llvmOnly && (
-  process.env.WASM_ONLY === "1"
-  || (backendsList && backendsList.length === 1 &&
-      backendsList[0] === "wasm")
-);
-const runLLVM = backendsList
-  ? backendsList.includes("llvm")
-  : !wasmOnly;
-const runWasm = backendsList
-  ? backendsList.includes("wasm")
-  : !llvmOnly;
-const runBaselines = !process.env.BACKENDS_ONLY
-  && (backendsList == null || backendsList.includes("kvm") ||
-      backendsList.includes("js"))
-  && !llvmOnly && !wasmOnly;
-
-function llvmLaneNameStr() {
-  return llvmLaneName();
-}
+const lanes = selectLanes();
+const { runLLVM, runWasm, runBaselines } = lanes;
 
 const ops = ["reverse", "concat", "split_by", "get_nth", "length"];
 const benchNames = Object.fromEntries(ops.map(op => [op, `bench_${op}`]));
@@ -149,21 +124,9 @@ const iterations = parsePositiveIntEnv("ITERATIONS", 3);
 const runTrace = process.argv.includes("--trace") || process.env.TRACE === "1" || process.env.K_TRACE === "1";
 const runProfile = runTrace || process.argv.includes("--profile") || process.env.K_PROFILE === "1" || process.env.PROFILE === "1";
 
-// LLVM options
 const llvmWarmupIterations = parseNonNegativeIntEnv("LLVM_WARMUP_ITERATIONS", 1);
 const cacheDir = makeCacheDir("k-poly-perf-");
-
-// Wasm options
-const wasmWarmupIterations = parseNonNegativeIntEnv("WASM_WARMUP_ITERATIONS", 3);
-const wasmReset = process.env.WASM_RESET !== "0";
-const wasmPipe = process.env.WASM_PIPE === "0" || process.env.WASM_IN_PROCESS === "1" || process.argv.includes("--wasm-in-process")
-  ? false
-  : true;
-function wasmLaneName() {
-  const mode = wasmPipe ? "persistent" : "in-process";
-  return `WebAssembly (${mode})`;
-}
-
+const wasm = wasmSettings(3);
 
 console.log("==> Loading @fraczak/k/lib/integer.k as library");
 const integerPath = fileURLToPath(import.meta.resolve("@fraczak/k/lib/integer.k"));
@@ -198,10 +161,6 @@ for (const op of ops) {
   state.relAliases[benchNames[op]] = polyLib.relAlias[op];
 }
 
-function intValue(text) {
-  return parseIntValue(text);
-}
-
 function makeList(elements) {
   let curr = Value.variant("nil", Value.product({}));
   for (let i = elements.length - 1; i >= 0; i--) {
@@ -220,14 +179,16 @@ for (const op of ops) {
   relations[op] = prepareRelation(state, name);
 }
 codes.load(state.codes);
+run.defs = state;
+run_converged.defs = state;
 
 console.log(`==> Generating test cases for list length ${listLength}`);
-const intElements = Array.from({ length: listLength }, (_, i) => intValue(String(i + 1)));
+const intElements = Array.from({ length: listLength }, (_, i) => parseIntValue(String(i + 1)));
 const fullList = makeList(intElements);
 const halfLen = Math.floor(listLength / 2);
 const firstHalf = makeList(intElements.slice(0, halfLen));
 const secondHalf = makeList(intElements.slice(halfLen));
-const midIdx = intValue(String(halfLen));
+const midIdx = parseIntValue(String(halfLen));
 
 const rawCases = [
   { op: "reverse", label: `len ${listLength}`, inputVal: fullList },
@@ -237,49 +198,33 @@ const rawCases = [
   { op: "length", label: `len ${listLength}`, inputVal: fullList }
 ];
 
-const testSuite = [];
-for (const tc of rawCases) {
-  const relation = relations[tc.op];
-  let expected;
-  if (!runBaselines || listLength > 400) {
-    expected = executeKVM(relation.kvmFunc, tc.inputVal, {
-      rels: state.rels,
-      codes: state.codes,
-      options: { envelopeFree: true }
-    });
-  } else {
+const kvmContext = { rels: state.rels, codes: state.codes, options: { envelopeFree: true } };
+
+function expectedValue({ relDef, kvmFunc }, inputVal) {
+  if (runBaselines && listLength <= 400) {
     try {
-      run.defs = state;
-      run_converged.defs = state;
-      expected = run_converged(codes.find, relation.relDef.def, tc.inputVal, relation.relDef.typePatternGraph);
+      return run_converged(codes.find, relDef.def, inputVal, relDef.typePatternGraph);
     } catch (err) {
-      if (err instanceof RangeError) {
-        expected = executeKVM(relation.kvmFunc, tc.inputVal, {
-          rels: state.rels,
-          codes: state.codes,
-          options: { envelopeFree: true }
-        });
-      } else {
-        throw err;
-      }
+      if (!(err instanceof RangeError)) throw err;
     }
   }
-  assert.ok(expected !== undefined, `${tc.op} should produce a value`);
+  return executeKVM(kvmFunc, inputVal, kvmContext);
+}
 
-  const inferredPat = inputPatternForObjectRelation(relation.object, relation.relationName);
-  const inputWire = encodeToWire(tc.inputVal, inferredPat);
-  const inputPattern = decodeWire(inputWire).pattern;
+const testSuite = [];
+for (const { op, label, inputVal } of rawCases) {
+  const relation = relations[op];
+  const expected = expectedValue(relation, inputVal);
+  assert.ok(expected !== undefined, `${op} should produce a value`);
 
-  const outWire = encodeToWire(expected);
-  const outputPattern = decodeWire(outWire).pattern;
-
+  const inputWire = encodeToWire(inputVal, inputPatternForObjectRelation(relation.object, relation.relationName));
   testSuite.push({
-    op: tc.op,
-    label: tc.label,
-    inputVal: tc.inputVal,
+    op,
+    label,
+    inputVal,
     inputWire,
-    inputPattern,
-    outputPattern,
+    inputPattern: decodeWire(inputWire).pattern,
+    outputPattern: decodeWire(encodeToWire(expected)).pattern,
     expected
   });
 }
@@ -306,30 +251,11 @@ if (runLLVM) {
 // Setup Wasm
 let wasmExports = null;
 let wasmProfileFunctions = [];
-const wasmExes = new Map();
 if (runWasm) {
-  if (wasmPipe) {
+  if (wasm.persistent) {
     console.log("==> Compiling WebAssembly executables (persistent runner)...");
     for (const tc of testSuite) {
-      const relation = relations[tc.op];
-      try {
-        const wasmPath = path.join(cacheDir, `perf_poly_wasm_${tc.op}.wasm`);
-        const exePath = path.join(cacheDir, `perf_poly_wasm_${tc.op}.exe`);
-        const wasmBuf = await compileWasmArtifactFromObject(relation.object, {
-          entry: relation.relHash
-        });
-        fs.writeFileSync(wasmPath, wasmBuf);
-        const runBin = fileURLToPath(import.meta.resolve("../backends/wasm/bin/k-wasm-run.mjs"));
-        fs.writeFileSync(exePath, `#!/bin/sh\nexec node "${runBin}" "${wasmPath}" "$@"\n`, { mode: 0o755 });
-        tc.wasm = { status: "ok", exePath, wasmPath };
-        wasmExes.set(tc.op, tc.wasm);
-      } catch (error) {
-        tc.wasm = {
-          status: "failed",
-          error: error.stack || error.message || String(error)
-        };
-        wasmExes.set(tc.op, tc.wasm);
-      }
+      tc.wasm = await tryCompileWasm(relations[tc.op], cacheDir, `perf_poly_wasm_${tc.op}`);
     }
   } else {
     console.log("==> Compiling WebAssembly module...");
@@ -340,528 +266,287 @@ if (runWasm) {
     wasmProfileFunctions = wasmModule.profileFunctions || [];
 
     for (const tc of testSuite) {
-      tc.wasmPtrIn = writeValueToArena(wasmExports, tc.inputVal, propertyListToPattern(tc.inputPattern), 0);
+      tc.wasmPtrIn = writeInput(tc);
     }
   }
 }
 
-function createWasmRunner(testSuite) {
-  const wasmCases = testSuite.filter(tc => tc.wasm?.status === "ok");
-  const servers = new Map();
-  function serverFor(exePath) {
-    let server = servers.get(exePath);
-    if (server == null) {
-      server = new PersistentExecutable(exePath);
-      servers.set(exePath, server);
-    }
-    return server;
-  }
-
-  return {
-    async run(iterations) {
-      if (wasmCases.length === 0) return null;
-      return runTimedIterationsAsync(iterations, async () => {
-        for (const tc of wasmCases) {
-          await serverFor(tc.wasm.exePath).request(tc.inputWire);
-        }
-      });
-    },
-    serverFor,
-    close() {
-      for (const server of servers.values()) server.close();
-    }
-  };
+function writeInput({ inputVal, inputPattern }) {
+  return writeValueToArena(wasmExports, inputVal, propertyListToPattern(inputPattern), 0);
 }
 
-function printBenchmarkDescription() {
-  const lanes = [];
-  if (runBaselines) {
-    lanes.push("Native JS (Envelope-Aware)");
-    lanes.push("Native JS (Envelope-Free)");
-    lanes.push("kVM Interpreter (Env-Free)");
-  }
-  if (runLLVM) lanes.push(llvmLaneNameStr());
-  if (runWasm) lanes.push(wasmLaneName());
-
-  console.log("==> Benchmark description");
-  console.log("    source: @fraczak/k/Examples/poly.k");
-  console.log(`    benchmark relations: ${Object.values(benchNames).join(", ")}`);
-  console.log(`    operations: ${ops.join(", ")}`);
-  console.log(`    list length: ${listLength} elements`);
-  console.log(`    cases: ${testSuite.length} polymorphic operations`);
-  if (runLLVM) {
-    console.log(`    llvm-ready cases: ${testSuite.filter(tc => tc.llvm?.status === "ok").length}`);
-    console.log(`    llvm warmup iterations: ${llvmWarmupIterations}`);
-  }
-  if (runWasm) {
-    console.log(`    wasm runner mode: ${wasmPipe ? "persistent pipe" : "in-process"}`);
-    console.log(`    wasm warmup iterations: ${wasmWarmupIterations}`);
-    if (!wasmPipe) console.log(`    wasm arena reset: ${wasmReset ? "yes" : "no"}`);
-  }
-  console.log(`    iterations: ${iterations}`);
-  console.log(`    benchmark lanes: ${lanes.join("; ")}`);
-  console.log("    conformance: all outputs are compared to native expected values");
+function readOutput(result, { outputPattern }) {
+  return readArenaValue(wasmExports, result, propertyListToPattern(outputPattern), 0, outputPattern);
 }
 
-printBenchmarkDescription();
+function wasmName(op) {
+  return cleanName(state.relAliases[benchNames[op]]);
+}
+
+printDescription({
+  subject: [
+    "source: @fraczak/k/Examples/poly.k",
+    `benchmark relations: ${Object.values(benchNames).join(", ")}`,
+    `operations: ${ops.join(", ")}`,
+    `list length: ${listLength} elements`,
+    `cases: ${testSuite.length} polymorphic operations`
+  ],
+  llvm: [
+    `llvm-ready cases: ${testSuite.filter(tc => tc.llvm?.status === "ok").length}`,
+    `llvm warmup iterations: ${llvmWarmupIterations}`
+  ],
+  llvmLanes: [llvmLaneName()],
+  wasm,
+  iterations
+}, lanes);
 console.log(`==> Running Polymorphic Performance Test (${testSuite.length} cases, Iterations: ${iterations})...`);
 
-// 1. Common baseline lanes
-let nativeAwareResult = null;
-let nativeFreeResult = null;
-let kvmFreeResult = null;
+const baselineTimings = runBaselines
+  ? [runNativeAwareIterations, runNativeFreeIterations, runKVMIterations]
+    .map((runLane) => runLane(iterations, testSuite, relations, state, codes))
+  : [];
+const llvmTiming = runLLVM
+  ? await timeLLVM(testSuite, iterations, llvmWarmupIterations, "LLVM executables", "LLVM")
+  : null;
+const wasmTiming = runWasm
+  ? await timeWasm(testSuite, iterations, wasm, () => {
+    for (const tc of testSuite) callInArena(wasmExports, wasmName(tc.op), tc.wasmPtrIn, wasm);
+  })
+  : null;
 
-if (runBaselines) {
-  nativeAwareResult = runNativeAwareIterations(iterations, testSuite, relations, state, codes);
-  nativeFreeResult = runNativeFreeIterations(iterations, testSuite, relations, state, codes);
-  kvmFreeResult = runKVMIterations(iterations, testSuite, relations, state, codes);
-}
-
-// 2. LLVM lane
-let llvmResult = null;
-if (runLLVM) {
-  const llvmRunner = createLLVMRunner(testSuite);
-  try {
-    if (llvmWarmupIterations > 0) {
-      console.log(`==> Warming LLVM executables (${llvmWarmupIterations} iterations)...`);
-      await llvmRunner.run(llvmWarmupIterations);
-    }
-    console.log(`==> Running LLVM (${iterations} iterations)...`);
-    llvmResult = await llvmRunner.run(iterations);
-  } finally {
-    llvmRunner.close();
-  }
-}
-
-// 3. Wasm lane
-let wasmResult = null;
-if (runWasm) {
-  if (wasmPipe) {
-    const wasmCases = testSuite.filter(tc => tc.wasm?.status === "ok");
-    if (wasmCases.length === testSuite.length) {
-      const wasmRunner = createWasmRunner(testSuite);
-      try {
-        if (wasmWarmupIterations > 0) {
-          console.log(`==> Warming WebAssembly (${wasmWarmupIterations} iterations)...`);
-          await wasmRunner.run(wasmWarmupIterations);
-        }
-        console.log(`==> Running WebAssembly (${iterations} iterations)...`);
-        wasmResult = await wasmRunner.run(iterations);
-      } finally {
-        wasmRunner.close();
-      }
-    }
-  } else {
-    if (wasmWarmupIterations > 0) {
-      console.log(`==> Warming WebAssembly (${wasmWarmupIterations} iterations)...`);
-      for (let i = 0; i < wasmWarmupIterations; i++) {
-        for (const tc of testSuite) {
-          const mark = wasmReset ? wasmExports.arena_mark() : 0;
-          const funcName = cleanName(state.relAliases[benchNames[tc.op]]);
-          const res = wasmExports[funcName](tc.wasmPtrIn);
-          assert.ok(res[1] === 1);
-          if (wasmReset) wasmExports.arena_reset(mark);
-        }
-      }
-    }
-
-    console.log(`==> Running WebAssembly (${iterations} iterations)...`);
-    wasmResult = runTimedIterations(iterations, () => {
-      for (const tc of testSuite) {
-        const mark = wasmReset ? wasmExports.arena_mark() : 0;
-        const funcName = cleanName(state.relAliases[benchNames[tc.op]]);
-        const res = wasmExports[funcName](tc.wasmPtrIn);
-        assert.ok(res[1] === 1);
-        if (wasmReset) wasmExports.arena_reset(mark);
-      }
-    });
-  }
-}
-
-console.log("\n=================== POLYMORPHIC BENCHMARK RESULTS ===================");
-console.log(`Polymorphic operations per iteration: ${testSuite.length}`);
-console.log(`Total requested operation calls: ${iterations * testSuite.length}`);
-console.log("---------------------------------------------------------------------");
-let laneIndex = 1;
-if (runBaselines) {
-  console.log(`${laneIndex++}. Native JS (Envelope-Aware):   ${formatTiming(nativeAwareResult)}`);
-  console.log(`${laneIndex++}. Native JS (Envelope-Free):    ${formatTiming(nativeFreeResult)}`);
-  console.log(`${laneIndex++}. kVM Interpreter (Env-Free):   ${formatTiming(kvmFreeResult)}`);
-}
-if (runLLVM) {
-  const name = llvmLaneNameStr().padEnd(29);
-  console.log(`${laneIndex++}. ${name} ${formatTiming(llvmResult)}`);
-}
-if (runWasm) {
-  console.log(`${laneIndex++}. ${wasmLaneName().padEnd(29)} ${formatTiming(wasmResult)}`);
-}
-console.log("=====================================================================\n");
+printResults("POLYMORPHIC", [
+  `Polymorphic operations per iteration: ${testSuite.length}`,
+  `Total requested operation calls: ${iterations * testSuite.length}`
+], baselineTimings, [
+  ...(runLLVM ? [[llvmLaneName(), formatTiming(llvmTiming)]] : []),
+  ...(runWasm ? [[wasm.laneName, formatTiming(wasmTiming)]] : [])
+]);
 
 // Conformance Validation
 for (const tc of testSuite) {
-  if (runBaselines) {
-    const kvmActual = runKVMCase(tc, relations, state, codes);
-    assert.ok(safeDeepEqual(kvmActual, tc.expected), `kVM output mismatch for ${tc.op}`);
-  }
+  const checkFor = (lane) => (actual) =>
+    assert.ok(safeDeepEqual(actual, tc.expected), `${lane} output mismatch for ${tc.op}`);
+  const reportFailure = (lane) => (error) => {
+    console.log(`${lane} conformance failure for ${tc.op}:`, firstLines(error, 1));
+  };
 
+  if (runBaselines) checkFor("kVM")(runKVMCase(tc, relations, state, codes));
   if (runLLVM) {
-    if (tc.llvm.status !== "ok") {
-      tc.llvmConformance = "compile-failed";
-    } else {
-      try {
-        const outputWire = await runExecutable(tc.llvm.exePath, tc.inputWire);
-        const actual = decodeWire(outputWire).value;
-        assert.ok(safeDeepEqual(actual, tc.expected), `LLVM output mismatch for ${tc.op}`);
-        tc.llvmConformance = "ok";
-      } catch (error) {
-        tc.llvmConformance = "failed";
-        tc.llvm.error = error.stack || error.message || String(error);
-        console.log(`LLVM conformance failure for ${tc.op}:`, tc.llvm.error.split("\n")[0]);
-      }
-    }
+    tc.llvmConformance = await checkExecutable(tc.llvm, tc.inputWire, checkFor("LLVM"), reportFailure("LLVM"));
   }
-
-  if (runWasm) {
-    if (wasmPipe) {
-      if (tc.wasm?.status !== "ok") {
-        tc.wasmConformance = "compile-failed";
-      } else {
-        try {
-          const outputWire = await runExecutable(tc.wasm.exePath, tc.inputWire);
-          const actual = decodeWire(outputWire).value;
-          assert.ok(safeDeepEqual(actual, tc.expected), `Wasm output mismatch for ${tc.op}`);
-          tc.wasmConformance = "ok";
-        } catch (error) {
-          tc.wasmConformance = "failed";
-          tc.wasm.error = error.stack || error.message || String(error);
-          console.log(`Wasm conformance failure for ${tc.op}:`, tc.wasm.error.split("\n")[0]);
-        }
-      }
-    } else {
-      try {
-        const mark = wasmReset ? wasmExports.arena_mark() : 0;
-        const funcName = cleanName(state.relAliases[benchNames[tc.op]]);
-        const res = wasmExports[funcName](tc.wasmPtrIn);
-        assert.ok(res[1] === 1, `Wasm function ${funcName} failed`);
-        const actual = readArenaValue(
-          wasmExports,
-          res[0],
-          propertyListToPattern(tc.outputPattern),
-          0,
-          tc.outputPattern
-        );
-        assert.ok(safeDeepEqual(actual, tc.expected), `Wasm output mismatch for ${tc.op}`);
-        if (wasmReset) wasmExports.arena_reset(mark);
-        tc.wasmConformance = "ok";
-      } catch (error) {
-        tc.wasmConformance = "failed";
-        console.log(`Wasm conformance failure for ${tc.op}:`, error);
-      }
-    }
+  if (!runWasm) continue;
+  if (wasm.persistent) {
+    tc.wasmConformance = await checkExecutable(tc.wasm, tc.inputWire, checkFor("Wasm"), reportFailure("Wasm"));
+    continue;
   }
+  try {
+    callInArena(wasmExports, wasmName(tc.op), tc.wasmPtrIn, wasm, (result) =>
+      checkFor("Wasm")(readOutput(result, tc)));
+    tc.wasmConformance = "ok";
+  } catch (error) {
+    tc.wasmConformance = "failed";
+    console.log(`Wasm conformance failure for ${tc.op}:`, error);
+  }
+}
+printConformance(testSuite, lanes);
 
+const TRACE_PHASES = [
+  { name: "1. IPC Read (Pipe In)", key: "ipcReadNs" },
+  { name: "2. Wire Decode & Validate", key: "decodeNs" },
+  { name: "3. Flat Input Prep (Arena)", key: "flatInNs" },
+  { name: "4. Pure Evaluation", key: "evalNs" },
+  { name: "5. Flat Output Prep (Arena)", key: "flatOutNs" },
+  { name: "6. Wire Encode", key: "encodeNs" },
+  { name: "7. IPC Write (Pipe Out)", key: "ipcWriteNs" },
+  { name: "Total Request Time", key: "totalNs", isTotal: true }
+];
+
+function sum(numbers) {
+  return numbers.reduce((total, number) => total + number, 0);
 }
 
-const validationSummary = [];
-if (runBaselines) validationSummary.push("kVM");
-if (runLLVM) {
-  const llvmOk = testSuite.filter(tc => tc.llvmConformance === "ok").length;
-  validationSummary.push(`LLVM ${llvmOk}/${testSuite.length}`);
-}
-if (runWasm) {
-  const wasmOk = testSuite.filter(tc => tc.wasmConformance === "ok").length;
-  validationSummary.push(`Wasm ${wasmOk}/${testSuite.length}`);
+function averageTrace(samples) {
+  if (samples.length === 0) return null;
+  return Object.fromEntries(TRACE_PHASES.map(({ key }) =>
+    [key, sum(samples.map((sample) => sample[key] || 0)) / samples.length]));
 }
 
-console.log(`Conformance validation: ${validationSummary.join(", ")} cases match expected values.`);
-if (runLLVM && shouldStrictFail(testSuite)) process.exitCode = 1;
-if (runWasm && testSuite.some(tc => tc.wasmConformance !== "ok")) process.exitCode = 1;
+function formatUs(ns) {
+  return ns ? `${(ns / 1000).toFixed(2)} µs`.padStart(12) : "      -     ";
+}
+
+// Prints calls per relation in both engines, with totals; `rows` are [name, wasm calls, kVM calls].
+function printCalls(title, rows, { indent = "", formatCount = String } = {}) {
+  const printRow = (name, wasmCalls, kvmCalls) => {
+    console.log(`${indent}${name.padEnd(24)} | ${wasmCalls.padStart(17)} | ${kvmCalls.padStart(16)}`);
+  };
+  const line = `${indent}-------------------------+-------------------+------------------`;
+  printRow(title, "WebAssembly Calls", "kVM Interp Calls");
+  console.log(line);
+  for (const [name, wasmCalls, kvmCalls] of rows) {
+    printRow(name, formatCount(wasmCalls), formatCount(kvmCalls));
+  }
+  console.log(line);
+  printRow("Total Calls", String(sum(rows.map((row) => row[1]))), String(sum(rows.map((row) => row[2]))));
+}
+
+// Counts the calls of a benchmark relation under the name of its operation.
+function renameBenchmark(profile, op) {
+  const benchName = benchNames[op];
+  if (profile[benchName] !== undefined && profile[op] === undefined) {
+    profile[op] = profile[benchName];
+    delete profile[benchName];
+  }
+  return profile;
+}
 
 if (runTrace && process.exitCode !== 1) {
   console.log("\n=================== RUNNING MACRO-PHASE TRACING ===================");
   const sampleReps = parsePositiveIntEnv("TRACE_SAMPLES", 10);
   console.log(`Collecting phase timings (averaged over 3 warmup + ${sampleReps} sample calls)...`);
 
-  const llvmServers = new Map();
-  if (runLLVM) {
-    for (const tc of testSuite) {
-      if (tc.llvm?.status === "ok") {
-        llvmServers.set(tc.op, new PersistentExecutable(tc.llvm.exePath));
-      }
-    }
-  }
+  const startServers = (lane) => new Map(testSuite
+    .filter((tc) => tc[lane]?.status === "ok")
+    .map((tc) => [tc.op, new PersistentExecutable(tc[lane].exePath)]));
+  const llvmServers = startServers("llvm");
+  const wasmServers = startServers("wasm");
 
-  const wasmServers = new Map();
-  if (runWasm && wasmPipe) {
-    for (const tc of testSuite) {
-      if (tc.wasm?.status === "ok") {
-        wasmServers.set(tc.op, new PersistentExecutable(tc.wasm.exePath));
-      }
+  const traceServer = async (server, inputWire) => {
+    for (let i = 0; i < 3; i++) await server.requestWithTrace(inputWire);
+    const samples = [];
+    for (let i = 0; i < sampleReps; i++) {
+      const { trace } = await server.requestWithTrace(inputWire);
+      if (trace) samples.push(trace);
     }
-  }
-
-  const averageTrace = (samples) => {
-    if (!samples || samples.length === 0) return null;
-    const avg = {};
-    const keys = ["ipcReadNs", "decodeNs", "flatInNs", "evalNs", "flatOutNs", "encodeNs", "ipcWriteNs", "totalNs"];
-    for (const key of keys) {
-      avg[key] = samples.reduce((sum, s) => sum + (s[key] || 0), 0) / samples.length;
-    }
-    return avg;
+    return averageTrace(samples);
   };
 
-  const kvmHashToName = new Map();
-  for (const [alias, h] of Object.entries(state.relAliases)) {
-    const current = kvmHashToName.get(h);
-    if (!current) {
-      kvmHashToName.set(h, alias);
-    } else {
-      const currentIsBench = current.startsWith("bench_");
-      const aliasIsBench = alias.startsWith("bench_");
-      if (currentIsBench && !aliasIsBench) {
-        kvmHashToName.set(h, alias);
-      } else if (currentIsBench === aliasIsBench && alias.length < current.length) {
-        kvmHashToName.set(h, alias);
+  const traceInProcess = (tc) => {
+    const name = wasmName(tc.op);
+    const samples = [];
+    for (let i = 0; i < sampleReps + 3; i++) {
+      const t0 = process.hrtime.bigint();
+      const wasmPtrIn = writeInput(tc);
+      const t1 = process.hrtime.bigint();
+      const mark = wasm.reset ? wasmExports.arena_mark() : 0;
+      const [result] = wasmExports[name](wasmPtrIn);
+      const t2 = process.hrtime.bigint();
+      readOutput(result, tc);
+      const t3 = process.hrtime.bigint();
+      if (wasm.reset) wasmExports.arena_reset(mark);
+      const t4 = process.hrtime.bigint();
+
+      if (i >= 3) {
+        samples.push({
+          flatInNs: Number(t1 - t0),
+          evalNs: Number(t2 - t1),
+          flatOutNs: Number(t3 - t2),
+          ipcWriteNs: Number(t4 - t3),
+          totalNs: Number(t4 - t0)
+        });
       }
     }
+    return averageTrace(samples);
+  };
+
+  // Name a relation by an alias of its own rather than by its benchmark, and by the shortest one.
+  const isBench = (alias) => alias.startsWith("bench_");
+  const kvmHashToName = new Map();
+  for (const [alias, hash] of Object.entries(state.relAliases)) {
+    const current = kvmHashToName.get(hash);
+    const isBetter = !current
+      || (isBench(current) === isBench(alias) ? alias.length < current.length : isBench(current));
+    if (isBetter) kvmHashToName.set(hash, alias);
   }
 
   const phaseResults = [];
-
   for (const tc of testSuite) {
-    const op = tc.op;
-    const opData = { op, label: tc.label };
+    const { op, label, inputVal, inputWire } = tc;
+    const opData = { op, label };
+    phaseResults.push(opData);
 
-    // 2. LLVM
-    if (llvmServers.has(op)) {
-      const server = llvmServers.get(op);
-      for (let i = 0; i < 3; i++) await server.requestWithTrace(tc.inputWire);
-      const samples = [];
-      for (let i = 0; i < sampleReps; i++) {
-        const res = await server.requestWithTrace(tc.inputWire);
-        if (res.trace) samples.push(res.trace);
-      }
-      opData.llvm = averageTrace(samples);
-    }
-
-    // 3. Wasm
-    if (runWasm) {
-      if (wasmPipe) {
-        if (wasmServers.has(op)) {
-          const server = wasmServers.get(op);
-          for (let i = 0; i < 3; i++) await server.requestWithTrace(tc.inputWire);
-          const samples = [];
-          for (let i = 0; i < sampleReps; i++) {
-            const res = await server.requestWithTrace(tc.inputWire);
-            if (res.trace) samples.push(res.trace);
-          }
-          opData.wasm = averageTrace(samples);
-        }
-      } else {
-        const funcName = cleanName(state.relAliases[benchNames[op]]);
-        const samples = [];
-        for (let i = 0; i < sampleReps + 3; i++) {
-          const t0 = process.hrtime.bigint();
-          const wasmPtrIn = writeValueToArena(wasmExports, tc.inputVal, propertyListToPattern(tc.inputPattern), 0);
-          const t1 = process.hrtime.bigint();
-          const mark = wasmReset ? wasmExports.arena_mark() : 0;
-          const res = wasmExports[funcName](wasmPtrIn);
-          const t2 = process.hrtime.bigint();
-          const actual = readArenaValue(wasmExports, res[0], propertyListToPattern(tc.outputPattern), 0, tc.outputPattern);
-          const t3 = process.hrtime.bigint();
-          if (wasmReset) wasmExports.arena_reset(mark);
-          const t4 = process.hrtime.bigint();
-
-          if (i >= 3) {
-            samples.push({
-              ipcReadNs: 0,
-              decodeNs: 0,
-              flatInNs: Number(t1 - t0),
-              evalNs: Number(t2 - t1),
-              flatOutNs: Number(t3 - t2),
-              encodeNs: 0,
-              ipcWriteNs: Number(t4 - t3),
-              totalNs: Number(t4 - t0)
-            });
-          }
-        }
-        opData.wasm = averageTrace(samples);
-
-        if (runProfile && wasmProfileFunctions.length > 0) {
-          resetWasmProfile(wasmExports, wasmProfileFunctions);
-          const mark = wasmReset ? wasmExports.arena_mark() : 0;
-          wasmExports[funcName](tc.wasmPtrIn);
-          const wProf = readWasmProfile(wasmExports, wasmProfileFunctions);
-          if (wasmReset) wasmExports.arena_reset(mark);
-          if (wProf) {
-            if (wProf[benchNames[op]] !== undefined && wProf[op] === undefined) {
-              wProf[op] = wProf[benchNames[op]];
-              delete wProf[benchNames[op]];
-            }
-            opData.wasmProfile = wProf;
-          }
-        }
+    if (llvmServers.has(op)) opData.llvm = await traceServer(llvmServers.get(op), inputWire);
+    if (wasmServers.has(op)) opData.wasm = await traceServer(wasmServers.get(op), inputWire);
+    if (wasmExports) {
+      opData.wasm = traceInProcess(tc);
+      if (wasmProfileFunctions.length > 0) {
+        resetWasmProfile(wasmExports, wasmProfileFunctions);
+        const mark = wasm.reset ? wasmExports.arena_mark() : 0;
+        wasmExports[wasmName(op)](tc.wasmPtrIn);
+        const profile = readWasmProfile(wasmExports, wasmProfileFunctions);
+        if (wasm.reset) wasmExports.arena_reset(mark);
+        if (profile) opData.wasmProfile = renameBenchmark(profile, op);
       }
     }
 
-    // 4. kVM
     if (runBaselines) {
-      const relDef = relations[op].relDef;
+      const { relDef, kvmFunc } = relations[op];
       const samples = [];
-      run_converged.defs = state;
       for (let i = 0; i < sampleReps + 2; i++) {
-        const t0 = process.hrtime.bigint();
-        const expected = run_converged(codes.find, relDef.def, tc.inputVal, relDef.typePatternGraph);
-        const t1 = process.hrtime.bigint();
-        if (i >= 2) {
-          samples.push({
-            ipcReadNs: 0,
-            decodeNs: 0,
-            flatInNs: 0,
-            evalNs: Number(t1 - t0),
-            flatOutNs: 0,
-            encodeNs: 0,
-            ipcWriteNs: 0,
-            totalNs: Number(t1 - t0)
-          });
-        }
+        const startedAt = process.hrtime.bigint();
+        run_converged(codes.find, relDef.def, inputVal, relDef.typePatternGraph);
+        const evalNs = Number(process.hrtime.bigint() - startedAt);
+        if (i >= 2) samples.push({ evalNs, totalNs: evalNs });
       }
       opData.kvm = averageTrace(samples);
 
-      if (runProfile) {
-        const kProf = {};
-        executeKVM(relations[op].kvmFunc, tc.inputVal, {
-          rels: state.rels,
-          codes: state.codes,
-          findCode: codes.find,
-          profile: kProf,
-          hashToName: kvmHashToName,
-          options: { envelopeFree: true }
-        });
-        if (kProf[benchNames[op]] !== undefined && kProf[op] === undefined) {
-          kProf[op] = kProf[benchNames[op]];
-          delete kProf[benchNames[op]];
-        }
-        opData.kvmProfile = kProf;
-      }
+      const profile = {};
+      executeKVM(kvmFunc, inputVal, {
+        ...kvmContext,
+        findCode: codes.find,
+        profile,
+        hashToName: kvmHashToName
+      });
+      opData.kvmProfile = renameBenchmark(profile, op);
     }
-
-    phaseResults.push(opData);
   }
 
-  for (const s of llvmServers.values()) s.close();
-  for (const s of wasmServers.values()) s.close();
+  for (const server of [...llvmServers.values(), ...wasmServers.values()]) server.close();
 
-  function formatUs(ns) {
-    if (ns == null || ns === 0) return "      -     ";
-    const us = ns / 1000;
-    return `${us.toFixed(2)} µs`.padStart(12);
-  }
+  const traceLanes = [];
+  if (runLLVM) traceLanes.push({ id: "llvm", label: "LLVM" });
+  if (runWasm) traceLanes.push({ id: "wasm", label: "WebAssembly" });
+  if (runBaselines) traceLanes.push({ id: "kvm", label: "kVM Interp" });
 
-  const phases = [
-    { name: "1. IPC Read (Pipe In)", key: "ipcReadNs" },
-    { name: "2. Wire Decode & Validate", key: "decodeNs" },
-    { name: "3. Flat Input Prep (Arena)", key: "flatInNs" },
-    { name: "4. Pure Evaluation", key: "evalNs" },
-    { name: "5. Flat Output Prep (Arena)", key: "flatOutNs" },
-    { name: "6. Wire Encode", key: "encodeNs" },
-    { name: "7. IPC Write (Pipe Out)", key: "ipcWriteNs" },
-    { name: "Total Request Time", key: "totalNs", isTotal: true }
-  ];
-
-  const activeTraceLanes = [];
-  if (runLLVM) {
-    activeTraceLanes.push({ id: "llvm", label: "LLVM" });
-  }
-  if (runWasm) activeTraceLanes.push({ id: "wasm", label: "WebAssembly" });
-  if (runBaselines) activeTraceLanes.push({ id: "kvm", label: "kVM Interp" });
-
-  const traceHeader = ["Phase                   ", ...activeTraceLanes.map(l => l.label.padEnd(13))].join(" | ");
-  const traceDivider = ["------------------------", ...activeTraceLanes.map(() => "-------------")].join("-+-");
+  const printPhases = (valueOf) => {
+    const divider = ["------------------------", ...traceLanes.map(() => "-------------")].join("-+-");
+    console.log(["Phase                   ", ...traceLanes.map(({ label }) => label.padEnd(13))].join(" | "));
+    console.log(divider);
+    for (const { name, key, isTotal } of TRACE_PHASES) {
+      if (isTotal) console.log(divider);
+      console.log([name.padEnd(24), ...traceLanes.map(({ id }) => formatUs(valueOf(id, key)))].join(" | "));
+    }
+  };
 
   for (const item of phaseResults) {
-    console.log(`\n--- Operation: ${item.op} (${item.label}) ---`);
-    console.log(traceHeader);
-    console.log(traceDivider);
-    for (const phase of phases) {
-      if (phase.isTotal) {
-        console.log(traceDivider);
-      }
-      const pName = phase.name.padEnd(24);
-      const cols = [pName, ...activeTraceLanes.map(l => formatUs(item[l.id]?.[phase.key]))];
-      console.log(cols.join(" | "));
-    }
+    const { op, label, wasmProfile = {}, kvmProfile = {} } = item;
+    console.log(`\n--- Operation: ${op} (${label}) ---`);
+    printPhases((lane, key) => item[lane]?.[key]);
+    if (!item.wasmProfile && !item.kvmProfile) continue;
 
-    const hasProfile = item.wasmProfile || item.kvmProfile;
-    if (hasProfile) {
-      const allFuncs = new Set([
-        ...Object.keys(item.wasmProfile || {}),
-        ...Object.keys(item.kvmProfile || {})
-      ]);
-
-      const sortedFuncs = Array.from(allFuncs).sort((a, b) => {
-        const bName = benchNames[item.op];
-        if (a === bName) return -1;
-        if (b === bName) return 1;
-        if (a === item.op) return -1;
-        if (b === item.op) return 1;
-        return a.localeCompare(b);
-      });
-
-      console.log(`\n  Function Call Profile: ${item.op}`);
-      console.log("  Function Name            | WebAssembly Calls | kVM Interp Calls");
-      console.log("  -------------------------+-------------------+------------------");
-      let wasmTotal = 0, kvmTotal = 0;
-      for (const fn of sortedFuncs) {
-        const wCount = item.wasmProfile?.[fn] ?? 0;
-        const kCount = item.kvmProfile?.[fn] ?? 0;
-        wasmTotal += wCount;
-        kvmTotal += kCount;
-        const fnCol = fn.padEnd(24);
-        const wStr = (wCount > 0 ? String(wCount) : "-").padStart(17);
-        const kStr = (kCount > 0 ? String(kCount) : "-").padStart(16);
-        console.log(`  ${fnCol} | ${wStr} | ${kStr}`);
-      }
-      console.log("  -------------------------+-------------------+------------------");
-      const totCol = "Total Calls".padEnd(24);
-      const wTotStr = String(wasmTotal).padStart(17);
-      const kTotStr = String(kvmTotal).padStart(16);
-      console.log(`  ${totCol} | ${wTotStr} | ${kTotStr}`);
-    }
+    const names = [...new Set([...Object.keys(wasmProfile), ...Object.keys(kvmProfile)])];
+    const rank = (name) => [benchNames[op], op, name].indexOf(name);
+    names.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
+    console.log(`\n  Function Call Profile: ${op}`);
+    printCalls("Function Name", names.map((name) => [name, wasmProfile[name] ?? 0, kvmProfile[name] ?? 0]), {
+      indent: "  ",
+      formatCount: (count) => (count > 0 ? String(count) : "-")
+    });
   }
 
   console.log(`\n=== AVERAGE ACROSS ALL ${phaseResults.length} OPERATIONS ===`);
-  console.log(traceHeader);
-  console.log(traceDivider);
-  for (const phase of phases) {
-    if (phase.isTotal) {
-      console.log(traceDivider);
-    }
-    const pName = phase.name.padEnd(24);
-    const avg = (backend) => {
-      const vals = phaseResults.map(r => r[backend]?.[phase.key]).filter(v => v != null && v > 0);
-      if (vals.length === 0) return null;
-      return vals.reduce((a, b) => a + b, 0) / vals.length;
-    };
-    const cols = [pName, ...activeTraceLanes.map(l => formatUs(avg(l.id)))];
-    console.log(cols.join(" | "));
-  }
+  printPhases((lane, key) => {
+    const values = phaseResults.map((result) => result[lane]?.[key]).filter((value) => value > 0);
+    return values.length === 0 ? null : sum(values) / values.length;
+  });
 
-  if (phaseResults.some(r => r.wasmProfile || r.kvmProfile)) {
+  if (phaseResults.some(({ wasmProfile, kvmProfile }) => wasmProfile || kvmProfile)) {
     console.log("\n=== FUNCTION CALL COUNT SUMMARY ACROSS ALL OPERATIONS ===");
-    console.log("Operation (Case)         | WebAssembly Calls | kVM Interp Calls");
-    console.log("-------------------------+-------------------+------------------");
-    let wasmGrand = 0, kvmGrand = 0;
-    for (const r of phaseResults) {
-      const wSum = Object.values(r.wasmProfile || {}).reduce((a, b) => a + b, 0);
-      const kSum = Object.values(r.kvmProfile || {}).reduce((a, b) => a + b, 0);
-      wasmGrand += wSum;
-      kvmGrand += kSum;
-      const opCol = `${r.op} (${r.label})`.slice(0, 24).padEnd(24);
-      console.log(`${opCol} | ${String(wSum).padStart(17)} | ${String(kSum).padStart(16)}`);
-    }
-    console.log("-------------------------+-------------------+------------------");
-    console.log(`${"Total Calls".padEnd(24)} | ${String(wasmGrand).padStart(17)} | ${String(kvmGrand).padStart(16)}`);
+    printCalls("Operation (Case)", phaseResults.map(({ op, label, wasmProfile = {}, kvmProfile = {} }) => [
+      `${op} (${label})`.slice(0, 24),
+      sum(Object.values(wasmProfile)),
+      sum(Object.values(kvmProfile))
+    ]));
   }
   console.log("=====================================================================\n");
 }

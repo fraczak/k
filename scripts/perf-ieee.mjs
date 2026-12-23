@@ -1,6 +1,4 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import path from "node:path";
 import { fileURLToPath } from "node:url";
 import wabtFactory from "wabt";
 
@@ -9,7 +7,6 @@ import {
   createState,
   decodeWire,
   evaluateInput,
-  executeKVM,
   exportPatternGraph,
   patternToPropertyList,
   propertyListToPattern,
@@ -23,17 +20,17 @@ import { inputPatternForObjectRelation } from "../backends/llvm/src/executable.m
 import {
   csvEnv,
   formatTiming,
-  createLLVMRunner,
   llvmLaneName,
   makeCacheDir,
   parseNonNegativeIntEnv,
   parsePositiveIntEnv,
   prepareRelation,
   printCompileFailures,
-  PersistentExecutable,
   runExecutable,
-  runTimedIterations,
-  runTimedIterationsAsync,
+  runKVMCase,
+  runKVMIterations,
+  runNativeAwareIterations,
+  runNativeFreeIterations,
   shouldStrictFail,
   toPlainObject,
   tryCompileCase,
@@ -47,7 +44,19 @@ import {
   writeValueToArena
 } from "../backends/wasm/tests/perf-support.mjs";
 
-import { compileWasmArtifactFromObject } from "../backends/wasm/src/wasm.mjs";
+import {
+  BASELINE_LANES,
+  callInArena,
+  checkExecutable,
+  firstLines,
+  printDescription,
+  printResults,
+  selectLanes,
+  timeLLVM,
+  timeWasm,
+  tryCompileWasm,
+  wasmSettings
+} from "./perf-lanes.mjs";
 
 function printHelp() {
   console.log(`Usage: node scripts/perf-ieee.mjs [options]
@@ -114,33 +123,8 @@ if (process.argv.includes("-h") || process.argv.includes("--help")) {
   process.exit(0);
 }
 
-// Backend selection
-const backendsEnv = process.env.BACKENDS?.toLowerCase();
-const backendsList = backendsEnv
-  ? backendsEnv.split(",").map(s => s.trim())
-  : null;
-const llvmOnly = process.env.LLVM_ONLY === "1"
-  || (backendsList && backendsList.length === 1 &&
-      backendsList[0] === "llvm");
-const wasmOnly = !llvmOnly && (
-  process.env.WASM_ONLY === "1"
-  || (backendsList && backendsList.length === 1 &&
-      backendsList[0] === "wasm")
-);
-const runLLVM = backendsList
-  ? backendsList.includes("llvm")
-  : !wasmOnly;
-const runWasm = backendsList
-  ? backendsList.includes("wasm")
-  : !llvmOnly;
-const runBaselines = !process.env.BACKENDS_ONLY
-  && (backendsList == null || backendsList.includes("kvm") ||
-      backendsList.includes("js"))
-  && !llvmOnly && !wasmOnly;
-
-function llvmLaneNameStr() {
-  return llvmLaneName();
-}
+const lanes = selectLanes();
+const { runLLVM, runWasm, runBaselines } = lanes;
 
 const ops = ["add", "sub", "mul", "div"];
 const values = csvEnv("VALUES", "0.5,-4,0,Infinity,-Infinity,NaN");
@@ -181,17 +165,7 @@ function getClangOptLevels() {
 
 const llvmOptLevels = getClangOptLevels();
 const cacheDir = makeCacheDir("k-llvm-ieee-perf-");
-
-// Wasm options
-const wasmWarmupIterations = parseNonNegativeIntEnv("WASM_WARMUP_ITERATIONS", 10);
-const wasmReset = process.env.WASM_RESET !== "0";
-const wasmPipe = process.env.WASM_PIPE === "0" || process.env.WASM_IN_PROCESS === "1" || process.argv.includes("--wasm-in-process")
-  ? false
-  : true;
-function wasmLaneName() {
-  const mode = wasmPipe ? "persistent" : "in-process";
-  return `WebAssembly (${mode})`;
-}
+const wasm = wasmSettings(10);
 
 console.log("==> Initializing IEEE types and arithmetic");
 const state = createState();
@@ -204,31 +178,16 @@ for (const name of [
 }
 
 function generatePerfK(values) {
-  const lines = [];
-  for (const op of ops) {
-    lines.push(`perf_${op} =`);
-    lines.push("  {");
-    const cases = [];
-    for (let i = 0; i < values.length; i++) {
-      for (let j = 0; j < values.length; j++) {
-        cases.push(`    {.p${i} x, .p${j} y} ${op} r_${i}_${j}`);
-      }
-    }
-    lines.push(cases.join(",\n"));
-    lines.push("  };");
-  }
-  lines.push("perf_ieee =");
-  lines.push("  {");
-  lines.push("    perf_add add,");
-  lines.push("    perf_sub sub,");
-  lines.push("    perf_mul mul,");
-  lines.push("    perf_div div");
-  lines.push("  };");
-  return lines.join("\n");
+  const definitions = ops.map((op) => {
+    const cases = values.flatMap((_, i) =>
+      values.map((_, j) => `    {.p${i} x, .p${j} y} ${op} r_${i}_${j}`));
+    return `perf_${op} =\n  {\n${cases.join(",\n")}\n  };`;
+  });
+  const calls = ops.map((op) => `    perf_${op} ${op}`);
+  return [...definitions, `perf_ieee =\n  {\n${calls.join(",\n")}\n  };`].join("\n");
 }
 
-const perfKSource = generatePerfK(values);
-await evaluateInput(perfKSource, state);
+await evaluateInput(generatePerfK(values), state);
 
 console.log("==> Preparing relation perf_ieee");
 const relation = prepareRelation(state, "perf_ieee", {
@@ -236,11 +195,7 @@ const relation = prepareRelation(state, "perf_ieee", {
 });
 codes.load(state.codes);
 
-const paramsObj = {};
-for (let i = 0; i < values.length; i++) {
-  paramsObj[`p${i}`] = parseFloatValue(values[i]);
-}
-const inputVal = Value.product(paramsObj);
+const inputVal = Value.product(Object.fromEntries(values.map((value, i) => [`p${i}`, parseFloatValue(value)])));
 const inferredPattern = inputPatternForObjectRelation(
   relation.object,
   relation.relationName
@@ -254,8 +209,11 @@ const expected = run_converged(codes.find, relation.relDef.def, inputVal, relati
 assert.ok(expected !== undefined, "Failed to compute expected results for perf_ieee");
 const totalOps = ops.length * values.length * values.length;
 
-// Setup LLVM
-const llvmCasesByOpt = new Map();
+const perfCase = { op: "perf_ieee", label: "params", inputVal, inputWire, inputPattern, expected };
+const relations = { perf_ieee: relation };
+
+// Setup LLVM: the same case once for each optimization level
+const llvmCases = [];
 if (runLLVM) {
   for (const opt of llvmOptLevels) {
     console.log(`==> Compiling LLVM executable (${opt})...`);
@@ -269,17 +227,11 @@ if (runLLVM) {
       runtimeMode: llvmRuntimeMode,
       clangOpt: opt
     });
-    const singleCase = [{
-      op: "perf_ieee",
-      label: "params",
-      inputVal,
-      inputWire,
-      inputPattern,
-      expected,
-      llvm
-    }];
-    llvmCasesByOpt.set(opt, singleCase);
-    printCompileFailures(singleCase);
+    const mode = llvmLaneName().replace(/^LLVM Executable\s*\((.*)\)$/, "$1");
+    const laneName = llvmOptLevels.length > 1 ? `LLVM ${opt} (${mode})` : llvmLaneName();
+    const llvmCase = { ...perfCase, llvm, opt, laneName, timing: null };
+    llvmCases.push(llvmCase);
+    printCompileFailures([llvmCase]);
   }
   codes.load(state.codes);
 }
@@ -288,306 +240,113 @@ if (runLLVM) {
 let wasmExports = null;
 let wasmPtrIn = null;
 let wasmOutputPattern = null;
-let wasmOutputPatternPropertyList = null;
-let wasmFuncName = null;
-let wasmExePath = null;
-let wasmCompileError = null;
-
+const wasmName = cleanName(relation.relHash);
 if (runWasm) {
-  if (wasmPipe) {
+  if (wasm.persistent) {
     console.log("==> Compiling WebAssembly executable (persistent runner)...");
-    try {
-      const wasmPath = path.join(cacheDir, "perf_ieee_wasm.wasm");
-      const exePath = path.join(cacheDir, "perf_ieee_wasm.exe");
-      const wasmBuf = await compileWasmArtifactFromObject(relation.object, {
-        entry: relation.relHash
-      });
-      fs.writeFileSync(wasmPath, wasmBuf);
-      const runBin = fileURLToPath(import.meta.resolve("../backends/wasm/bin/k-wasm-run.mjs"));
-      fs.writeFileSync(exePath, `#!/bin/sh\nexec node "${runBin}" "${wasmPath}" "$@"\n`, { mode: 0o755 });
-      wasmExePath = exePath;
-    } catch (error) {
-      wasmExePath = null;
-      wasmCompileError = error.stack || error.message || String(error);
+    perfCase.wasm = await tryCompileWasm(relation, cacheDir, "perf_ieee_wasm");
+    if (perfCase.wasm.status !== "ok") {
       console.log("WebAssembly compilation failed:");
-      console.log(wasmCompileError.split("\n").slice(0, 8).join("\n"));
+      console.log(firstLines(perfCase.wasm.error));
     }
   } else {
     console.log("==> Compiling WebAssembly module...");
     const wabtInstance = await wabtFactory();
-    const wasmModule = await instantiateWasmModule([state.relAliases.perf_ieee], state, wabtInstance);
-    wasmExports = wasmModule.exports;
+    ({ exports: wasmExports } = await instantiateWasmModule([relation.relHash], state, wabtInstance));
 
-    const relDef = relation.relDef;
-    const graph = relDef.typePatternGraph;
-
-    const outputPatternNodeId = graph.find(relDef.def.patterns[1]);
-    wasmOutputPatternPropertyList = patternToPropertyList(exportPatternGraph(graph, outputPatternNodeId));
-    wasmOutputPattern = propertyListToPattern(wasmOutputPatternPropertyList);
-
+    const { def, typePatternGraph } = relation.relDef;
+    const outputNodeId = typePatternGraph.find(def.patterns[1]);
+    wasmOutputPattern = patternToPropertyList(exportPatternGraph(typePatternGraph, outputNodeId));
     wasmPtrIn = writeValueToArena(wasmExports, inputVal, propertyListToPattern(inputPattern), 0);
-    wasmFuncName = cleanName(state.relAliases.perf_ieee);
   }
 }
 
-function printBenchmarkDescription() {
-  const lanes = [];
-  if (runBaselines) {
-    lanes.push("Native JS (Envelope-Aware)");
-    lanes.push("Native JS (Envelope-Free)");
-    lanes.push("kVM Interpreter (Env-Free)");
-  }
-  if (runLLVM) {
-    for (const opt of llvmOptLevels) {
-      const mode = llvmLaneName()
-        .replace(/^LLVM Executable\s*\((.*)\)$/, "$1");
-      lanes.push(
-        llvmOptLevels.length > 1
-          ? `LLVM ${opt} (${mode})`
-          : llvmLaneName()
-      );
-    }
-  }
-  if (runWasm) lanes.push(wasmLaneName());
-
-  console.log("==> Benchmark description");
-  console.log("    source: @fraczak/k/Examples/ieee-arithmetics.k#perf_ieee (single program)");
-  console.log(`    operations: ${ops.join(", ")}`);
-  console.log(`    values: ${values.join(", ")}`);
-  console.log(`    evaluation: 1 program call evaluating all ${totalOps} operations`);
-  if (runLLVM) {
-    console.log(`    llvm warmup iterations: ${llvmWarmupIterations}`);
-    console.log(`    llvm runtime mode: ${llvmRuntimeMode}`);
-    console.log(`    llvm clang opts: ${llvmOptLevels.join(", ")}`);
-    console.log(`    llvm cache dir: ${cacheDir}`);
-  }
-  if (runWasm) {
-    console.log(`    wasm runner mode: ${wasmPipe ? "persistent pipe" : "in-process"}`);
-    console.log(`    wasm warmup iterations: ${wasmWarmupIterations}`);
-    if (!wasmPipe) {
-      console.log(`    wasm arena reset: ${wasmReset ? "yes" : "no"}`);
-    }
-  }
-  console.log(`    iterations: ${iterations}`);
-  console.log(`    benchmark lanes: ${lanes.join("; ")}`);
-  console.log("    conformance: all outputs are compared to native expected values");
-}
-
-printBenchmarkDescription();
+printDescription({
+  subject: [
+    "source: @fraczak/k/Examples/ieee-arithmetics.k#perf_ieee (single program)",
+    `operations: ${ops.join(", ")}`,
+    `values: ${values.join(", ")}`,
+    `evaluation: 1 program call evaluating all ${totalOps} operations`
+  ],
+  llvm: [
+    `llvm warmup iterations: ${llvmWarmupIterations}`,
+    `llvm runtime mode: ${llvmRuntimeMode}`,
+    `llvm clang opts: ${llvmOptLevels.join(", ")}`,
+    `llvm cache dir: ${cacheDir}`
+  ],
+  llvmLanes: llvmCases.map(({ laneName }) => laneName),
+  wasm,
+  iterations
+}, lanes);
 console.log(`==> Running IEEE Performance Test (1 program call / iteration, Iterations: ${iterations})...`);
 
-// 1. Common baseline lanes (only run once!)
-let nativeAwareResult = null;
-let nativeFreeResult = null;
-let kvmFreeResult = null;
-
+const baselineTimings = [];
 if (runBaselines) {
-  console.log("==> Running Native JS (Envelope-Aware)...");
-  nativeAwareResult = runTimedIterations(iterations, () => {
-    const res = run(codes.find, relation.relDef.def, inputVal, relation.relDef.typePatternGraph);
-    if (res === undefined) throw new Error("Native JS (Envelope-Aware) returned undefined");
-  });
-
-  console.log("==> Running Native JS (Envelope-Free)...");
-  nativeFreeResult = runTimedIterations(iterations, () => {
-    const res = run_converged(codes.find, relation.relDef.def, inputVal, relation.relDef.typePatternGraph);
-    if (res === undefined) throw new Error("Native JS (Envelope-Free) returned undefined");
-  });
-
-  console.log("==> Running kVM Interpreter (Env-Free)...");
-  const contextFree = {
-    rels: state.rels,
-    findCode: codes.find,
-    options: { envelopeFree: true }
-  };
-  kvmFreeResult = runTimedIterations(iterations, () => {
-    const res = executeKVM(relation.kvmFunc, inputVal, contextFree);
-    if (res === undefined) throw new Error("kVM Interpreter returned undefined");
+  [runNativeAwareIterations, runNativeFreeIterations, runKVMIterations].forEach((runLane, index) => {
+    console.log(`==> Running ${BASELINE_LANES[index]}...`);
+    baselineTimings.push(runLane(iterations, [perfCase], relations, state, codes));
   });
 }
-
-// 2. LLVM lanes
-const llvmResults = new Map();
-if (runLLVM) {
-  for (const opt of llvmOptLevels) {
-    const casesForOpt = llvmCasesByOpt.get(opt);
-    const llvmRunner = createLLVMRunner(casesForOpt);
-    try {
-      if (llvmWarmupIterations > 0) {
-        console.log(`==> Warming LLVM (${opt}) executable (${llvmWarmupIterations} iterations)...`);
-        await llvmRunner.run(llvmWarmupIterations);
-      }
-      console.log(`==> Running LLVM (${opt}) (${iterations} iterations)...`);
-      const result = await llvmRunner.run(iterations);
-      llvmResults.set(opt, result);
-    } catch (err) {
-      console.log(`==> LLVM (${opt}) execution failed: ${err.message?.split("\n")[0]}`);
-    } finally {
-      llvmRunner.close();
-    }
+for (const llvmCase of llvmCases) {
+  const lane = `LLVM (${llvmCase.opt})`;
+  try {
+    llvmCase.timing = await timeLLVM([llvmCase], iterations, llvmWarmupIterations, `${lane} executable`, lane);
+  } catch (err) {
+    console.log(`==> ${lane} execution failed: ${err.message?.split("\n")[0]}`);
   }
 }
+const wasmTiming = runWasm
+  ? await timeWasm([perfCase], iterations, wasm, () => callInArena(wasmExports, wasmName, wasmPtrIn, wasm))
+  : null;
 
-// 3. Wasm lane
-let wasmResult = null;
-if (runWasm) {
-  if (wasmPipe) {
-    if (wasmExePath) {
-      const server = new PersistentExecutable(wasmExePath);
-      try {
-        if (wasmWarmupIterations > 0) {
-          console.log(`==> Warming WebAssembly (${wasmWarmupIterations} iterations)...`);
-          for (let i = 0; i < wasmWarmupIterations; i++) {
-            await server.request(inputWire);
-          }
-        }
-        console.log(`==> Running WebAssembly (${iterations} iterations)...`);
-        wasmResult = await runTimedIterationsAsync(iterations, async () => {
-          await server.request(inputWire);
-        });
-      } finally {
-        server.close();
-      }
-    }
-  } else {
-    if (wasmWarmupIterations > 0) {
-      console.log(`==> Warming WebAssembly (${wasmWarmupIterations} iterations)...`);
-      for (let i = 0; i < wasmWarmupIterations; i++) {
-        const mark = wasmReset ? wasmExports.arena_mark() : 0;
-        const res = wasmExports[wasmFuncName](wasmPtrIn);
-        assert.ok(res[1] === 1);
-        if (wasmReset) wasmExports.arena_reset(mark);
-      }
-    }
-
-    console.log(`==> Running WebAssembly (${iterations} iterations)...`);
-    wasmResult = runTimedIterations(iterations, () => {
-      const mark = wasmReset ? wasmExports.arena_mark() : 0;
-      const res = wasmExports[wasmFuncName](wasmPtrIn);
-      assert.ok(res[1] === 1);
-      if (wasmReset) wasmExports.arena_reset(mark);
-    });
-  }
-}
-
-console.log("\n=================== IEEE BENCHMARK RESULTS ===================");
-console.log(`Program calls per iteration: 1 (${totalOps} IEEE operations evaluated inside)`);
-console.log(`Total requested program calls: ${iterations} (${iterations * totalOps} equivalent IEEE operations)`);
-console.log("--------------------------------------------------------------");
-let laneIndex = 1;
-if (runBaselines) {
-  console.log(`${laneIndex++}. Native JS (Envelope-Aware):   ${formatTiming(nativeAwareResult)}`);
-  console.log(`${laneIndex++}. Native JS (Envelope-Free):    ${formatTiming(nativeFreeResult)}`);
-  console.log(`${laneIndex++}. kVM Interpreter (Env-Free):   ${formatTiming(kvmFreeResult)}`);
-}
-if (runLLVM) {
-  for (const opt of llvmOptLevels) {
-    const mode = llvmLaneName()
-      .replace(/^LLVM Executable\s*\((.*)\)$/, "$1");
-    const title = llvmOptLevels.length > 1
-      ? `LLVM ${opt} (${mode})`
-      : llvmLaneName();
-    console.log(
-      `${laneIndex++}. ${title.padEnd(29)} ` +
-      `${formatTiming(llvmResults.get(opt))}`
-    );
-  }
-}
-if (runWasm) {
-  const timingStr = wasmResult ? formatTiming(wasmResult) : "compile failed";
-  console.log(`${laneIndex++}. ${wasmLaneName().padEnd(29)} ${timingStr}`);
-}
-console.log("==============================================================\n");
+printResults("IEEE", [
+  `Program calls per iteration: 1 (${totalOps} IEEE operations evaluated inside)`,
+  `Total requested program calls: ${iterations} (${iterations * totalOps} equivalent IEEE operations)`
+], baselineTimings, [
+  ...llvmCases.map(({ laneName, timing }) => [laneName, formatTiming(timing)]),
+  ...(runWasm ? [[wasm.laneName, wasmTiming ? formatTiming(wasmTiming) : "compile failed"]] : [])
+]);
 
 // Conformance Validation
-let kvmOk = false;
+const allOps = `all ${totalOps} ops`;
+const validationSummary = [];
+const check = (actual) => assert.deepEqual(toPlainObject(actual), toPlainObject(expected));
+
 if (runBaselines) {
-  const contextFree = {
-    rels: state.rels,
-    findCode: codes.find,
-    options: { envelopeFree: true }
-  };
-  const kvmActual = executeKVM(relation.kvmFunc, inputVal, contextFree);
-  assert.deepEqual(toPlainObject(kvmActual), toPlainObject(expected));
-  kvmOk = true;
+  check(runKVMCase(perfCase, relations, state, codes));
+  validationSummary.push(`kVM (${allOps})`);
 }
 
-if (runLLVM) {
-  for (const opt of llvmOptLevels) {
-    const casesForOpt = llvmCasesByOpt.get(opt);
-    const tc = casesForOpt[0];
-    if (tc.llvm.status !== "ok") {
-      tc.llvmConformance = "compile-failed";
-    } else {
-      try {
-        const outputWire = await runExecutable(tc.llvm.exePath, tc.inputWire);
-        const actual = decodeWire(outputWire).value;
-        assert.deepEqual(toPlainObject(actual), toPlainObject(expected));
-        tc.llvmConformance = "ok";
-      } catch (error) {
-        tc.llvmConformance = "failed";
-        tc.llvm.error = error.stack || error.message || String(error);
-        console.log(`LLVM (${opt}) conformance failure:`);
-        console.log(tc.llvm.error.split("\n").slice(0, 8).join("\n"));
-      }
-    }
-  }
+for (const llvmCase of llvmCases) {
+  const { llvm, opt } = llvmCase;
+  llvmCase.llvmConformance = await checkExecutable(llvm, inputWire, check, (error) => {
+    console.log(`LLVM (${opt}) conformance failure:`);
+    console.log(firstLines(error));
+  });
+  validationSummary.push(`LLVM ${opt} (${llvmCase.llvmConformance === "ok" ? allOps : llvmCase.llvmConformance})`);
 }
 
-let wasmOk = false;
 if (runWasm) {
-  if (wasmPipe) {
-    if (!wasmExePath) {
-      console.log("Wasm conformance failure: executable was not compiled");
-    } else {
-      try {
-        const outputWire = await runExecutable(wasmExePath, inputWire);
-        const actual = decodeWire(outputWire).value;
-        assert.deepEqual(toPlainObject(actual), toPlainObject(expected));
-        wasmOk = true;
-      } catch (error) {
-        console.log("Wasm conformance failure:", error.message || error);
-      }
-    }
+  let wasmOk = false;
+  if (perfCase.wasm && perfCase.wasm.status !== "ok") {
+    console.log("Wasm conformance failure: executable was not compiled");
   } else {
     try {
-      const mark = wasmReset ? wasmExports.arena_mark() : 0;
-      const res = wasmExports[wasmFuncName](wasmPtrIn);
-      assert.ok(res[1] === 1, `Wasm function ${wasmFuncName} execution failed`);
-      const actual = readArenaValue(
-        wasmExports,
-        res[0],
-        wasmOutputPattern,
-        0,
-        wasmOutputPatternPropertyList
-      );
-      if (wasmReset) wasmExports.arena_reset(mark);
-      assert.deepEqual(toPlainObject(actual), toPlainObject(expected));
+      if (wasm.persistent) {
+        check(decodeWire(await runExecutable(perfCase.wasm.exePath, inputWire)).value);
+      } else {
+        callInArena(wasmExports, wasmName, wasmPtrIn, wasm, (result) => check(
+          readArenaValue(wasmExports, result, propertyListToPattern(wasmOutputPattern), 0, wasmOutputPattern)
+        ));
+      }
       wasmOk = true;
     } catch (error) {
-      console.log("Wasm conformance failure:", error);
+      console.log("Wasm conformance failure:", wasm.persistent ? error.message || error : error);
     }
   }
-}
-
-const validationSummary = [];
-if (runBaselines && kvmOk) validationSummary.push(`kVM (all ${totalOps} ops)`);
-if (runLLVM) {
-  for (const opt of llvmOptLevels) {
-    const casesForOpt = llvmCasesByOpt.get(opt);
-    const tc = casesForOpt[0];
-    validationSummary.push(`LLVM ${opt} (${tc.llvmConformance === "ok" ? `all ${totalOps} ops` : tc.llvmConformance})`);
-  }
-}
-if (runWasm) {
-  validationSummary.push(`Wasm (${wasmOk ? `all ${totalOps} ops` : "failed"})`);
+  validationSummary.push(`Wasm (${wasmOk ? allOps : "failed"})`);
+  if (!wasmOk) process.exitCode = 1;
 }
 
 console.log(`Conformance validation: ${validationSummary.join(", ")} match expected values.`);
-if (runLLVM) {
-  for (const opt of llvmOptLevels) {
-    const casesForOpt = llvmCasesByOpt.get(opt);
-    if (shouldStrictFail(casesForOpt)) process.exitCode = 1;
-  }
-}
-if (runWasm && !wasmOk) process.exitCode = 1;
+if (shouldStrictFail(llvmCases)) process.exitCode = 1;

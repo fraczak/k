@@ -22,8 +22,6 @@
  *   - Automated conformance checking against BigInt oracle
  */
 
-import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
@@ -39,19 +37,21 @@ import {
 } from "@fraczak/k/backend-api.mjs";
 import { parse as parseIntValue, print as printIntValue, INT_PATTERN } from "@fraczak/k/codecs/int.mjs";
 import { composePattern } from "@fraczak/k/Value.mjs";
-import { compileObjectBuffer } from "@fraczak/k/object.mjs";
 import {
   compileObjectToExecutable
 } from "../backends/llvm/src/executable.mjs";
-import {
-  compileWasmArtifactFromObject
-} from "../backends/wasm/src/wasm.mjs";
 import {
   PersistentExecutable,
   makeCacheDir,
   prepareRelation,
   wireInput
 } from "../backends/llvm/tests/perf-support.mjs";
+import {
+  compileWasmExecutable,
+  countBits,
+  heapMemoryMb,
+  peakMemoryMb
+} from "./perf-lanes.mjs";
 
 const args = process.argv.slice(2);
 function getArg(flag, fallback) {
@@ -135,51 +135,6 @@ const sizesList = getArg("--sizes", "64,128,256,512,1024,2048")
   .filter(n => !isNaN(n) && n > 0);
 const stepTimeoutMs = parseInt(getArg("--timeout", "30000"), 10);
 const maxRssMb = parseInt(getArg("--max-rss", "1024"), 10);
-const outputJson = hasFlag("--json");
-
-// Helper: Inspect process RSS / peak RSS
-function getProcessMemory(pid) {
-  try {
-    const status = fs.readFileSync(`/proc/${pid}/status`, "utf8");
-    const vmrss = status.match(/VmRSS:\s+(\d+)\s+kB/);
-    const vmhwm = status.match(/VmHWM:\s+(\d+)\s+kB/);
-    const parseMb = (match) =>
-      match ? Number((parseInt(match[1], 10) / 1024).toFixed(1)) : null;
-    return {
-      rssMb: parseMb(vmrss),
-      peakRssMb: parseMb(vmhwm)
-    };
-  } catch {
-    return { rssMb: null, peakRssMb: null };
-  }
-}
-
-function getNodeMemory() {
-  const mem = process.memoryUsage();
-  return {
-    heapMb: Number((mem.heapUsed / (1024 * 1024)).toFixed(1)),
-    rssMb: Number((mem.rss / (1024 * 1024)).toFixed(1))
-  };
-}
-
-function countBitsValue(val) {
-  let count = 0;
-  let cur = val?.tag === "+" || val?.tag === "-" ? val.value : val;
-  while (cur && (cur.tag === "0" || cur.tag === "1")) {
-    count++;
-    cur = cur.value;
-  }
-  return count;
-}
-
-function countBitsWire(wireBuf) {
-  try {
-    const decoded = decodeWire(wireBuf);
-    return countBitsValue(decoded.value);
-  } catch {
-    return null;
-  }
-}
 
 async function requestWithTimeout(server, wire, timeoutMs) {
   let timer;
@@ -205,16 +160,10 @@ function fmtMs(ms) {
   return `${(ms / 1000).toFixed(2)}s`;
 }
 
-function fmtSpeedup(baseMs, altMs) {
-  if (baseMs == null || altMs == null || altMs === 0) return "-";
-  const ratio = baseMs / altMs;
-  return `${ratio.toFixed(2)}x`;
-}
-
-const sep72 = "=".repeat(72);
-console.log(sep72);
+const doubleLine = "=".repeat(72);
+console.log(doubleLine);
 console.log("       MULTIPLICATION ALGORITHM & MULTI-BACKEND HARNESS");
-console.log(sep72);
+console.log(doubleLine);
 console.log(`Mode:            ${mode}`);
 console.log(`Algorithms:      ${selectedAlgos.join(", ")}`);
 console.log(`Backends:        ${selectedBackends.join(", ")}`);
@@ -230,444 +179,209 @@ console.log(
 );
 console.log("-".repeat(72) + "\n");
 
-// 1. Map algorithms to their source files
-const arithLibChain = [
-  fileURLToPath(import.meta.resolve("../core.k")),
-  fileURLToPath(import.meta.resolve("../lib/integer.k"))
-];
-
+const libraryPaths = ["../core.k", "../lib/integer.k"].map((name) => fileURLToPath(import.meta.resolve(name)));
 const cacheDir = makeCacheDir("k-mult-perf-");
 
-// 2. Prepare Relations & Binaries
-// For squaring: relation name `s_${algo} = {()x, ()y} ${algo};`
-// For sizes:    2-arg relation `${algo}` taking `{ x: int[], y: int[] }`
-const algoRelations = {};
-const algoServers = { llvm: {}, wasm: {} };
+// Prepare relations and binaries.
+// For squaring: relation `s_${algo} = {()x, ()y} ${algo};`
+// For sizes:    relation `${algo}` itself, which takes `{ x: int[], y: int[] }`
+const relations = {};
+const servers = { llvm: {}, wasm: {} };
 
-let commonState = null;
+// The backends that run in this process.
+const evaluators = {
+  kvm: ({ state, kvmFunc }, value) => executeKVM(kvmFunc, value, {
+    rels: state.rels,
+    findCode: codes.find,
+    options: { envelopeFree: true }
+  }),
+  js: ({ state, relDef }, value) => {
+    run_converged.defs = state;
+    return run_converged(codes.find, relDef.def, value, relDef.typePatternGraph);
+  }
+};
 
 const pairIntPattern = composePattern("closed-product", [["x", INT_PATTERN], ["y", INT_PATTERN]]);
-const sampleInputPattern = mode === "squaring"
-  ? wireInput(parseIntValue("0")).inputPattern
-  : wireInput(Value.product({ x: parseIntValue("0"), y: parseIntValue("0") }), pairIntPattern).inputPattern;
+const zero = parseIntValue("0");
+const { inputPattern: sampleInputPattern } = mode === "squaring"
+  ? wireInput(zero)
+  : wireInput(Value.product({ x: zero, y: zero }), pairIntPattern);
 
 for (const algo of selectedAlgos) {
-  const filePath = arithLibChain[arithLibChain.length - 1];
-
-  const algoState = createState();
-  for (const libPath of arithLibChain) {
-    await evaluateInput(`:load ${libPath}`, algoState);
+  const state = createState();
+  for (const libPath of libraryPaths) {
+    await evaluateInput(`:load ${libPath}`, state);
   }
-  codes.load(algoState.codes);
-
-  if (!commonState) commonState = algoState;
 
   let relName = algo;
   if (mode === "squaring") {
     relName = `s_${algo}`;
-    await evaluateInput(`${relName} = {()x, ()y} ${algo};`, algoState);
-    codes.load(algoState.codes);
+    await evaluateInput(`${relName} = {()x, ()y} ${algo};`, state);
   }
+  codes.load(state.codes);
 
-  const prepared = prepareRelation(algoState, relName, {
-    sourceLabel: `${filePath}#${relName}`
-  });
-  prepared.state = algoState;
-  algoRelations[algo] = prepared;
+  const relation = prepareRelation(state, relName, { sourceLabel: `${libraryPaths.at(-1)}#${relName}` });
+  relations[algo] = { ...relation, state };
 
-  // LLVM
-  if (selectedBackends.includes("llvm")) {
-    const exePath = path.join(cacheDir, `perf_mult_llvm_${mode}_${algo}`);
+  const startServer = async (backend, title, compile) => {
+    if (!selectedBackends.includes(backend)) return;
     try {
-      compileObjectToExecutable(
-        algoRelations[algo].object, exePath, {
-          clangOpt: "-O2",
-          inputPattern: sampleInputPattern
-        }
-      );
-      algoServers.llvm[algo] = new PersistentExecutable(exePath);
+      servers[backend][algo] = new PersistentExecutable(await compile(`perf_mult_${backend}_${mode}_${algo}`));
     } catch (e) {
+      console.warn(`[WARN] Failed to compile ${title} for ${algo}: ${e.message}`);
+    }
+  };
+  await startServer("llvm", "LLVM", (name) => {
+    const exePath = path.join(cacheDir, name);
+    compileObjectToExecutable(relation.object, exePath, { clangOpt: "-O2", inputPattern: sampleInputPattern });
+    return exePath;
+  });
+  await startServer("wasm", "Wasm", (name) => compileWasmExecutable(relation, cacheDir, name));
+}
+
+const squaringInput = parseIntValue(squaringInputText);
+const stepBits = [];
+
+function countBitsWire(wire) {
+  try {
+    return countBits(decodeWire(wire).value);
+  } catch {
+    return null;
+  }
+}
+
+/** Squares the input until a step fails, exceeds a limit or was the last. `label` names the backend in warnings. */
+async function runSquarings(backend, algo, label) {
+  const server = servers[backend]?.[algo];
+  const results = [];
+  let current = server ? wireInput(squaringInput).inputWire : squaringInput;
+  for (let step = 1; step <= squaringSteps; step++) {
+    const usedMb = server ? peakMemoryMb(server.child.pid) : null;
+    if (usedMb > maxRssMb) {
       console.warn(
-        `[WARN] Failed to compile LLVM for ${algo}: ${e.message}`
+        `[ABORT] Step ${step} aborted: peak RSS ` +
+        `(${usedMb}MB) exceeded cap (${maxRssMb}MB)`
       );
+      results.push({ status: "oom-abort" });
+      break;
+    }
+
+    try {
+      const startedAt = performance.now();
+      current = server
+        ? await requestWithTimeout(server, current, stepTimeoutMs)
+        : evaluators[backend](relations[algo], current);
+      const timeMs = performance.now() - startedAt;
+      const memoryMb = server ? peakMemoryMb(server.child.pid) : heapMemoryMb();
+      const memory = memoryMb == null ? "-" : `${memoryMb}MB ${server ? "RSS" : "heap"}`;
+      results.push({ status: "ok", timeMs, memory });
+      stepBits[step - 1] ??= server ? countBitsWire(current) : countBits(current);
+      if (!server && timeMs > stepTimeoutMs) {
+        console.warn(`    ${label} ${algo} step ${step} exceeded timeout (${fmtMs(timeMs)})`);
+        break;
+      }
+    } catch (e) {
+      console.warn(`    ${label} ${algo} step ${step} stopped: ${e.message}`);
+      results.push({ status: "failed", error: e.message });
+      break;
+    }
+  }
+  return results;
+}
+
+async function benchmarkSquarings() {
+  const results = {};
+  for (const [backend, title, label] of [
+    ["llvm", "LLVM", "llvm"],
+    ["wasm", "WASM", "wasm"],
+    ["kvm", "kVM", "kVM"],
+    ["js", "JS Free", "JS"]
+  ]) {
+    if (!selectedBackends.includes(backend)) continue;
+    results[backend] = {};
+    for (const algo of selectedAlgos) {
+      if (servers[backend] && !servers[backend][algo]) continue;
+      console.log(`==> Running [${title}] with [${algo}]...`);
+      results[backend][algo] = await runSquarings(backend, algo, label);
     }
   }
 
-  // Wasm
-  if (selectedBackends.includes("wasm")) {
-    const wasmPath = path.join(cacheDir, `perf_mult_wasm_${mode}_${algo}.wasm`);
-    const exePath = path.join(cacheDir, `perf_mult_wasm_${mode}_${algo}.exe`);
-    try {
-      const wasmBuf = await compileWasmArtifactFromObject(
-        algoRelations[algo].object, { entry: algoRelations[algo].relHash }
-      );
-      fs.writeFileSync(wasmPath, wasmBuf);
-      const runBin = fileURLToPath(
-        import.meta.resolve("../backends/wasm/bin/k-wasm-run.mjs")
-      );
-      fs.writeFileSync(
-        exePath,
-        `#!/bin/sh\nexec node "${runBin}" "${wasmPath}" "$@"\n`,
-        { mode: 0o755 }
-      );
-      algoServers.wasm[algo] = new PersistentExecutable(exePath);
-    } catch (e) {
-      console.warn(
-        `[WARN] Failed to compile Wasm for ${algo}: ${e.message}`
+  console.log("\n" + doubleLine);
+  console.log("                      SQUARING BENCHMARK RESULTS");
+  console.log(doubleLine);
+
+  for (const backend of selectedBackends) {
+    console.log(`\n### Backend: ${backend.toUpperCase()}`);
+    const header = selectedAlgos.includes("times")
+      ? "Step | Bits  | Times Time  | Times Mem   "
+      : "Step | Bits  ";
+    console.log(header);
+    console.log("-".repeat(header.length));
+
+    (results[backend]?.times ?? []).forEach(({ status, timeMs, memory = "-", error }, index) => {
+      const bits = stepBits[index] != null ? `${stepBits[index]}b`.padEnd(5) : " ?   ";
+      const time = status === "ok" ? fmtMs(timeMs) : (error ? "error" : "-");
+      console.log(`${String(index + 1).padStart(4)} | ${bits} | ${time.padStart(11)} | ${memory.padStart(11)} `);
+    });
+  }
+
+  console.log();
+}
+
+function randomBigIntBits(bits) {
+  let hex = "";
+  const nibbles = Math.ceil(bits / 4);
+  for (let i = 0; i < nibbles; i++) {
+    hex += Math.floor(Math.random() * 16).toString(16);
+  }
+  const val = BigInt(`0x${hex}`) | (1n << BigInt(bits - 1));
+  return val.toString();
+}
+
+/** Multiplies random N-bit numbers. */
+async function benchmarkSizes() {
+  console.log("==> Running Bit Sizes Multiplication Mode...");
+  const header = "Size (bits) | Backend | Times       " +
+                 "| Karatsuba   | Speedup (T/K) | Conformance";
+  console.log("\n" + header);
+  console.log("-".repeat(header.length));
+
+  for (const bits of sizesList) {
+    const strA = randomBigIntBits(bits);
+    const strB = randomBigIntBits(bits);
+    const expectedStr = (BigInt(strA) * BigInt(strB)).toString();
+    const pairInput = Value.product({ x: parseIntValue(strA), y: parseIntValue(strB) });
+    const { inputWire: pairWire } = wireInput(pairInput, pairIntPattern);
+
+    for (const backend of selectedBackends) {
+      let timeMs = null;
+      let statusText = "MATCH OK";
+      if (relations.times) {
+        const server = servers[backend]?.times;
+        if (!server && !evaluators[backend]) continue;
+        try {
+          const startedAt = performance.now();
+          const output = server
+            ? await requestWithTimeout(server, pairWire, stepTimeoutMs)
+            : evaluators[backend](relations.times, pairInput);
+          timeMs = performance.now() - startedAt;
+          const product = server ? decodeWire(output).value : output;
+          if (product == null || printIntValue(product) !== expectedStr) statusText = "MISMATCH";
+        } catch (e) {
+          statusText = `ERR: ${e.message.split("\n")[0]}`;
+        }
+      }
+      console.log(
+        `${String(bits).padStart(11)} | ${backend.padEnd(7)} | ${fmtMs(timeMs).padStart(11)} | ` +
+        `${"-".padStart(11)} | ${"-".padStart(13)} | ${statusText}`
       );
     }
   }
 }
 
 try {
-// 3. Squaring Mode Benchmark
-if (mode === "squaring") {
-  const sInitVal = parseIntValue(squaringInputText);
-  const { inputWire: sInitWire } = wireInput(sInitVal);
-
-  const results = {};
-  for (const backend of selectedBackends) {
-    results[backend] = {};
-    for (const algo of selectedAlgos) {
-      results[backend][algo] = [];
-    }
-  }
-
-  const stepBits = [];
-
-  try {
-    // A. Run persistent backends (LLVM, Wasm)
-    const activeBackends = ["llvm", "wasm"]
-      .filter(b => selectedBackends.includes(b));
-    for (const backend of activeBackends) {
-      for (const algo of selectedAlgos) {
-        const server = algoServers[backend]?.[algo];
-        if (!server) continue;
-
-        console.log(
-          `==> Running [${backend.toUpperCase()}] with [${algo}]...`
-        );
-        let curWire = sInitWire;
-        for (let step = 1; step <= squaringSteps; step++) {
-          const memBefore = getProcessMemory(server.child.pid);
-          if (memBefore.peakRssMb && memBefore.peakRssMb > maxRssMb) {
-            console.warn(
-              `[ABORT] Step ${step} aborted: peak RSS ` +
-              `(${memBefore.peakRssMb}MB) exceeded cap (${maxRssMb}MB)`
-            );
-            results[backend][algo].push({
-              status: "oom-abort",
-              timeMs: null
-            });
-            break;
-          }
-
-          try {
-            const t0 = performance.now();
-            curWire = await requestWithTimeout(
-              server, curWire, stepTimeoutMs
-            );
-            const t1 = performance.now();
-            const timeMs = t1 - t0;
-            const memAfter = getProcessMemory(server.child.pid);
-
-            if (stepBits[step - 1] == null) {
-              stepBits[step - 1] = countBitsWire(curWire);
-            }
-
-            results[backend][algo].push({
-              status: "ok",
-              timeMs,
-              peakRssMb: memAfter.peakRssMb,
-              wireLen: curWire.length
-            });
-          } catch (e) {
-            console.warn(
-              `    ${backend} ${algo} step ${step} stopped: ${e.message}`
-            );
-            results[backend][algo].push({
-              status: "failed",
-              error: e.message
-            });
-            break;
-          }
-        }
-      }
-    }
-
-    // B. Run in-process backends (kVM, JS)
-    if (selectedBackends.includes("kvm")) {
-      for (const algo of selectedAlgos) {
-        console.log(`==> Running [kVM] with [${algo}]...`);
-        let curVal = sInitVal;
-        const kvmContext = {
-          rels: algoRelations[algo].state.rels,
-          findCode: codes.find,
-          options: { envelopeFree: true }
-        };
-        const kvmFunc = algoRelations[algo].kvmFunc;
-
-        for (let step = 1; step <= squaringSteps; step++) {
-          try {
-            const t0 = performance.now();
-            curVal = executeKVM(kvmFunc, curVal, kvmContext);
-            const t1 = performance.now();
-            const timeMs = t1 - t0;
-            const mem = getNodeMemory();
-
-            if (stepBits[step - 1] == null) {
-              stepBits[step - 1] = countBitsValue(curVal);
-            }
-
-            results.kvm[algo].push({
-              status: "ok",
-              timeMs,
-              heapMb: mem.heapMb
-            });
-            if (timeMs > stepTimeoutMs) {
-              console.warn(
-                `    kVM ${algo} step ${step} exceeded timeout ` +
-                `(${fmtMs(timeMs)})`
-              );
-              break;
-            }
-          } catch (e) {
-            console.warn(
-              `    kVM ${algo} step ${step} stopped: ${e.message}`
-            );
-            results.kvm[algo].push({
-              status: "failed",
-              error: e.message
-            });
-            break;
-          }
-        }
-      }
-    }
-
-    if (selectedBackends.includes("js")) {
-      for (const algo of selectedAlgos) {
-        console.log(`==> Running [JS Free] with [${algo}]...`);
-        let curVal = sInitVal;
-        run_converged.defs = algoRelations[algo].state;
-        const relDef = algoRelations[algo].relDef;
-
-        for (let step = 1; step <= squaringSteps; step++) {
-          try {
-            const t0 = performance.now();
-            curVal = run_converged(
-              codes.find, relDef.def, curVal, relDef.typePatternGraph
-            );
-            const t1 = performance.now();
-            const timeMs = t1 - t0;
-            const mem = getNodeMemory();
-
-            if (stepBits[step - 1] == null) {
-              stepBits[step - 1] = countBitsValue(curVal);
-            }
-
-            results.js[algo].push({
-              status: "ok",
-              timeMs,
-              heapMb: mem.heapMb
-            });
-            if (timeMs > stepTimeoutMs) {
-              console.warn(
-                `    JS ${algo} step ${step} exceeded timeout ` +
-                `(${fmtMs(timeMs)})`
-              );
-              break;
-            }
-          } catch (e) {
-            console.warn(
-              `    JS ${algo} step ${step} stopped: ${e.message}`
-            );
-            results.js[algo].push({
-              status: "failed",
-              error: e.message
-            });
-            break;
-          }
-        }
-      }
-    }
-
-    // 4. Print Squaring Results Table
-    console.log("\n" + sep72);
-    console.log("                      SQUARING BENCHMARK RESULTS");
-    console.log(sep72);
-
-    for (const backend of selectedBackends) {
-      console.log(`\n### Backend: ${backend.toUpperCase()}`);
-      const hasTimes = selectedAlgos.includes("times");
-      const hasKara = selectedAlgos.includes("karatsuba");
-
-      let header = "Step | Bits  ";
-      if (hasTimes) header += "| Times Time  ";
-      if (hasKara)  header += "| Karatsuba   ";
-      if (hasTimes && hasKara) header += "| Speedup (T/K)";
-      if (hasTimes) header += "| Times Mem   ";
-      if (hasKara)  header += "| Kara Mem    ";
-      console.log(header);
-      console.log("-".repeat(header.length));
-
-      for (let s = 1; s <= squaringSteps; s++) {
-        const bits = stepBits[s - 1] != null
-          ? `${stepBits[s - 1]}b`.padEnd(5)
-          : " ?   ";
-        const tEntry = results[backend].times?.[s - 1];
-        const kEntry = results[backend].karatsuba?.[s - 1];
-
-        if (!tEntry && !kEntry) break;
-
-        const formatEntry = (e) =>
-          e?.status === "ok" ? fmtMs(e.timeMs)
-            : (e?.error ? "error" : "-");
-        const tTime = formatEntry(tEntry);
-        const kTime = formatEntry(kEntry);
-        const speedup = (tEntry?.status === "ok" &&
-                         kEntry?.status === "ok")
-          ? fmtSpeedup(tEntry.timeMs, kEntry.timeMs)
-          : "-";
-
-        function fmtMem(entry) {
-          if (entry?.peakRssMb != null) return `${entry.peakRssMb}MB RSS`;
-          if (entry?.heapMb != null) return `${entry.heapMb}MB heap`;
-          return "-";
-        }
-
-        let row = `${s.toString().padStart(4)} | ${bits} `;
-        if (hasTimes) row += `| ${tTime.padStart(11)} `;
-        if (hasKara)  row += `| ${kTime.padStart(11)} `;
-        if (hasTimes && hasKara) row += `| ${speedup.padStart(13)} `;
-        if (hasTimes) row += `| ${fmtMem(tEntry).padStart(11)} `;
-        if (hasKara)  row += `| ${fmtMem(kEntry).padStart(11)} `;
-        console.log(row);
-      }
-    }
-
-    console.log();
-  } finally {
-    // Cleanup handled in outer finally block
-  }
-}
-
-// 4. Bit Sizes Mode (Multiply random N-bit numbers)
-if (mode === "sizes") {
-  console.log("==> Running Bit Sizes Multiplication Mode...");
-  function randomBigIntBits(bits) {
-    let hex = "";
-    const nibbles = Math.ceil(bits / 4);
-    for (let i = 0; i < nibbles; i++) {
-      hex += Math.floor(Math.random() * 16).toString(16);
-    }
-    const val = BigInt(`0x${hex}`) | (1n << BigInt(bits - 1));
-    return val.toString();
-  }
-
-  const th = "Size (bits) | Backend | Times       " +
-             "| Karatsuba   | Speedup (T/K) | Conformance";
-  console.log("\n" + th);
-  console.log("-".repeat(th.length));
-
-  const relTimes = selectedAlgos.includes("times") ? algoRelations.times : null;
-  const relKara = selectedAlgos.includes("karatsuba") ? algoRelations.karatsuba : null;
-
-  async function runOneSize(backend, algo, rel, pairInput, pairWire) {
-    if (!rel) return { value: null, timeMs: null };
-    if (backend === "js") {
-      run_converged.defs = rel.state;
-      const t0 = performance.now();
-      const res = run_converged(
-        codes.find,
-        rel.relDef.def,
-        pairInput,
-        rel.relDef.typePatternGraph
-      );
-      return { value: res, timeMs: performance.now() - t0 };
-    }
-    if (backend === "kvm") {
-      const kvmContext = {
-        rels: rel.state.rels,
-        findCode: codes.find,
-        options: { envelopeFree: true }
-      };
-      const t0 = performance.now();
-      const res = executeKVM(rel.kvmFunc, pairInput, kvmContext);
-      return { value: res, timeMs: performance.now() - t0 };
-    }
-    if (backend === "llvm" || backend === "wasm") {
-      const server = algoServers[backend]?.[algo];
-      if (!server) return { value: null, timeMs: null, unavailable: true };
-      const t0 = performance.now();
-      const outWire = await requestWithTimeout(server, pairWire, stepTimeoutMs);
-      const timeMs = performance.now() - t0;
-      return { value: decodeWire(outWire).value, timeMs };
-    }
-    return { value: null, timeMs: null, unavailable: true };
-  }
-
-  for (const bits of sizesList) {
-    const strA = randomBigIntBits(bits);
-    const strB = randomBigIntBits(bits);
-    const expectedStr = (BigInt(strA) * BigInt(strB)).toString();
-
-    const valA = parseIntValue(strA);
-    const valB = parseIntValue(strB);
-    const pairInput = Value.product({ x: valA, y: valB });
-    const { inputWire: pairWire } = wireInput(pairInput, pairIntPattern);
-
-    for (const backend of selectedBackends) {
-      let tRun = { value: null, timeMs: null };
-      let kRun = { value: null, timeMs: null };
-      let errMsg = null;
-
-      try {
-        if (relTimes) {
-          tRun = await runOneSize(backend, "times", relTimes, pairInput, pairWire);
-        }
-        if (relKara) {
-          kRun = await runOneSize(backend, "karatsuba", relKara, pairInput, pairWire);
-        }
-      } catch (e) {
-        errMsg = e.message;
-      }
-
-      if (tRun.unavailable && (!relKara || kRun.unavailable)) continue;
-
-      let statusText = "MATCH OK";
-      if (errMsg) {
-        statusText = `ERR: ${errMsg.split("\n")[0]}`;
-      } else {
-        const tOk = !relTimes || (tRun.value != null && printIntValue(tRun.value) === expectedStr);
-        const kOk = !relKara || (kRun.value != null && printIntValue(kRun.value) === expectedStr);
-        if (!tOk || !kOk) statusText = "MISMATCH";
-      }
-
-      const speedup = (tRun.timeMs != null && kRun.timeMs != null)
-        ? fmtSpeedup(tRun.timeMs, kRun.timeMs)
-        : "-";
-      const colBits = bits.toString().padStart(11);
-      const colBe = backend.padEnd(7);
-      const colT = fmtMs(tRun.timeMs).padStart(11);
-      const colK = fmtMs(kRun.timeMs).padStart(11);
-      const colSp = speedup.padStart(13);
-      console.log(
-        `${colBits} | ${colBe} | ${colT} | ${colK} | ` +
-        `${colSp} | ${statusText}`
-      );
-    }
-  }
-}
+  if (mode === "squaring") await benchmarkSquarings();
+  if (mode === "sizes") await benchmarkSizes();
 } finally {
-  // Always tear down persistent servers across both modes
-  for (const backend of ["llvm", "wasm"]) {
-    for (const algo of selectedAlgos) {
-      const server = algoServers[backend]?.[algo];
-      if (server) {
-        if (typeof server.close === "function") server.close();
-        else server.child?.kill();
-      }
-    }
-  }
+  for (const server of Object.values(servers).flatMap(Object.values)) server.close();
 }
