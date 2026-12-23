@@ -213,6 +213,28 @@ function makeSchemaResolver(mod) {
   };
 }
 
+/** Map from the names of the ports of `proc` to their schema expressions. */
+function portExprs(proc) {
+  return new Map([...proc.inputs, ...proc.outputs].map((p) => [p.name, p.schema]));
+}
+
+/** `exprs` (chan -> schema expression) extended with the channels that `stmts` declares at its top level. */
+function withChans(exprs, stmts) {
+  const all = new Map(exprs);
+  for (const s of stmts || []) if (s.op === "chan") all.set(s.name, s.schema);
+  return all;
+}
+
+/** The entries of `map` for `keys`. */
+function pick(map, keys) {
+  return new Map([...keys].filter((k) => map.has(k)).map((k) => [k, map.get(k)]));
+}
+
+/** Whether two property lists are known and have the same packed wire. */
+const sameWire = (a, b) => Boolean(a && b && schemasEquivalent(a, 0, b, 0));
+
+const isTotalKernel = (kernel) => (kernel?.attrs || []).includes("total");
+
 function unionTagsOf(plist) {
   if (!plist || !plist[0]) return null;
   const [kind, edges] = plist[0];
@@ -491,1132 +513,582 @@ function inlineSmallAcyclicProcs(
 // Pass 2: Fixpoint SPSC Channel-Graph Deforestation
 // ---------------------------------------------------------------------------
 
-function deforestModule(mod, resolvePlist, totalProcs, freshBox = { seq: 0 }, targetProcNames = null) {
+const newDeforestStats = () => ({
+  splicesEliminated: 0,
+  muxDemuxEliminated: 0,
+  wrapFolds: 0,
+  trivialDrainsEliminated: 0,
+  teeMatchFactors: 0,
+  teeDemuxCollapses: 0,
+  knownSwitchFolds: 0,
+  knownMatchWrapFolds: 0
+});
+
+/** Copy of `stmts` without the statements at the indices `dropped`. */
+function withoutStmts(stmts, dropped) {
+  return stmts.filter((_, k) => !dropped.includes(k));
+}
+
+/** Copy of `stmts` with `inserted` in place of the statement at `at`, and without those at `dropped`. */
+function replaceStmt(stmts, at, inserted, dropped = []) {
+  return stmts.flatMap((s, k) => {
+    if (k === at) return inserted;
+    return dropped.includes(k) ? [] : [s];
+  });
+}
+
+const chanDecl = (name, schema) => ({ op: "chan", name, schema: cloneAst(schema) });
+
+/** Whether a block nested in `stmts` declares one of `names`, so that a rename to it would be captured. */
+function isDeclaredInside(stmts, names) {
+  return stmts.some((s) => childBodies(s).some((body) =>
+    someStmt(body, (t) => t.op === "chan" && names.includes(t.name))
+  ));
+}
+
+/**
+ * The only use of `chan` in `body`, if it is a `match` on `tag` into a channel that `body` declares:
+ * the indices of both statements, and the name and schema of the payload.
+ */
+function findMatch(body, chan, tag) {
+  if (countChanRefsDeep(body, chan) !== 1) return null;
+  const at = body.findIndex((s) => s.op === "match" && s.src === chan && s.tag === tag);
+  if (at < 0) return null;
+  const { dst } = body[at];
+  const declAt = body.findIndex((s) => s.op === "chan" && s.name === dst);
+  return declAt < 0 ? null : { at, declAt, dst, schema: body[declAt].schema };
+}
+
+/**
+ * Statements that `sw` leaves once input `col` is known to carry `tag`, or null when no arm tests it.
+ * `copyBody` is applied to every statement list that is kept.
+ */
+function foldSwitchColumn(sw, col, tag, copyBody = (body) => body) {
+  if (sw.arms.every((arm) => arm.patterns[col].kind !== "tag")) return null;
+  const otherColumns = (list) => list.filter((_, j) => j !== col);
+  const arms = sw.arms
+    .filter(({ patterns }) => patterns[col].kind !== "tag" || patterns[col].tag === tag)
+    .map((arm) => ({ ...arm, patterns: otherColumns(arm.patterns) }));
+  // Never emit a 0-arm switch without defaultBody (would lose SPSC IO signature)
+  if (arms.length === 0) return sw.defaultBody ? copyBody(sw.defaultBody) : null;
+  // If the first surviving arm has ALL wildcards, inline it directly!
+  if (arms[0].patterns.every((p) => p.kind === "wild")) return copyBody(arms[0].body);
+  return [mapChildBodies({ ...sw, inputs: otherColumns(sw.inputs), arms }, copyBody)];
+}
+
+/** `outerKnownTags` (chan -> union tag) carried on through the `splice` and `tee` statements of a block. */
+function propagateKnownTags(stmts, outerKnownTags) {
+  const knownTags = new Map(outerKnownTags);
+  let before;
+  do {
+    before = knownTags.size;
+    for (const s of stmts) {
+      if ((s.op !== "splice" && s.op !== "tee") || !knownTags.has(s.src)) continue;
+      forEachWrite(s, (d) => {
+        if (!knownTags.has(d)) knownTags.set(d, knownTags.get(s.src));
+      });
+    }
+  } while (knownTags.size > before);
+  return knownTags;
+}
+
+/**
+ * Simplify the blocks of every proc (or only of `targetProcNames`) and add what was done to `stats`.
+ */
+function deforestModule(mod, resolvePlist, totalProcs, freshBox, stats, targetProcNames = null) {
   const kernelMap = new Map((mod.kernels || []).map((k) => [k.name, k]));
   const moduleStrictFailure = computeModuleStrictFailure(mod);
-  const stats = {
-    splicesEliminated: 0,
-    muxDemuxEliminated: 0,
-    wrapFolds: 0,
-    trivialDrainsEliminated: 0,
-    teeMatchFactors: 0,
-    teeDemuxCollapses: 0,
-    knownSwitchFolds: 0,
-    knownMatchWrapFolds: 0
-  };
   const nextFresh = (prefix) => `%${prefix}_${freshBox.seq++}`;
+  const counted = (stat, stmts, n = 1) => {
+    stats[stat] += n;
+    return stmts;
+  };
 
-  const procs = (mod.procs || []).map((proc) => {
-    if (targetProcNames && !targetProcNames.has(proc.name)) return proc;
-    const outerTypes = new Map();
-    const outerExprs = new Map();
-    const totalChans = new Set();
-    for (const p of proc.inputs) {
-      outerTypes.set(p.name, resolvePlist(p.schema));
-      outerExprs.set(p.name, p.schema);
-      totalChans.add(p.name);
+  /** Whether the outputs of `s` cannot fail, given the channels in `total` that cannot. */
+  function keepsTotal(s, total, knownTags) {
+    switch (s.op) {
+      case "const_unit":
+        return true;
+      case "splice":
+      case "wrap":
+      case "tee":
+      case "demux":
+        return total.has(s.src);
+      case "match":
+        return total.has(s.src) && knownTags.get(s.src) === s.tag;
+      case "mux":
+        return s.fields.every((f) => total.has(f.name));
+      case "spawn":
+        return totalProcs.has(s.target) && s.inputs.every((v) => total.has(v));
+      case "exec":
+        return isTotalKernel(kernelMap.get(s.target)) && s.inputs.every((v) => total.has(v));
+      default:
+        return false;
     }
-    for (const p of proc.outputs) {
-      outerTypes.set(p.name, resolvePlist(p.schema));
-      outerExprs.set(p.name, p.schema);
+  }
+
+  /**
+   * Channel metadata of a block. `total` channels never fail. A channel is `prefixAtomic` if once it
+   * starts producing (no bit-0 match failure), it can never fail mid-stream (so draining one of its
+   * product fields can never fail!).
+   */
+  function indexBlock(stmts, outer) {
+    const decls = new Map(); // name -> { idx, stmt }
+    const barriers = new Map(); // name -> idx
+    const prodAt = new Map();
+    const consAt = new Map();
+    const exprs = withChans(outer.exprs, stmts);
+    stmts.forEach((s, idx) => {
+      if (s.op === "chan") decls.set(s.name, { idx, stmt: s });
+      else if (s.op === "barrier") barriers.set(s.name, idx);
+      else if (s.op === "switch") {
+        const { cons, prod } = collectSwitchOuterIO(childBodies(s)[0], exprs);
+        for (const v of cons) consAt.set(v, idx);
+        for (const v of prod) prodAt.set(v, idx);
+      } else {
+        forEachRead(s, (v) => consAt.set(v, idx));
+        forEachWrite(s, (v) => prodAt.set(v, idx));
+      }
+    });
+
+    const total = new Set(outer.total);
+    const prefixAtomic = new Set(outer.total);
+    let before;
+    do {
+      before = total.size + prefixAtomic.size;
+      for (const s of stmts) {
+        const isTotal = keepsTotal(s, total, outer.knownTags);
+        // If src is prefix-atomic, `match /T src -> dst` either fails at bit 0 (failing all of dst)
+        // or succeeds and streams a guaranteed-EOF payload!
+        const isAtomic = isTotal || (s.op !== "gate" && s.op !== "coerce" && prefixAtomic.has(s.src));
+        forEachWrite(s, (d) => {
+          if (isTotal) total.add(d);
+          if (isAtomic) prefixAtomic.add(d);
+        });
+      }
+    } while (total.size + prefixAtomic.size > before);
+
+    const knownTags = propagateKnownTags(stmts, outer.knownTags);
+    return { stmts, decls, barriers, prodAt, consAt, exprs, total, prefixAtomic, knownTags };
+  }
+
+  /** Index of the `op` statement that consumes the local channel `chan`, or -1. */
+  function consumedBy({ stmts, decls, consAt }, chan, op) {
+    const idx = decls.has(chan) ? consAt.get(chan) : undefined;
+    return stmts[idx]?.op === op ? idx : -1;
+  }
+
+  /** Declarations of `chans` that come after index `at`: their statements and their indices. */
+  function lateDecls({ decls }, chans, at) {
+    const late = [...new Set(chans)].map((c) => decls.get(c)).filter((d) => d?.idx > at);
+    return { stmts: late.map((d) => d.stmt), idxs: late.map((d) => d.idx) };
+  }
+
+  const drainOf = ({ exprs }, chan, barrier) => ({ op: "drain", src: chan, schema: cloneAst(exprs.get(chan)), barrier });
+
+  // Every rule below gets the metadata of a block, one of its statements and the index of that
+  // statement, and returns the statements of the rewritten block, or null when it does not apply.
+
+  // --- Rule 1: `splice %a -> %b` elimination ---
+  function foldSplice({ stmts, decls, prodAt, consAt }, s, i) {
+    if (s.op !== "splice") return null;
+    const { src, dst } = s;
+    if (src === dst) return counted("splicesEliminated", withoutStmts(stmts, [i]));
+    const srcDecl = decls.get(src);
+    const dstDecl = decls.get(dst);
+    // Case 1a: `src` is a local chan (produced & consumed in this block) and `dst` doesn't shadow nested locals
+    if (srcDecl && !isDeclaredInside(stmts, [dst])) {
+      const srcProd = prodAt.get(src);
+      const toDst = new Map([[src, dst]]);
+      // Ensure `dst` is declared before `prodAt.get(src)` if `dst` is local!
+      if (!dstDecl || dstDecl.idx < srcProd) {
+        return counted("splicesEliminated", renameStmtRefs(withoutStmts(stmts, [i, srcDecl.idx]), toDst));
+      }
+      // If `dst` is local and declared after `srcProd`, hoist `chan dst` to the place of `chan src`!
+      if (srcProd !== undefined) {
+        const next = replaceStmt(stmts, srcDecl.idx, [dstDecl.stmt], [i, dstDecl.idx]);
+        return counted("splicesEliminated", renameStmtRefs(next, toDst));
+      }
     }
-    const newBody = deforestBlock(
-      cloneAst(proc.body),
-      outerTypes,
-      outerExprs,
-      new Set(proc.inputs.map((p) => p.name)),
-      new Set(proc.outputs.map((p) => p.name)),
-      totalChans,
-      new Map()
+    // Case 1b: `dst` is a local chan and `src` doesn't shadow nested locals
+    if (dstDecl && !isDeclaredInside(stmts, [src]) && (!srcDecl || srcDecl.idx < consAt.get(dst))) {
+      return counted("splicesEliminated", renameStmtRefs(withoutStmts(stmts, [i, dstDecl.idx]), new Map([[dst, src]])));
+    }
+    return null;
+  }
+
+  // --- Rule 2: `mux -> demux` elimination ---
+  function foldMuxDemux(block, s, i) {
+    const { stmts, decls } = block;
+    const at = s.op === "mux" ? consumedBy(block, s.dst, "demux") : -1;
+    if (at < 0) return null;
+    // Match fields 1-to-1 by label
+    const srcByLabel = new Map(s.fields.map((f) => [f.label, f.name]));
+    const { fields } = stmts[at];
+    if (fields.length !== srcByLabel.size || !fields.every((f) => srcByLabel.has(f.label))) return null;
+    const splices = fields.map((f) => ({ op: "splice", src: srcByLabel.get(f.label), dst: f.name }));
+    return counted("muxDemuxEliminated", replaceStmt(stmts, at, splices, [decls.get(s.dst).idx, i]));
+  }
+
+  // --- Rule 3: `wrap -> match` / `wrap -> drain` / `wrap -> switch` folding ---
+  function foldWrap(block, s, i) {
+    const { stmts, decls, consAt, exprs } = block;
+    if (s.op !== "wrap" || !decls.has(s.dst) || !consAt.has(s.dst)) return null;
+    const at = consAt.get(s.dst);
+    const consumer = stmts[at];
+    const dropped = [decls.get(s.dst).idx, i];
+    if (consumer.op === "match" && consumer.tag === s.tag) {
+      const splice = { op: "splice", src: s.src, dst: consumer.dst };
+      return counted("wrapFolds", replaceStmt(stmts, at, [splice], dropped));
+    }
+    if (consumer.op === "drain" && exprs.has(s.src)) {
+      return counted("wrapFolds", replaceStmt(stmts, at, [drainOf(block, s.src, consumer.barrier)], dropped));
+    }
+    if (consumer.op === "switch" && consumer.inputs.includes(s.dst)) {
+      const folded = foldSwitchColumn(consumer, consumer.inputs.indexOf(s.dst), s.tag);
+      if (folded) return counted("wrapFolds", replaceStmt(stmts, at, folded));
+    }
+    return null;
+  }
+
+  // --- Rule 4: Trivial `const_unit -> drain` and `mux -> drain` splitting ---
+  function foldDrained(block, s, i) {
+    const { stmts, decls, exprs } = block;
+    const at = s.op === "const_unit" || s.op === "mux" ? consumedBy(block, s.dst, "drain") : -1;
+    if (at < 0) return null;
+    const dropped = [decls.get(s.dst).idx, i];
+    if (s.op === "const_unit") {
+      return counted("trivialDrainsEliminated", replaceStmt(stmts, at, [], dropped));
+    }
+    if (!s.fields.every((f) => exprs.has(f.name))) return null;
+    const fieldDrains = s.fields.map((f) => drainOf(block, f.name, stmts[at].barrier));
+    return counted("muxDemuxEliminated", replaceStmt(stmts, at, fieldDrains, dropped));
+  }
+
+  // Remove empty local barriers & convert their `gate`s to `splice`s
+  function dropEmptyBarriers({ stmts, barriers }, s) {
+    if (s.op !== "barrier") return null;
+    const dead = new Set(barriers.keys());
+    walkStmts(stmts, (t) => {
+      if (t.op === "drain") dead.delete(t.barrier);
+    });
+    if (dead.size === 0) return null;
+    const kept = stmts.filter((t) => !(t.op === "barrier" && dead.has(t.name)));
+    return counted("trivialDrainsEliminated", replaceBarrierGatesDeep(kept, dead), dead.size);
+  }
+
+  // --- Rule 5: `tee` Normalization, `match` Factoring, and Disjoint `demux` Collapse ---
+  function rewriteTee(block, s, i) {
+    if (s.op !== "tee") return null;
+    // 5a: Single-output tee -> splice
+    if (s.dsts.length === 1) {
+      const splice = { op: "splice", src: s.src, dst: s.dsts[0] };
+      return counted("splicesEliminated", replaceStmt(block.stmts, i, [splice]));
+    }
+    return (
+      splitUnitTee(block, s, i) ||
+      flattenTee(block, s, i) ||
+      dropDrainedCopy(block, s, i) ||
+      pushTeeIntoSwitch(block, s, i) ||
+      factorTeeMatch(block, s, i) ||
+      splitTeeProduct(block, s, i)
     );
-    return { ...proc, body: newBody };
-  });
+  }
 
-  function deforestBlock(stmts, outerTypes, outerExprs, outerInputs, outerOutputs, outerTotal, outerKnownTags) {
+  // 5b: `const_unit` -> `tee` => independent `const_unit`s
+  function splitUnitTee({ stmts, decls, prodAt }, s, i) {
+    const producer = prodAt.get(s.src);
+    if (!decls.has(s.src) || stmts[producer]?.op !== "const_unit") return null;
+    const units = s.dsts.map((d) => ({ op: "const_unit", dst: d }));
+    return counted("splicesEliminated", replaceStmt(stmts, i, units, [decls.get(s.src).idx, producer]));
+  }
+
+  // 5b2: Chained `tee` flattening (`tee %x -> (..., %d, ...); tee %d -> (%e0, ...)`)
+  function flattenTee(block, s, i) {
+    const { stmts, decls } = block;
+    const inner = s.dsts.find((d) => consumedBy(block, d, "tee") >= 0);
+    if (inner === undefined) return null;
+    const at = consumedBy(block, inner, "tee");
+    const late = lateDecls(block, stmts[at].dsts, i);
+    const dsts = s.dsts.flatMap((d) => (d === inner ? stmts[at].dsts : [d]));
+    const dropped = [decls.get(inner).idx, at, ...late.idxs];
+    return counted("splicesEliminated", replaceStmt(stmts, i, [...late.stmts, { ...s, dsts }], dropped));
+  }
+
+  // 5e: Eliminate redundant direct `drain` output of a `tee` on a total stream
+  // or in a strict-failure module (where the remaining kept copy still propagates any failure)!
+  function dropDrainedCopy(block, s, i) {
+    const { stmts, decls, total } = block;
+    if (!total.has(s.src) && !moduleStrictFailure) return null;
+    const drained = s.dsts.find((d) => consumedBy(block, d, "drain") >= 0);
+    if (drained === undefined) return null;
+    const tee = { ...s, dsts: s.dsts.filter((d) => d !== drained) };
+    const dropped = [decls.get(drained).idx, consumedBy(block, drained, "drain")];
+    return counted("trivialDrainsEliminated", replaceStmt(stmts, i, [tee], dropped));
+  }
+
+  // 5f: Push `tee %src -> (%chk, %keep)` into a 1-col `switch (%chk)` on lookahead identity filters
+  // (so `case (/cons): demux + drain %cdr` exposes the product rule below and avoids copying/draining %cdr!).
+  function pushTeeIntoSwitch(block, s, i) {
+    const { stmts, decls, prefixAtomic } = block;
+    if (s.dsts.length !== 2 || (!prefixAtomic.has(s.src) && !moduleStrictFailure)) return null;
+    for (const [chk, keep] of [s.dsts, [...s.dsts].reverse()]) {
+      const at = consumedBy(block, chk, "switch");
+      const sw = stmts[at];
+      if (!sw || sw.inputs.length !== 1 || sw.inputs[0] !== chk || sw.defaultBody || sw.arms.length === 0) continue;
+      if (decls.get(s.src)?.idx > at) continue;
+      if (countChanRefsDeep([sw], keep) !== 0 || isDeclaredInside([sw], [s.src, keep])) continue;
+
+      const matches = sw.arms.map((arm) => findMatch(arm.body, chk, arm.patterns[0].tag));
+      if (!matches.every(Boolean)) continue;
+      const isUnit = matches.map((m) => {
+        const plist = resolvePlist(m.schema);
+        return Boolean(plist && isUnitSchema(plist));
+      });
+      const hasBenefit = matches.some((m, a) => {
+        // A `demux` of the payload exposes the product rule and inner bit switches; a directly
+        // drained non-unit payload exposes Rule 5e to delete the tee+drain!
+        const use = resolvePlist(m.schema)?.[0]?.[0] === "closed-product" ? "demux" : "drain";
+        return isUnit[a] || sw.arms[a].body.some((t) => t.op === use && t.src === m.dst);
+      });
+      if (!hasBenefit) continue;
+
+      const arms = sw.arms.map((arm, a) => {
+        const { tag } = arm.patterns[0];
+        const { at: matchAt, dst, schema } = matches[a];
+        if (isUnit[a]) {
+          const unit = nextFresh("tsu");
+          return {
+            ...arm,
+            body: replaceStmt(arm.body, matchAt, [
+              { op: "match", tag, src: s.src, dst },
+              chanDecl(unit, schema),
+              { op: "const_unit", dst: unit },
+              { op: "wrap", tag, src: unit, dst: keep }
+            ])
+          };
+        }
+        const raw = nextFresh("tsm");
+        const kept = nextFresh("tsk");
+        return {
+          ...arm,
+          body: replaceStmt(arm.body, matchAt, [
+            chanDecl(raw, schema),
+            { op: "match", tag, src: s.src, dst: raw },
+            chanDecl(kept, schema),
+            { op: "tee", src: raw, dsts: [dst, kept] },
+            { op: "wrap", tag, src: kept, dst: keep }
+          ])
+        };
+      });
+
+      const late = lateDecls(block, [keep], at);
+      const inserted = [...late.stmts, { ...sw, inputs: [s.src], arms }];
+      return counted("teeMatchFactors", replaceStmt(stmts, at, inserted, [i, decls.get(chk).idx, ...late.idxs]));
+    }
+    return null;
+  }
+
+  // 5c: Common `match /T` factoring across ALL tee outputs!
+  function factorTeeMatch(block, s, i) {
+    const { stmts, decls, exprs } = block;
+    const matchAt = s.dsts.map((d) => consumedBy(block, d, "match"));
+    if (matchAt.includes(-1)) return null;
+    const payloads = matchAt.map((at) => stmts[at].dst);
+    const { tag } = stmts[matchAt[0]];
+    const payloadExpr = exprs.get(payloads[0]);
+    if (!payloadExpr || matchAt.some((at) => stmts[at].tag !== tag)) return null;
+    const shared = nextFresh("tm");
+    const late = lateDecls(block, payloads, i);
+    const inserted = [
+      ...late.stmts,
+      chanDecl(shared, payloadExpr),
+      { op: "match", tag, src: s.src, dst: shared },
+      { op: "tee", src: shared, dsts: payloads }
+    ];
+    const dropped = [...s.dsts.map((d) => decls.get(d).idx), ...matchAt, ...late.idxs];
+    return counted("teeMatchFactors", replaceStmt(stmts, i, inserted, dropped));
+  }
+
+  // 5d: Prefix-atomic or strict-failure `tee -> all demux` collapse (O(N^2) -> O(N)!), and partial
+  // `tee -> (demux+drain, passthrough)` product reconstruction (avoids tee+draining untouched product
+  // fields like `cdr` in lookahead filters!): one `demux`, and a `tee` only for fields used more than once.
+  function splitTeeProduct(block, s, i) {
+    const { stmts, decls, barriers, exprs, prefixAtomic } = block;
+    if (!prefixAtomic.has(s.src) && !moduleStrictFailure) return null;
+    const isDemuxed = (d) => consumedBy(block, d, "demux") >= 0;
+    const demuxAt = s.dsts.filter(isDemuxed).map((d) => consumedBy(block, d, "demux"));
+    const passSides = s.dsts.filter((d) => !isDemuxed(d));
+    if (demuxAt.length === 0) return null;
+    if (passSides.length > 0 && resolvePlist(exprs.get(s.src))?.[0]?.[0] !== "closed-product") return null;
+
+    const { schema, fields } = stmts[demuxAt[0]];
+    const sameShape = demuxAt.every((at) =>
+      stmts[at].fields.length === fields.length && stmts[at].fields.every((f, j) => f.label === fields[j].label)
+    );
+    if (!sameShape) return null;
+    // Channels of each field, one per demux, and the statement that directly drains it in this block
+    const sides = fields.map((_, j) => demuxAt.map((at) => {
+      const chan = stmts[at].fields[j].name;
+      return { chan, drainAt: consumedBy(block, chan, "drain") };
+    }));
+    const hasDrainedField = sides.flat().some(({ drainAt }) => drainAt >= 0);
+    // Also distribute `tee -> (demux, passthrough)` when all fields are small closed-unions
+    // (e.g. 7-bit `ascii[]`) inspected by a `switch`, exposing top-level `demux` + bit guards to `spec -> switch`!
+    const exposesBitSwitch =
+      fields.length >= 2 &&
+      fields.length <= 8 &&
+      demuxAt.length === 1 &&
+      fields.every((f) => unionTagsOf(resolvePlist(exprs.get(f.name)))?.length <= 4) &&
+      stmts.some((t) => t.op === "switch" && t.inputs.some((v) => fields.some((f) => f.name === v)));
+    if (!hasDrainedField && !exposesBitSwitch) return null;
+
+    const dropped = [...s.dsts.filter(isDemuxed).map((d) => decls.get(d).idx), ...demuxAt];
+    const keptChans = [...passSides];
+    const lateBarriers = new Set();
+    const fieldDecls = [];
+    const demuxFields = [];
+    const postStmts = [];
+    const passFields = passSides.map(() => []);
+    fields.forEach(({ label, name }, j) => {
+      const freshField = (prefix) => {
+        const fresh = nextFresh(prefix);
+        fieldDecls.push(chanDecl(fresh, exprs.get(name)));
+        return fresh;
+      };
+      const targets = [];
+      for (const { chan, drainAt } of sides[j]) {
+        if (drainAt >= 0) dropped.push(decls.get(chan).idx, drainAt);
+        else targets.push(chan);
+      }
+      keptChans.push(...targets);
+      for (const pass of passFields) {
+        const copy = freshField("tp");
+        pass.push({ label, name: copy });
+        targets.push(copy);
+      }
+      if (targets.length === 1) {
+        // Used on ONLY ONE side -> ZERO tee, ZERO drain!
+        demuxFields.push({ label, name: targets[0] });
+        return;
+      }
+      const field = freshField(targets.length === 0 ? "td" : "tf");
+      demuxFields.push({ label, name: field });
+      if (targets.length > 0) {
+        postStmts.push({ op: "tee", src: field, dsts: targets });
+        return;
+      }
+      const drain = stmts[sides[j][0].drainAt];
+      if (barriers.get(drain.barrier) > i) lateBarriers.add(barriers.get(drain.barrier));
+      postStmts.push({ op: "drain", src: field, schema: cloneAst(drain.schema), barrier: drain.barrier });
+    });
+    passSides.forEach((dst, p) => {
+      postStmts.push({ op: "mux", fields: passFields[p], dst, schema: cloneAst(schema) });
+    });
+
+    // Make sure all kept `chan` and `barrier` declarations precede the new `demux`!
+    const late = lateDecls(block, keptChans, i);
+    const inserted = [
+      ...[...lateBarriers].map((at) => stmts[at]),
+      ...late.stmts,
+      ...fieldDecls,
+      { op: "demux", src: s.src, schema: cloneAst(schema), fields: demuxFields },
+      ...postStmts
+    ];
+    return counted("teeDemuxCollapses", replaceStmt(stmts, i, inserted, [...dropped, ...lateBarriers, ...late.idxs]));
+  }
+
+  // --- Rule 6: Fold nested `switch` whose input tag is already statically known ---
+  function foldKnownSwitch({ stmts, knownTags }, s, i) {
+    if (s.op !== "switch") return null;
+    for (let j = 0; j < s.inputs.length; j++) {
+      const folded = knownTags.has(s.inputs[j]) && foldSwitchColumn(s, j, knownTags.get(s.inputs[j]));
+      if (folded) return counted("knownSwitchFolds", replaceStmt(stmts, i, folded));
+    }
+    return null;
+  }
+
+  // --- Rule 6b: Fold `match /T %src -> %m; wrap |T %m -> %dst` when `%src` tag is statically known `T` ---
+  function foldKnownMatch(block, s, i) {
+    const { stmts, decls, exprs, knownTags } = block;
+    if (s.op !== "match" || knownTags.get(s.src) !== s.tag) return null;
+    const at = consumedBy(block, s.dst, "wrap");
+    if (at < 0 || stmts[at].tag !== s.tag) return null;
+    const { dst } = stmts[at];
+    if (!sameWire(resolvePlist(exprs.get(s.src)), resolvePlist(exprs.get(dst)))) return null;
+    const splice = { op: "splice", src: s.src, dst };
+    return counted("knownMatchWrapFolds", replaceStmt(stmts, Math.max(i, at), [splice], [i, at, decls.get(s.dst).idx]));
+  }
+
+  const RULES = [
+    foldSplice,
+    foldMuxDemux,
+    foldWrap,
+    foldDrained,
+    dropEmptyBarriers,
+    rewriteTee,
+    foldKnownSwitch,
+    foldKnownMatch
+  ];
+
+  /** The block after the first rule that applies to one of its statements, or null. */
+  function rewriteOnce(block) {
+    for (const rule of RULES) {
+      for (let i = 0; i < block.stmts.length; i++) {
+        const next = rule(block, block.stmts[i], i);
+        if (next) return next;
+      }
+    }
+    return null;
+  }
+
+  /** `outer` has the schemas of the channels around the block, and which are total or have a known tag. */
+  function deforestBlock(stmts, outer) {
     let cur = stmts;
-    const outerSet = new Set(outerTypes.keys());
-
     // Keep iterating block-level simplifications until fixpoint
     for (let iter = 0; iter < 32; iter++) {
-      let changed = false;
-
-      // Build channel metadata for this block
-      const localDecls = new Map(); // name -> { idx, stmt, plist }
-      const types = new Map(outerTypes);
-      const exprs = new Map(outerExprs);
-      const localBarriers = new Map(); // name -> idx
-      for (let i = 0; i < cur.length; i++) {
-        const s = cur[i];
-        if (s.op === "chan") {
-          const pl = resolvePlist(s.schema);
-          localDecls.set(s.name, { idx: i, stmt: s, plist: pl });
-          types.set(s.name, pl);
-          exprs.set(s.name, s.schema);
-        } else if (s.op === "barrier") {
-          localBarriers.set(s.name, i);
-        }
-      }
-
-      // Compute producer & consumer statement indices in this block
-      const prodAt = new Map();
-      const consAt = new Map();
-      for (let i = 0; i < cur.length; i++) {
-        const s = cur[i];
-        if (s.op === "switch") {
-          const { cons, prod } = collectSwitchOuterIO(childBodies(s)[0], types);
-          for (const v of cons) consAt.set(v, i);
-          for (const v of prod) prodAt.set(v, i);
-        } else {
-          forEachRead(s, (v) => consAt.set(v, i));
-          forEachWrite(s, (v) => prodAt.set(v, i));
-        }
-      }
-
-      // Compute prefix-atomic / total channels within this block
-      // A channel is in `prefixAtomic` if once it starts producing (no bit-0 match failure),
-      // it can never fail mid-stream (so draining one of its product fields can never fail!).
-      const totalHere = new Set(outerTotal);
-      const prefixAtomic = new Set(outerTotal);
-      let tChanged = true;
-      while (tChanged) {
-        tChanged = false;
-        for (const s of cur) {
-          switch (s.op) {
-            case "const_unit":
-              if (!totalHere.has(s.dst)) { totalHere.add(s.dst); prefixAtomic.add(s.dst); tChanged = true; }
-              break;
-            case "splice":
-              if (totalHere.has(s.src) && !totalHere.has(s.dst)) { totalHere.add(s.dst); tChanged = true; }
-              if (prefixAtomic.has(s.src) && !prefixAtomic.has(s.dst)) { prefixAtomic.add(s.dst); tChanged = true; }
-              break;
-            case "wrap":
-              if (totalHere.has(s.src) && !totalHere.has(s.dst)) { totalHere.add(s.dst); tChanged = true; }
-              if (prefixAtomic.has(s.src) && !prefixAtomic.has(s.dst)) { prefixAtomic.add(s.dst); tChanged = true; }
-              break;
-            case "match":
-              // If src is total/prefix-atomic, `match /T src -> dst` either fails at bit 0 (failing all of dst)
-              // or succeeds and streams a guaranteed-EOF payload!
-              if (prefixAtomic.has(s.src) && !prefixAtomic.has(s.dst)) {
-                prefixAtomic.add(s.dst);
-                tChanged = true;
-              }
-              if (totalHere.has(s.src) && outerKnownTags.get(s.src) === s.tag && !totalHere.has(s.dst)) {
-                totalHere.add(s.dst);
-                tChanged = true;
-              }
-              break;
-            case "tee":
-              if (totalHere.has(s.src)) {
-                for (const d of s.dsts) if (!totalHere.has(d)) { totalHere.add(d); tChanged = true; }
-              }
-              if (prefixAtomic.has(s.src)) {
-                for (const d of s.dsts) if (!prefixAtomic.has(d)) { prefixAtomic.add(d); tChanged = true; }
-              }
-              break;
-            case "demux":
-              if (totalHere.has(s.src)) {
-                for (const f of s.fields) if (!totalHere.has(f.name)) { totalHere.add(f.name); tChanged = true; }
-              }
-              if (prefixAtomic.has(s.src)) {
-                for (const f of s.fields) if (!prefixAtomic.has(f.name)) { prefixAtomic.add(f.name); tChanged = true; }
-              }
-              break;
-            case "mux":
-              if (s.fields.every((f) => totalHere.has(f.name)) && !totalHere.has(s.dst)) {
-                totalHere.add(s.dst);
-                prefixAtomic.add(s.dst);
-                tChanged = true;
-              }
-              break;
-            case "spawn":
-              if (totalProcs.has(s.target) && s.inputs.every((v) => totalHere.has(v))) {
-                for (const o of s.outputs) if (!totalHere.has(o)) { totalHere.add(o); prefixAtomic.add(o); tChanged = true; }
-              }
-              break;
-            case "exec": {
-              const k = kernelMap.get(s.target);
-              if (k && (k.attrs || []).includes("total") && s.inputs.every((v) => totalHere.has(v))) {
-                for (const o of s.outputs) if (!totalHere.has(o)) { totalHere.add(o); prefixAtomic.add(o); tChanged = true; }
-              }
-              break;
-            }
-            case "gate": {
-              // Check if all drains on s.barrier are totalHere? Keep conservative: only if gate src is total AND barrier drains total.
-              break;
-            }
-          }
-        }
-      }
-
-      // Collect all channel names declared inside nested blocks so we never cause shadowing during renames
-      const nestedLocalChans = new Set();
-      for (const body of cur.flatMap(childBodies)) {
-        walkStmts(body, (s) => {
-          if (s.op === "chan") nestedLocalChans.add(s.name);
-        });
-      }
-
-      // --- Rule 1: `splice %a -> %b` elimination ---
-      for (let i = 0; i < cur.length; i++) {
-        const s = cur[i];
-        if (s.op !== "splice") continue;
-        const { src, dst } = s;
-        if (src === dst) {
-          cur = cur.filter((_, k) => k !== i);
-          stats.splicesEliminated += 1;
-          changed = true;
-          break;
-        }
-        // Case 1a: `src` is a local chan (produced & consumed in this block) and `dst` doesn't shadow nested locals
-        if (localDecls.has(src) && !nestedLocalChans.has(dst)) {
-          const declIdx = localDecls.get(src).idx;
-          // Ensure `dst` is declared before `prodAt.get(src)` if `dst` is local!
-          const dstDecl = localDecls.get(dst);
-          const srcProd = prodAt.get(src);
-          if (!dstDecl || (srcProd !== undefined && dstDecl.idx < srcProd)) {
-            const next = cur.filter((_, k) => k !== i && k !== declIdx);
-            cur = renameStmtRefs(next, new Map([[src, dst]]));
-            stats.splicesEliminated += 1;
-            changed = true;
-            break;
-          }
-          // If `dst` is local and declared after `srcProd`, hoist `chan dst` to `declIdx`!
-          if (dstDecl && srcProd !== undefined) {
-            const next = [];
-            for (let k = 0; k < cur.length; k++) {
-              if (k === i || k === dstDecl.idx) continue;
-              if (k === declIdx) next.push(dstDecl.stmt);
-              else next.push(cur[k]);
-            }
-            cur = renameStmtRefs(next, new Map([[src, dst]]));
-            stats.splicesEliminated += 1;
-            changed = true;
-            break;
-          }
-        }
-        // Case 1b: `dst` is a local chan and `src` doesn't shadow nested locals
-        if (localDecls.has(dst) && !nestedLocalChans.has(src)) {
-          const declIdx = localDecls.get(dst).idx;
-          const srcDecl = localDecls.get(src);
-          const dstCons = consAt.get(dst);
-          if (!srcDecl || (dstCons !== undefined && srcDecl.idx < dstCons)) {
-            const next = cur.filter((_, k) => k !== i && k !== declIdx);
-            cur = renameStmtRefs(next, new Map([[dst, src]]));
-            stats.splicesEliminated += 1;
-            changed = true;
-            break;
-          }
-        }
-      }
-      if (changed) continue;
-
-      // --- Rule 2: `mux -> demux` elimination ---
-      for (let i = 0; i < cur.length; i++) {
-        const s = cur[i];
-        if (s.op !== "mux" || !localDecls.has(s.dst)) continue;
-        const cIdx = consAt.get(s.dst);
-        if (cIdx === undefined) continue;
-        const cs = cur[cIdx];
-        if (cs.op !== "demux" || cs.src !== s.dst) continue;
-        // Match fields 1-to-1 by label
-        const srcByLabel = new Map(s.fields.map((f) => [f.label, f.name]));
-        if (cs.fields.length !== srcByLabel.size) continue;
-        if (!cs.fields.every((f) => srcByLabel.has(f.label))) continue;
-        const declIdx = localDecls.get(s.dst).idx;
-        const splices = cs.fields.map((f) => ({ op: "splice", src: srcByLabel.get(f.label), dst: f.name }));
-        const next = [];
-        for (let k = 0; k < cur.length; k++) {
-          if (k === declIdx || k === i) continue;
-          if (k === cIdx) next.push(...splices);
-          else next.push(cur[k]);
-        }
-        cur = next;
-        stats.muxDemuxEliminated += 1;
-        changed = true;
-        break;
-      }
-      if (changed) continue;
-
-      // --- Rule 3: `wrap -> match` / `wrap -> drain` / `wrap -> switch` folding ---
-      for (let i = 0; i < cur.length; i++) {
-        const s = cur[i];
-        if (s.op !== "wrap" || !localDecls.has(s.dst)) continue;
-        const cIdx = consAt.get(s.dst);
-        if (cIdx === undefined) continue;
-        const cs = cur[cIdx];
-        const declIdx = localDecls.get(s.dst).idx;
-
-        if (cs.op === "match" && cs.src === s.dst && cs.tag === s.tag) {
-          const next = [];
-          for (let k = 0; k < cur.length; k++) {
-            if (k === declIdx || k === i) continue;
-            if (k === cIdx) next.push({ op: "splice", src: s.src, dst: cs.dst });
-            else next.push(cur[k]);
-          }
-          cur = next;
-          stats.wrapFolds += 1;
-          changed = true;
-          break;
-        }
-
-        if (cs.op === "drain" && cs.src === s.dst && exprs.has(s.src)) {
-          const next = [];
-          for (let k = 0; k < cur.length; k++) {
-            if (k === declIdx || k === i) continue;
-            if (k === cIdx) next.push({ op: "drain", src: s.src, schema: cloneAst(exprs.get(s.src)), barrier: cs.barrier });
-            else next.push(cur[k]);
-          }
-          cur = next;
-          stats.wrapFolds += 1;
-          changed = true;
-          break;
-        }
-
-        if (cs.op === "switch" && cs.inputs.includes(s.dst)) {
-          const col = cs.inputs.indexOf(s.dst);
-          const simplified = foldSwitchColumn(cs, col, s.tag);
-          if (simplified.changed) {
-            const next = [];
-            for (let k = 0; k < cur.length; k++) {
-              if (k === cIdx) {
-                if (simplified.inlinedBody) next.push(...simplified.inlinedBody);
-                else next.push(simplified.stmt);
-              } else {
-                next.push(cur[k]);
-              }
-            }
-            cur = next;
-            stats.wrapFolds += 1;
-            changed = true;
-            break;
-          }
-        }
-      }
-      if (changed) continue;
-
-      // --- Rule 4: Trivial `const_unit -> drain`, `mux -> drain` splitting & empty `barrier`/`gate` removal ---
-      for (let i = 0; i < cur.length; i++) {
-        const s = cur[i];
-        if (s.op === "const_unit" && localDecls.has(s.dst)) {
-          const cIdx = consAt.get(s.dst);
-          if (cIdx !== undefined) {
-            const cs = cur[cIdx];
-            if (cs.op === "drain" && cs.src === s.dst) {
-              const declIdx = localDecls.get(s.dst).idx;
-              cur = cur.filter((_, k) => k !== declIdx && k !== i && k !== cIdx);
-              stats.trivialDrainsEliminated += 1;
-              changed = true;
-              break;
-            }
-          }
-        }
-        if (s.op === "mux" && localDecls.has(s.dst)) {
-          const cIdx = consAt.get(s.dst);
-          if (cIdx !== undefined) {
-            const cs = cur[cIdx];
-            if (cs.op === "drain" && cs.src === s.dst && s.fields.every((f) => exprs.has(f.name))) {
-              const declIdx = localDecls.get(s.dst).idx;
-              const fieldDrains = s.fields.map((f) => ({
-                op: "drain",
-                src: f.name,
-                schema: cloneAst(exprs.get(f.name)),
-                barrier: cs.barrier
-              }));
-              const next = [];
-              for (let k = 0; k < cur.length; k++) {
-                if (k === declIdx || k === i) continue;
-                if (k === cIdx) next.push(...fieldDrains);
-                else next.push(cur[k]);
-              }
-              cur = next;
-              stats.muxDemuxEliminated += 1;
-              changed = true;
-              break;
-            }
-          }
-        }
-      }
-      if (changed) continue;
-
-      // Remove empty local barriers & convert their `gate`s to `splice`s
-      if (localBarriers.size > 0) {
-        const drainedBars = new Set();
-        walkStmts(cur, (s) => {
-          if (s.op === "drain") drainedBars.add(s.barrier);
-        });
-        const deadBars = new Set();
-        for (const [bName] of localBarriers.entries()) {
-          if (!drainedBars.has(bName)) deadBars.add(bName);
-        }
-        if (deadBars.size > 0) {
-          const next = cur.filter((s) => !(s.op === "barrier" && deadBars.has(s.name)));
-          cur = replaceBarrierGatesDeep(next, deadBars);
-          stats.trivialDrainsEliminated += deadBars.size;
-          changed = true;
-          continue;
-        }
-      }
-
-      // --- Rule 5: `tee` Normalization, `match` Factoring, and Disjoint `demux` Collapse ---
-      for (let i = 0; i < cur.length; i++) {
-        const s = cur[i];
-        if (s.op !== "tee") continue;
-
-        // 5a: Single-output tee -> splice
-        if (s.dsts.length === 1) {
-          cur = cur.map((st, k) => (k === i ? { op: "splice", src: s.src, dst: s.dsts[0] } : st));
-          stats.splicesEliminated += 1;
-          changed = true;
-          break;
-        }
-
-        // 5b: `const_unit` -> `tee` => independent `const_unit`s
-        if (localDecls.has(s.src)) {
-          const pIdx = prodAt.get(s.src);
-          if (pIdx !== undefined && cur[pIdx].op === "const_unit") {
-            const declIdx = localDecls.get(s.src).idx;
-            const repl = s.dsts.map((d) => ({ op: "const_unit", dst: d }));
-            const next = [];
-            for (let k = 0; k < cur.length; k++) {
-              if (k === declIdx || k === pIdx) continue;
-              if (k === i) next.push(...repl);
-              else next.push(cur[k]);
-            }
-            cur = next;
-            stats.splicesEliminated += 1;
-            changed = true;
-            break;
-          }
-        }
-
-        // 5b2: Chained `tee` flattening (`tee %x -> (..., %d, ...); tee %d -> (%e0, ...)`)
-        {
-          let flatIdx = -1;
-          for (let j = 0; j < s.dsts.length; j++) {
-            const d = s.dsts[j];
-            if (localDecls.has(d) && consAt.has(d) && cur[consAt.get(d)].op === "tee" && cur[consAt.get(d)].src === d) {
-              flatIdx = j;
-              break;
-            }
-          }
-          if (flatIdx >= 0) {
-            const d = s.dsts[flatIdx];
-            const cIdx = consAt.get(d);
-            const innerTee = cur[cIdx];
-            const removeIdx = new Set([localDecls.get(d).idx, cIdx]);
-            const hoisted = [];
-            for (const nd of innerTee.dsts) {
-              if (localDecls.has(nd) && localDecls.get(nd).idx > i) {
-                hoisted.push(localDecls.get(nd).stmt);
-                removeIdx.add(localDecls.get(nd).idx);
-              }
-            }
-            const mergedDsts = [
-              ...s.dsts.slice(0, flatIdx),
-              ...innerTee.dsts,
-              ...s.dsts.slice(flatIdx + 1)
-            ];
-            const next = [];
-            for (let k = 0; k < cur.length; k++) {
-              if (k === i) {
-                next.push(...hoisted, { ...s, dsts: mergedDsts });
-                continue;
-              }
-              if (removeIdx.has(k)) continue;
-              next.push(cur[k]);
-            }
-            cur = next;
-            stats.splicesEliminated += 1;
-            changed = true;
-            break;
-          }
-        }
-
-        // 5e: Eliminate redundant direct `drain` output of a `tee` on a total stream
-        // or in a strict-failure module (where the remaining kept copy still propagates any failure)!
-        if (s.dsts.length >= 2 && (totalHere.has(s.src) || moduleStrictFailure)) {
-          let drainDstIdx = -1;
-          for (let j = 0; j < s.dsts.length; j++) {
-            const d = s.dsts[j];
-            if (localDecls.has(d) && consAt.has(d)) {
-              const cs = cur[consAt.get(d)];
-              if (cs.op === "drain" && cs.src === d) {
-                drainDstIdx = j;
-                break;
-              }
-            }
-          }
-          if (drainDstIdx >= 0) {
-            const d = s.dsts[drainDstIdx];
-            const removeIdx = new Set([localDecls.get(d).idx, consAt.get(d)]);
-            const remDsts = s.dsts.filter((_, j) => j !== drainDstIdx);
-            const next = [];
-            for (let k = 0; k < cur.length; k++) {
-              if (k === i) {
-                next.push({ ...s, dsts: remDsts });
-                continue;
-              }
-              if (removeIdx.has(k)) continue;
-              next.push(cur[k]);
-            }
-            cur = next;
-            stats.trivialDrainsEliminated += 1;
-            changed = true;
-            break;
-          }
-        }
-
-        // 5f: Push `tee %src -> (%chk, %keep)` into a 1-col `switch (%chk)` on lookahead identity filters
-        // (so `case (/cons): demux + drain %cdr` exposes Rule 5d2 and avoids copying/draining %cdr!).
-        if (s.dsts.length === 2 && (prefixAtomic.has(s.src) || moduleStrictFailure)) {
-          let pushed = false;
-          for (let side = 0; side < 2; side++) {
-            const chk = s.dsts[side];
-            const keep = s.dsts[1 - side];
-            if (!localDecls.has(chk) || !consAt.has(chk)) continue;
-            const swIdx = consAt.get(chk);
-            const sw = cur[swIdx];
-            if (sw.op !== "switch" || sw.inputs.length !== 1 || sw.inputs[0] !== chk || sw.defaultBody || sw.arms.length === 0) {
-              continue;
-            }
-            if (localDecls.has(s.src) && localDecls.get(s.src).idx > swIdx) continue;
-            if (countChanRefsDeep([sw], keep) !== 0) continue;
-            const swLocals = collectLocalDeclsDeep([sw]).chanSet;
-            if (swLocals.has(s.src) || swLocals.has(keep)) continue;
-
-            const armInfos = [];
-            let allMatch = true;
-            let hasBenefit = false;
-            for (const arm of sw.arms) {
-              if (arm.patterns[0].kind !== "tag") { allMatch = false; break; }
-              const tag = arm.patterns[0].tag;
-              if (countChanRefsDeep(arm.body, chk) !== 1) { allMatch = false; break; }
-              const mIdx = arm.body.findIndex((st) => st.op === "match" && st.src === chk && st.tag === tag);
-              if (mIdx < 0) { allMatch = false; break; }
-              const mName = arm.body[mIdx].dst;
-              const mDeclIdx = arm.body.findIndex((st) => st.op === "chan" && st.name === mName);
-              if (mDeclIdx < 0) { allMatch = false; break; }
-              const mSchema = arm.body[mDeclIdx].schema;
-              const mPl = resolvePlist(mSchema);
-              const isUnit = Boolean(mPl && isUnitSchema(mPl));
-              if (isUnit) hasBenefit = true;
-              else if (mPl && mPl[0]?.[0] === "closed-product") {
-                // Check if %m is consumed by a `demux` (exposing Rule 5d2 and inner bit switches!)
-                const dm = arm.body.find((st) => st.op === "demux" && st.src === mName);
-                if (dm) hasBenefit = true;
-              } else if (arm.body.some((st) => st.op === "drain" && st.src === mName)) {
-                // Non-unit directly drained payload (exposes Rule 5e to delete the tee+drain!)
-                hasBenefit = true;
-              }
-              armInfos.push({ arm, tag, mIdx, mDeclIdx, mName, mSchema, isUnit });
-            }
-            if (!allMatch || !hasBenefit) continue;
-
-            const newArms = armInfos.map(({ arm, tag, mIdx, mName, mSchema, isUnit }) => {
-              const newBody = [];
-              for (let k = 0; k < arm.body.length; k++) {
-                if (k === mIdx) {
-                  if (isUnit) {
-                    const uk = nextFresh("tsu");
-                    newBody.push({ op: "match", tag, src: s.src, dst: mName });
-                    newBody.push({ op: "chan", name: uk, schema: cloneAst(mSchema) });
-                    newBody.push({ op: "const_unit", dst: uk });
-                    newBody.push({ op: "wrap", tag, src: uk, dst: keep });
-                  } else {
-                    const mRaw = nextFresh("tsm");
-                    const mKeep = nextFresh("tsk");
-                    newBody.push({ op: "chan", name: mRaw, schema: cloneAst(mSchema) });
-                    newBody.push({ op: "match", tag, src: s.src, dst: mRaw });
-                    newBody.push({ op: "chan", name: mKeep, schema: cloneAst(mSchema) });
-                    newBody.push({ op: "tee", src: mRaw, dsts: [mName, mKeep] });
-                    newBody.push({ op: "wrap", tag, src: mKeep, dst: keep });
-                  }
-                } else {
-                  newBody.push(arm.body[k]);
-                }
-              }
-              return { ...arm, body: newBody };
-            });
-
-            const removeIdx = new Set([i, localDecls.get(chk).idx]);
-            const hoistedKeep = [];
-            if (localDecls.has(keep) && localDecls.get(keep).idx > swIdx) {
-              hoistedKeep.push(localDecls.get(keep).stmt);
-              removeIdx.add(localDecls.get(keep).idx);
-            }
-            const next = [];
-            for (let k = 0; k < cur.length; k++) {
-              if (k === swIdx) {
-                next.push(...hoistedKeep, { ...sw, inputs: [s.src], arms: newArms });
-                continue;
-              }
-              if (removeIdx.has(k)) continue;
-              next.push(cur[k]);
-            }
-            cur = next;
-            stats.teeMatchFactors += 1;
-            changed = true;
-            pushed = true;
-            break;
-          }
-          if (pushed) break;
-        }
-
-        // 5c: Common `match /T` factoring across ALL tee outputs!
-        if (s.dsts.every((d) => localDecls.has(d) && consAt.has(d))) {
-          const consumers = s.dsts.map((d) => ({ d, idx: consAt.get(d), st: cur[consAt.get(d)] }));
-          if (consumers.every((c) => c.st.op === "match" && c.st.src === c.d && c.st.tag === consumers[0].st.tag)) {
-            const tag = consumers[0].st.tag;
-            const payloadExpr = exprs.get(consumers[0].st.dst);
-            if (payloadExpr) {
-              const sharedName = nextFresh("tm");
-              const removeIdx = new Set([i]);
-              const hoisted = [];
-              for (const c of consumers) {
-                removeIdx.add(localDecls.get(c.d).idx);
-                removeIdx.add(c.idx);
-                if (localDecls.has(c.st.dst) && localDecls.get(c.st.dst).idx > i) {
-                  hoisted.push(localDecls.get(c.st.dst).stmt);
-                  removeIdx.add(localDecls.get(c.st.dst).idx);
-                }
-              }
-              const inserted = [
-                ...hoisted,
-                { op: "chan", name: sharedName, schema: cloneAst(payloadExpr) },
-                { op: "match", tag, src: s.src, dst: sharedName },
-                { op: "tee", src: sharedName, dsts: consumers.map((c) => c.st.dst) }
-              ];
-              // Place inserted statements at the earliest consumer / tee position (after `s.src` is declared)
-              const next = [];
-              let didInsert = false;
-              for (let k = 0; k < cur.length; k++) {
-                if (k === i) {
-                  next.push(...inserted);
-                  didInsert = true;
-                  continue;
-                }
-                if (removeIdx.has(k)) continue;
-                next.push(cur[k]);
-              }
-              if (didInsert) {
-                cur = next;
-                stats.teeMatchFactors += 1;
-                changed = true;
-                break;
-              }
-            }
-          }
-
-          // 5d: Prefix-atomic or strict-failure `tee -> all demux` collapse (O(N^2) -> O(N)!)
-          if (
-            (prefixAtomic.has(s.src) || moduleStrictFailure) &&
-            consumers.every((c) => c.st.op === "demux" && c.st.src === c.d)
-          ) {
-            const baseSchema = consumers[0].st.schema;
-            const fieldOrder = consumers[0].st.fields.map((f) => f.label);
-            const sameShape = consumers.every(
-              (c) =>
-                c.st.fields.length === fieldOrder.length &&
-                c.st.fields.every((f, fi) => f.label === fieldOrder[fi])
-            );
-            if (sameShape) {
-              // Identify for each side & field whether it is directly drained in this block
-              const sideFieldInfo = consumers.map((c) => {
-                const byLabel = new Map();
-                for (const f of c.st.fields) {
-                  const fcIdx = consAt.get(f.name);
-                  const fc = fcIdx !== undefined ? cur[fcIdx] : null;
-                  const isDirectDrain = Boolean(localDecls.has(f.name) && fc && fc.op === "drain" && fc.src === f.name);
-                  byLabel.set(f.label, { chan: f.name, isDirectDrain, drainIdx: isDirectDrain ? fcIdx : -1, drainStmt: isDirectDrain ? fc : null });
-                }
-                return byLabel;
-              });
-
-              // Only fire if at least one field is drained on at least one side (or avoided copying!)
-              let keptTargetsByLabel = new Map();
-              let hasAnyBenefit = false;
-              for (const lbl of fieldOrder) {
-                const kept = [];
-                let drainCount = 0;
-                for (const fm of sideFieldInfo) {
-                  const info = fm.get(lbl);
-                  if (info.isDirectDrain) drainCount += 1;
-                  else kept.push(info.chan);
-                }
-                if (drainCount > 0 || kept.length < consumers.length) hasAnyBenefit = true;
-                keptTargetsByLabel.set(lbl, kept);
-              }
-
-              if (hasAnyBenefit) {
-                const removeIdx = new Set([i]);
-                for (const c of consumers) {
-                  removeIdx.add(localDecls.get(c.d).idx);
-                  removeIdx.add(c.idx);
-                }
-
-                const extraDecls = [];
-                const newDemuxFields = [];
-                const postDemuxStmts = [];
-                const hoistedBarriers = new Set();
-
-                for (const lbl of fieldOrder) {
-                  const kept = keptTargetsByLabel.get(lbl);
-                  const sampleChan = sideFieldInfo[0].get(lbl).chan;
-                  const fieldExpr = exprs.get(sampleChan);
-
-                  if (kept.length === 0) {
-                    const firstDrain = sideFieldInfo[0].get(lbl);
-                    const fresh = nextFresh("td");
-                    extraDecls.push({ op: "chan", name: fresh, schema: cloneAst(fieldExpr) });
-                    newDemuxFields.push({ label: lbl, name: fresh });
-                    const barName = firstDrain.drainStmt.barrier;
-                    if (barName && localBarriers.has(barName) && localBarriers.get(barName) > i) {
-                      hoistedBarriers.add(barName);
-                      removeIdx.add(localBarriers.get(barName));
-                    }
-                    postDemuxStmts.push({
-                      op: "drain",
-                      src: fresh,
-                      schema: cloneAst(firstDrain.drainStmt.schema),
-                      barrier: barName
-                    });
-                    for (const fm of sideFieldInfo) {
-                      const info = fm.get(lbl);
-                      removeIdx.add(localDecls.get(info.chan).idx);
-                      removeIdx.add(info.drainIdx);
-                    }
-                  } else if (kept.length === 1) {
-                    // Kept on ONLY ONE side -> ZERO tee, ZERO drain!
-                    newDemuxFields.push({ label: lbl, name: kept[0] });
-                    for (const fm of sideFieldInfo) {
-                      const info = fm.get(lbl);
-                      if (info.isDirectDrain) {
-                        removeIdx.add(localDecls.get(info.chan).idx);
-                        removeIdx.add(info.drainIdx);
-                      }
-                    }
-                  } else {
-                    // Kept on 2+ sides -> tee ONLY this field!
-                    const fresh = nextFresh("tf");
-                    extraDecls.push({ op: "chan", name: fresh, schema: cloneAst(fieldExpr) });
-                    newDemuxFields.push({ label: lbl, name: fresh });
-                    postDemuxStmts.push({ op: "tee", src: fresh, dsts: kept });
-                    for (const fm of sideFieldInfo) {
-                      const info = fm.get(lbl);
-                      if (info.isDirectDrain) {
-                        removeIdx.add(localDecls.get(info.chan).idx);
-                        removeIdx.add(info.drainIdx);
-                      }
-                    }
-                  }
-                }
-
-                // Make sure all kept field `chan` and `barrier` declarations precede the new `demux`!
-                const hoistedKeptChans = new Set();
-                for (const lbl of fieldOrder) {
-                  for (const ch of keptTargetsByLabel.get(lbl)) {
-                    if (localDecls.has(ch) && localDecls.get(ch).idx > i) {
-                      hoistedKeptChans.add(ch);
-                      removeIdx.add(localDecls.get(ch).idx);
-                    }
-                  }
-                }
-                const hoistedDecls = [
-                  ...[...hoistedBarriers].map((b) => cur[localBarriers.get(b)]),
-                  ...[...hoistedKeptChans].map((ch) => localDecls.get(ch).stmt)
-                ];
-
-                const inserted = [
-                  ...hoistedDecls,
-                  ...extraDecls,
-                  { op: "demux", src: s.src, schema: cloneAst(baseSchema), fields: newDemuxFields },
-                  ...postDemuxStmts
-                ];
-
-                const next = [];
-                for (let k = 0; k < cur.length; k++) {
-                  if (k === i) {
-                    next.push(...inserted);
-                    continue;
-                  }
-                  if (removeIdx.has(k)) continue;
-                  next.push(cur[k]);
-                }
-                cur = next;
-                stats.teeDemuxCollapses += 1;
-                changed = true;
-                break;
-              }
-            }
-          }
-        }
-
-        // 5d2: Partial `tee -> (demux+drain, passthrough)` product reconstruction
-        // (avoids tee+draining untouched product fields like `cdr` in lookahead filters!)
-        if (
-          !changed &&
-          s.dsts.length >= 2 &&
-          (prefixAtomic.has(s.src) || moduleStrictFailure) &&
-          types.get(s.src)?.[0]?.[0] === "closed-product"
-        ) {
-          const demuxSides = [];
-          const passSides = [];
-          for (const d of s.dsts) {
-            if (localDecls.has(d) && consAt.has(d) && cur[consAt.get(d)].op === "demux" && cur[consAt.get(d)].src === d) {
-              demuxSides.push({ d, idx: consAt.get(d), st: cur[consAt.get(d)] });
-            } else {
-              passSides.push(d);
-            }
-          }
-          if (demuxSides.length >= 1 && passSides.length >= 1) {
-            const baseSchema = demuxSides[0].st.schema;
-            const fieldOrder = demuxSides[0].st.fields.map((f) => f.label);
-            const sameShape = demuxSides.every(
-              (c) =>
-                c.st.fields.length === fieldOrder.length &&
-                c.st.fields.every((f, fi) => f.label === fieldOrder[fi])
-            );
-            if (sameShape) {
-              const sideFieldInfo = demuxSides.map((c) => {
-                const byLabel = new Map();
-                for (const f of c.st.fields) {
-                  const fcIdx = consAt.get(f.name);
-                  const fc = fcIdx !== undefined ? cur[fcIdx] : null;
-                  const isDirectDrain = Boolean(localDecls.has(f.name) && fc && fc.op === "drain" && fc.src === f.name);
-                  byLabel.set(f.label, { chan: f.name, isDirectDrain, drainIdx: isDirectDrain ? fcIdx : -1 });
-                }
-                return byLabel;
-              });
-              const hasDrainedField = fieldOrder.some((lbl) =>
-                sideFieldInfo.some((fm) => fm.get(lbl).isDirectDrain)
-              );
-              // Also distribute `tee -> (demux, passthrough)` when all fields are small closed-unions
-              // (e.g. 7-bit `ascii[]`) inspected by a `switch`, exposing top-level `demux` + bit guards to `spec -> switch`!
-              const exposesBitSwitch =
-                !hasDrainedField &&
-                fieldOrder.length >= 2 &&
-                fieldOrder.length <= 8 &&
-                demuxSides.length === 1 &&
-                fieldOrder.every((lbl) => {
-                  const fPl = types.get(sideFieldInfo[0].get(lbl).chan);
-                  const tags = unionTagsOf(fPl);
-                  return Boolean(tags && tags.length <= 4);
-                }) &&
-                cur.some((st) => st.op === "switch" && st.inputs.some((inp) =>
-                  fieldOrder.some((lbl) => sideFieldInfo[0].get(lbl).chan === inp)
-                ));
-              if (hasDrainedField || exposesBitSwitch) {
-                const removeIdx = new Set([i]);
-                for (const c of demuxSides) {
-                  removeIdx.add(localDecls.get(c.d).idx);
-                  removeIdx.add(c.idx);
-                }
-                const hoistedChans = new Set();
-                for (const dp of passSides) {
-                  if (localDecls.has(dp) && localDecls.get(dp).idx > i) {
-                    hoistedChans.add(dp);
-                    removeIdx.add(localDecls.get(dp).idx);
-                  }
-                }
-
-                const extraDecls = [];
-                const newDemuxFields = [];
-                const postStmts = [];
-                const passFieldChans = passSides.map(() => new Map());
-
-                for (const lbl of fieldOrder) {
-                  const sampleChan = sideFieldInfo[0].get(lbl).chan;
-                  const fieldExpr = exprs.get(sampleChan);
-                  const targets = [];
-                  for (const fm of sideFieldInfo) {
-                    const info = fm.get(lbl);
-                    if (info.isDirectDrain) {
-                      removeIdx.add(localDecls.get(info.chan).idx);
-                      removeIdx.add(info.drainIdx);
-                    } else {
-                      targets.push(info.chan);
-                      if (localDecls.has(info.chan) && localDecls.get(info.chan).idx > i) {
-                        hoistedChans.add(info.chan);
-                        removeIdx.add(localDecls.get(info.chan).idx);
-                      }
-                    }
-                  }
-                  for (let p = 0; p < passSides.length; p++) {
-                    const pc = nextFresh("tp");
-                    extraDecls.push({ op: "chan", name: pc, schema: cloneAst(fieldExpr) });
-                    passFieldChans[p].set(lbl, pc);
-                    targets.push(pc);
-                  }
-                  if (targets.length === 1) {
-                    newDemuxFields.push({ label: lbl, name: targets[0] });
-                  } else {
-                    const raw = nextFresh("tf");
-                    extraDecls.push({ op: "chan", name: raw, schema: cloneAst(fieldExpr) });
-                    newDemuxFields.push({ label: lbl, name: raw });
-                    postStmts.push({ op: "tee", src: raw, dsts: targets });
-                  }
-                }
-                for (let p = 0; p < passSides.length; p++) {
-                  postStmts.push({
-                    op: "mux",
-                    fields: fieldOrder.map((lbl) => ({ label: lbl, name: passFieldChans[p].get(lbl) })),
-                    dst: passSides[p],
-                    schema: cloneAst(baseSchema)
-                  });
-                }
-
-                const hoistedDecls = [...hoistedChans].map((ch) => localDecls.get(ch).stmt);
-                const inserted = [
-                  ...hoistedDecls,
-                  ...extraDecls,
-                  { op: "demux", src: s.src, schema: cloneAst(baseSchema), fields: newDemuxFields },
-                  ...postStmts
-                ];
-
-                const next = [];
-                for (let k = 0; k < cur.length; k++) {
-                  if (k === i) {
-                    next.push(...inserted);
-                    continue;
-                  }
-                  if (removeIdx.has(k)) continue;
-                  next.push(cur[k]);
-                }
-                cur = next;
-                stats.teeDemuxCollapses += 1;
-                changed = true;
-                break;
-              }
-            }
-          }
-        }
-      }
-      if (changed) continue;
-
-      // Propagate statically known union tags through `splice` and `tee` in this block
-      const knownTags = new Map(outerKnownTags);
-      if (knownTags.size > 0) {
-        let kChanged = true;
-        while (kChanged) {
-          kChanged = false;
-          for (const s of cur) {
-            if (s.op === "splice" && knownTags.has(s.src) && !knownTags.has(s.dst)) {
-              knownTags.set(s.dst, knownTags.get(s.src));
-              kChanged = true;
-            } else if (s.op === "tee" && knownTags.has(s.src)) {
-              const t = knownTags.get(s.src);
-              for (const d of s.dsts) {
-                if (!knownTags.has(d)) {
-                  knownTags.set(d, t);
-                  kChanged = true;
-                }
-              }
-            }
-          }
-        }
-      }
-
-      // --- Rule 6: Fold nested `switch` whose input tag is already statically known ---
-      if (knownTags.size > 0) {
-        for (let i = 0; i < cur.length; i++) {
-          const s = cur[i];
-          if (s.op !== "switch") continue;
-          let folded = null;
-          for (let j = 0; j < s.inputs.length; j++) {
-            const knownTag = knownTags.get(s.inputs[j]);
-            if (knownTag !== undefined) {
-              const res = foldSwitchColumn(s, j, knownTag);
-              if (res.changed) {
-                folded = res;
-                break;
-              }
-            }
-          }
-          if (folded) {
-            const next = [];
-            for (let k = 0; k < cur.length; k++) {
-              if (k === i) {
-                if (folded.inlinedBody) next.push(...folded.inlinedBody);
-                else next.push(folded.stmt);
-              } else {
-                next.push(cur[k]);
-              }
-            }
-            cur = next;
-            stats.knownSwitchFolds += 1;
-            changed = true;
-            break;
-          }
-        }
-        if (changed) continue;
-
-        // --- Rule 6b: Fold `match /T %src -> %m; wrap |T %m -> %dst` when `%src` tag is statically known `T` ---
-        for (let i = 0; i < cur.length; i++) {
-          const s = cur[i];
-          if (s.op !== "match") continue;
-          if (knownTags.get(s.src) !== s.tag) continue;
-          if (!localDecls.has(s.dst)) continue;
-          const wIdx = consAt.get(s.dst);
-          if (wIdx === undefined || wIdx === i) continue;
-          const w = cur[wIdx];
-          if (!w || w.op !== "wrap" || w.tag !== s.tag) continue;
-          const srcPl = types.get(s.src);
-          const dstPl = types.get(w.dst);
-          if (!srcPl || !dstPl || !schemasEquivalent(srcPl, 0, dstPl, 0)) continue;
-          const declIdx = localDecls.get(s.dst).idx;
-          const placeAt = Math.max(i, wIdx);
-          const next = [];
-          for (let k = 0; k < cur.length; k++) {
-            if (k === placeAt) {
-              next.push({ op: "splice", src: s.src, dst: w.dst });
-              continue;
-            }
-            if (k === i || k === wIdx || k === declIdx) continue;
-            next.push(cur[k]);
-          }
-          cur = next;
-          stats.knownMatchWrapFolds += 1;
-          changed = true;
-          break;
-        }
-        if (changed) continue;
-      }
-
-      // No more top-level rewrites in this block -> exit fixpoint loop!
-      break;
+      const next = rewriteOnce(indexBlock(cur, outer));
+      if (!next) break;
+      cur = next;
     }
 
     // Recurse into `switch` and `spec` child blocks ONCE after outer block settles
-    const types = new Map(outerTypes);
-    const exprs = new Map(outerExprs);
-    const totalHere = new Set(outerTotal);
-    const knownHere = new Map(outerKnownTags);
-    if (knownHere.size > 0) {
-      let kChanged = true;
-      while (kChanged) {
-        kChanged = false;
-        for (const s of cur) {
-          if (s.op === "splice" && knownHere.has(s.src) && !knownHere.has(s.dst)) {
-            knownHere.set(s.dst, knownHere.get(s.src));
-            kChanged = true;
-          } else if (s.op === "tee" && knownHere.has(s.src)) {
-            const t = knownHere.get(s.src);
-            for (const d of s.dsts) {
-              if (!knownHere.has(d)) {
-                knownHere.set(d, t);
-                kChanged = true;
-              }
-            }
-          }
-        }
-      }
-    }
+    const exprs = withChans(outer.exprs, cur);
+    const knownTags = propagateKnownTags(cur, outer.knownTags);
+    const total = new Set(outer.total);
     for (const s of cur) {
-      if (s.op === "chan") {
-        types.set(s.name, resolvePlist(s.schema));
-        exprs.set(s.name, s.schema);
-      } else if (s.op === "const_unit") {
-        totalHere.add(s.dst);
-      } else if ((s.op === "splice" || s.op === "wrap") && totalHere.has(s.src)) {
-        totalHere.add(s.dst);
-      } else if (s.op === "tee" && totalHere.has(s.src)) {
-        for (const d of s.dsts) totalHere.add(d);
-      } else if (s.op === "demux" && totalHere.has(s.src)) {
-        for (const f of s.fields) totalHere.add(f.name);
-      } else if (s.op === "mux" && s.fields.every((f) => totalHere.has(f.name))) {
-        totalHere.add(s.dst);
-      } else if (s.op === "spawn" && totalProcs.has(s.target) && s.inputs.every((v) => totalHere.has(v))) {
-        for (const o of s.outputs) totalHere.add(o);
-      } else if (s.op === "match" && totalHere.has(s.src) && knownHere.get(s.src) === s.tag) {
-        totalHere.add(s.dst);
-      }
+      if (s.op !== "exec" && keepsTotal(s, total, knownTags)) forEachWrite(s, (d) => total.add(d));
     }
 
     return cur.map((s) => {
       if (s.op === "switch") {
-        const first = s.arms.length > 0 ? s.arms[0].body : (s.defaultBody || []);
-        const { cons: swCons, prod: swProd } = collectSwitchOuterIO(first, types);
-        const newArms = s.arms.map((arm) => {
-          const armKnown = new Map(knownHere);
-          for (let j = 0; j < arm.patterns.length; j++) {
-            if (arm.patterns[j].kind === "tag") armKnown.set(s.inputs[j], arm.patterns[j].tag);
-          }
-          return { ...arm, body: deforestBlock(arm.body, types, exprs, swCons, swProd, totalHere, armKnown) };
+        const arms = s.arms.map((arm) => {
+          const armTags = new Map(knownTags);
+          arm.patterns.forEach((p, j) => {
+            if (p.kind === "tag") armTags.set(s.inputs[j], p.tag);
+          });
+          return { ...arm, body: deforestBlock(arm.body, { exprs, total, knownTags: armTags }) };
         });
-        const newDef = s.defaultBody
-          ? deforestBlock(s.defaultBody, types, exprs, swCons, swProd, totalHere, knownHere)
-          : null;
-        return { ...s, arms: newArms, defaultBody: newDef };
+        const defaultBody = s.defaultBody ? deforestBlock(s.defaultBody, { exprs, total, knownTags }) : null;
+        return { ...s, arms, defaultBody };
       }
-      if (s.op === "spec") {
-        const specTypes = new Map();
-        const specExprs = new Map();
-        const specTotal = new Set();
-        const specKnown = new Map();
-        for (const v of [...s.inputs, ...s.outputs]) {
-          specTypes.set(v, types.get(v));
-          specExprs.set(v, exprs.get(v));
-        }
-        for (const v of s.inputs) {
-          if (totalHere.has(v)) specTotal.add(v);
-          if (knownHere.has(v)) specKnown.set(v, knownHere.get(v));
-        }
-        return {
-          ...s,
-          branches: s.branches.map((br) => ({
-            ...br,
-            body: deforestBlock(br.body, specTypes, specExprs, new Set(s.inputs), new Set(s.outputs), specTotal, specKnown)
-          }))
-        };
-      }
-      return s;
+      const ports = s.op === "spec" && {
+        exprs: pick(exprs, [...s.inputs, ...s.outputs]),
+        total: new Set(s.inputs.filter((v) => total.has(v))),
+        knownTags: pick(knownTags, s.inputs)
+      };
+      return mapChildBodies(s, (body) => deforestBlock(body, ports));
     });
   }
 
-  function foldSwitchColumn(sw, col, tag) {
-    const newArms = [];
-    let anyModified = false;
-    for (const arm of sw.arms) {
-      const p = arm.patterns[col];
-      if (p.kind === "tag") {
-        anyModified = true;
-        if (p.tag !== tag) continue; // unreachable arm
-        const pats = arm.patterns.map((x, j) => (j === col ? { kind: "wild" } : x));
-        newArms.push({ ...arm, patterns: pats });
-      } else {
-        newArms.push(arm);
-      }
-    }
-    if (!anyModified) return { changed: false };
+  const procs = (mod.procs || []).map((proc) => {
+    if (targetProcNames && !targetProcNames.has(proc.name)) return proc;
+    const total = new Set(proc.inputs.map((p) => p.name));
+    const body = deforestBlock(cloneAst(proc.body), { exprs: portExprs(proc), total, knownTags: new Map() });
+    return { ...proc, body };
+  });
 
-    // If the first surviving arm has ALL wildcards, inline it directly!
-    if (newArms.length > 0 && newArms[0].patterns.every((p) => p.kind === "wild")) {
-      return { changed: true, inlinedBody: newArms[0].body };
-    }
-    if (newArms.length === 0 && sw.defaultBody) {
-      return { changed: true, inlinedBody: sw.defaultBody };
-    }
-    if (newArms.length === 0) {
-      // Never emit a 0-arm switch without defaultBody (would lose SPSC IO signature)
-      return { changed: false };
-    }
-
-    // Drop column `col` if no remaining arm tests it (and there is at least 1 other column)
-    if (sw.inputs.length > 1 && newArms.every((a) => a.patterns[col].kind === "wild")) {
-      return {
-        changed: true,
-        stmt: {
-          ...sw,
-          inputs: sw.inputs.filter((_, j) => j !== col),
-          arms: newArms.map((a) => ({ ...a, patterns: a.patterns.filter((_, j) => j !== col) }))
-        }
-      };
-    }
-
-    return { changed: true, stmt: { ...sw, arms: newArms } };
-  }
-
-  return { module: { ...mod, procs }, stats };
+  return { ...mod, procs };
 }
 
 // ---------------------------------------------------------------------------
@@ -2580,52 +2052,11 @@ function compileSpecsToSwitches(
         out.push(cloneAst(s));
         continue;
       }
-      if (s.op === "switch") {
-        const col = s.inputs.findIndex((inp) => aliases.has(inp));
-        if (col !== -1) {
-          const matchingArms = [];
-          let anyTagTested = false;
-          for (const arm of s.arms) {
-            const p = arm.patterns[col];
-            if (p.kind === "tag") {
-              anyTagTested = true;
-              if (p.tag !== tag) continue;
-              matchingArms.push({
-                ...arm,
-                patterns: arm.patterns.map((x, j) => (j === col ? { kind: "wild" } : x))
-              });
-            } else {
-              matchingArms.push(arm);
-            }
-          }
-          if (anyTagTested) {
-            if (matchingArms.length > 0 && matchingArms[0].patterns.every((p) => p.kind === "wild")) {
-              out.push(...freshenBodyLocals(matchingArms[0].body));
-              continue;
-            }
-            if (matchingArms.length === 0 && s.defaultBody) {
-              out.push(...freshenBodyLocals(s.defaultBody));
-              continue;
-            }
-            if (matchingArms.length > 0) {
-              if (s.inputs.length > 1 && matchingArms.every((a) => a.patterns[col].kind === "wild")) {
-                out.push({
-                  ...s,
-                  inputs: s.inputs.filter((_, j) => j !== col),
-                  arms: matchingArms.map((a) => ({
-                    ...a,
-                    patterns: a.patterns.filter((_, j) => j !== col),
-                    body: freshenBodyLocals(a.body)
-                  })),
-                  defaultBody: s.defaultBody ? freshenBodyLocals(s.defaultBody) : null
-                });
-                continue;
-              }
-              out.push(mapChildBodies({ ...s, arms: matchingArms }, freshenBodyLocals));
-              continue;
-            }
-          }
-        }
+      const col = s.op === "switch" ? s.inputs.findIndex((inp) => aliases.has(inp)) : -1;
+      const folded = col >= 0 && foldSwitchColumn(s, col, tag, freshenBodyLocals);
+      if (folded) {
+        out.push(...folded);
+        continue;
       }
       out.push(cloneAst(s));
     }
@@ -4223,24 +3654,11 @@ export function simplifyProcs(
   const resolvePlist = makeSchemaResolver(cur);
 
   let inlinedCalls = 0;
-  let deforestStats = {
-    splicesEliminated: 0,
-    muxDemuxEliminated: 0,
-    wrapFolds: 0,
-    trivialDrainsEliminated: 0,
-    teeMatchFactors: 0,
-    teeDemuxCollapses: 0,
-    knownSwitchFolds: 0,
-    knownMatchWrapFolds: 0
-  };
+  const deforestStats = newDeforestStats();
   let specsConverted = 0;
   let loopsExtracted = 0;
   let strictAccumulatorsForced = 0;
   let deadProcsRemoved = 0;
-
-  const mergeDeforest = (s) => {
-    for (const k of Object.keys(deforestStats)) deforestStats[k] += s[k] || 0;
-  };
 
   const inlineSeqBox = { seq: 0 };
   if (inline) {
@@ -4260,9 +3678,7 @@ export function simplifyProcs(
   const freshBox = { seq: 0 };
 
   if (deforest) {
-    const d1 = deforestModule(cur, resolvePlist, totalProcs, freshBox);
-    cur = d1.module;
-    mergeDeforest(d1.stats);
+    cur = deforestModule(cur, resolvePlist, totalProcs, freshBox, deforestStats);
   }
 
   if (specToSwitch) {
@@ -4274,9 +3690,7 @@ export function simplifyProcs(
     // Second deforestation pass to fold newly exposed `switch` arms & known tags!
     if (deforest && sw.converted > 0) {
       totalProcs = computeTotalProcs(cur, resolvePlist);
-      const d2 = deforestModule(cur, resolvePlist, totalProcs, freshBox);
-      cur = d2.module;
-      mergeDeforest(d2.stats);
+      cur = deforestModule(cur, resolvePlist, totalProcs, freshBox, deforestStats);
     }
 
     // Rounds 2-3: if any `spec`s remain, inline newly spec-free non-cyclic helpers inside
@@ -4299,9 +3713,7 @@ export function simplifyProcs(
       inlinedCalls += r2.inlinedCalls;
       if (deforest) {
         totalProcs = computeTotalProcs(cur, resolvePlist);
-        const d3 = deforestModule(cur, resolvePlist, totalProcs, freshBox);
-        cur = d3.module;
-        mergeDeforest(d3.stats);
+        cur = deforestModule(cur, resolvePlist, totalProcs, freshBox, deforestStats);
       }
       totalProcs = computeTotalProcs(cur, resolvePlist);
       const sw2 = compileSpecsToSwitches(cur, resolvePlist, totalProcs, freshBox);
@@ -4309,9 +3721,7 @@ export function simplifyProcs(
       specsConverted += sw2.converted;
       if (deforest && sw2.converted > 0) {
         totalProcs = computeTotalProcs(cur, resolvePlist);
-        const d4 = deforestModule(cur, resolvePlist, totalProcs, freshBox);
-        cur = d4.module;
-        mergeDeforest(d4.stats);
+        cur = deforestModule(cur, resolvePlist, totalProcs, freshBox, deforestStats);
       }
     }
   }
@@ -4376,9 +3786,8 @@ export function inlinePostFusionWrappers(
   let deadProcsRemoved = 0;
   if (r.inlinedCalls > 0) {
     const totalProcs = computeTotalProcs(cur, resolvePlist);
-    const d = deforestModule(cur, resolvePlist, totalProcs, freshBox);
-    cur = d.module;
-    deforestStats = d.stats;
+    deforestStats = newDeforestStats();
+    cur = deforestModule(cur, resolvePlist, totalProcs, freshBox, deforestStats);
     const dc = eliminateDeadProcs(cur);
     cur = dc.module;
     deadProcsRemoved = dc.removed;
@@ -4492,19 +3901,7 @@ export function unfoldShortBitRecProcs(
   let unfoldRounds = 0;
   let unfoldedCalls = 0;
   const unfolded = [];
-  const deforestStats = {
-    splicesEliminated: 0,
-    muxDemuxEliminated: 0,
-    wrapFolds: 0,
-    trivialDrainsEliminated: 0,
-    teeMatchFactors: 0,
-    teeDemuxCollapses: 0,
-    knownSwitchFolds: 0,
-    knownMatchWrapFolds: 0
-  };
-  const mergeDeforest = (s) => {
-    for (const k of Object.keys(deforestStats)) deforestStats[k] += s[k] || 0;
-  };
+  const deforestStats = newDeforestStats();
 
   const isUnfoldable = (s, target) => s.op === "spawn" && s.target === target && !s.after && !s.token;
 
@@ -4541,9 +3938,7 @@ export function unfoldShortBitRecProcs(
       cur.procs[pIdx] = curProc;
 
       // Immediately deforest this proc so exposed mux->demux / known-tag switches collapse
-      const d = deforestModule(cur, resolvePlist, totalProcs, freshBox, targetSet);
-      cur = d.module;
-      mergeDeforest(d.stats);
+      cur = deforestModule(cur, resolvePlist, totalProcs, freshBox, deforestStats, targetSet);
       curProc = cur.procs[pIdx];
 
       roundsDone += 1;
