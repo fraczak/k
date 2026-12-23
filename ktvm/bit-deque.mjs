@@ -19,6 +19,31 @@ const MASKS = new Uint32Array(32);
 for (let i = 1; i <= 30; i++) MASKS[i] = ((1 << i) - 1) >>> 0;
 MASKS[31] = 0x7fffffff;
 
+/** The `width` bits (1..30) at bit `pos` of the ring buffer `words`. */
+function readBits(words, wordMask, pos, width) {
+  const wi = pos >>> 5;
+  const bo = pos & 31;
+  if (bo + width <= 32) return (words[wi] >>> (32 - bo - width)) & MASKS[width];
+  const lo = bo + width - 32;
+  return (((words[wi] & MASKS[32 - bo]) << lo) | (words[(wi + 1) & wordMask] >>> (32 - lo))) >>> 0;
+}
+
+/** Overwrite the `width` bits (1..30) at bit `pos` of the ring buffer `words` with `val`. */
+function writeBits(words, wordMask, pos, val, width) {
+  const v = (val >>> 0) & MASKS[width];
+  const wi = pos >>> 5;
+  const bo = pos & 31;
+  if (bo + width <= 32) {
+    const shift = 32 - bo - width;
+    words[wi] = (words[wi] & ~(MASKS[width] << shift)) | (v << shift);
+    return;
+  }
+  const lo = bo + width - 32;
+  const w1 = (wi + 1) & wordMask;
+  words[wi] = (words[wi] & ~MASKS[32 - bo]) | (v >>> lo);
+  words[w1] = (words[w1] & ~(MASKS[lo] << (32 - lo))) | (v << (32 - lo));
+}
+
 export const CHAN_STATUS = Object.freeze({
   OPEN: "OPEN",
   CLOSED: "CLOSED",
@@ -153,48 +178,14 @@ export class BitDeque {
   _grow(minNeededBits) {
     let newWordsLen = this.words.length << 1;
     while ((newWordsLen << 5) < minNeededBits) newWordsLen <<= 1;
-    const oldWords = this.words;
-    const oldWordMask = this.wordMask;
-    const oldBitMask = this.bitMask;
-    const oldHead = this.headBit;
-    const oldLen = this.lenBits;
-    const oldBytes = oldWords.byteLength;
-
     const newWords = new Uint32Array(newWordsLen);
     if (this.quota) {
-      this.quota.addBufferBytes(newWords.byteLength - oldBytes);
+      this.quota.addBufferBytes(newWords.byteLength - this.words.byteLength);
     }
-
-    let rem = oldLen;
-    let srcPos = oldHead;
-    let dstPos = 0;
-    while (rem > 0) {
-      const chunk = rem > 30 ? 30 : rem;
-      const wi = srcPos >>> 5;
-      const bo = srcPos & 31;
-      let val;
-      if (bo + chunk <= 32) {
-        val = (oldWords[wi] >>> (32 - bo - chunk)) & MASKS[chunk];
-      } else {
-        const lo = bo + chunk - 32;
-        const hiBits = 32 - bo;
-        const w1 = (wi + 1) & oldWordMask;
-        val = (((oldWords[wi] & MASKS[hiBits]) << lo) | (oldWords[w1] >>> (32 - lo))) >>> 0;
-      }
-      const dwi = dstPos >>> 5;
-      const dbo = dstPos & 31;
-      if (dbo + chunk <= 32) {
-        newWords[dwi] |= (val << (32 - dbo - chunk)) >>> 0;
-      } else {
-        const lo = dbo + chunk - 32;
-        newWords[dwi] |= (val >>> lo) >>> 0;
-        newWords[dwi + 1] |= (val << (32 - lo)) >>> 0;
-      }
-      srcPos = (srcPos + chunk) & oldBitMask;
-      dstPos += chunk;
-      rem -= chunk;
+    for (let pos = 0; pos < this.lenBits; pos += 30) {
+      const width = Math.min(this.lenBits - pos, 30);
+      writeBits(newWords, newWordsLen - 1, pos, this._peekSmallAt(pos, width), width);
     }
-
     this.words = newWords;
     this.wordMask = newWordsLen - 1;
     this.capBits = newWordsLen << 5;
@@ -207,24 +198,7 @@ export class BitDeque {
     if (this.lenBits + width > this.capBits) {
       this._grow(this.lenBits + width);
     }
-    const v = (val >>> 0) & MASKS[width];
-    const tailPos = (this.headBit + this.lenBits) & this.bitMask;
-    const wi = tailPos >>> 5;
-    const bo = tailPos & 31;
-    if (bo + width <= 32) {
-      const shift = 32 - bo - width;
-      const clearMask = ~((MASKS[width] << shift) >>> 0);
-      this.words[wi] = ((this.words[wi] & clearMask) | ((v << shift) >>> 0)) >>> 0;
-    } else {
-      const lo = bo + width - 32;
-      const hiBits = 32 - bo;
-      const w1 = (wi + 1) & this.wordMask;
-      const hiMask = ~MASKS[hiBits];
-      this.words[wi] = ((this.words[wi] & hiMask) | (v >>> lo)) >>> 0;
-      const loShift = 32 - lo;
-      const loMask = ~((MASKS[lo] << loShift) >>> 0);
-      this.words[w1] = ((this.words[w1] & loMask) | ((v << loShift) >>> 0)) >>> 0;
-    }
+    writeBits(this.words, this.wordMask, (this.headBit + this.lenBits) & this.bitMask, val, width);
     this.lenBits += width;
   }
 
@@ -245,25 +219,8 @@ export class BitDeque {
     if (this.lenBits + width > this.capBits) {
       this._grow(this.lenBits + width);
     }
-    const v = (val >>> 0) & MASKS[width];
-    const newHead = (this.headBit - width) & this.bitMask;
-    const wi = newHead >>> 5;
-    const bo = newHead & 31;
-    if (bo + width <= 32) {
-      const shift = 32 - bo - width;
-      const clearMask = ~((MASKS[width] << shift) >>> 0);
-      this.words[wi] = ((this.words[wi] & clearMask) | ((v << shift) >>> 0)) >>> 0;
-    } else {
-      const lo = bo + width - 32;
-      const hiBits = 32 - bo;
-      const w1 = (wi + 1) & this.wordMask;
-      const hiMask = ~MASKS[hiBits];
-      this.words[wi] = ((this.words[wi] & hiMask) | (v >>> lo)) >>> 0;
-      const loShift = 32 - lo;
-      const loMask = ~((MASKS[lo] << loShift) >>> 0);
-      this.words[w1] = ((this.words[w1] & loMask) | ((v << loShift) >>> 0)) >>> 0;
-    }
-    this.headBit = newHead;
+    this.headBit = (this.headBit - width) & this.bitMask;
+    writeBits(this.words, this.wordMask, this.headBit, val, width);
     this.lenBits += width;
   }
 
@@ -282,16 +239,7 @@ export class BitDeque {
 
   _peekSmallAt(bitOffset, width) {
     if (width <= 0) return 0;
-    const pos = (this.headBit + bitOffset) & this.bitMask;
-    const wi = pos >>> 5;
-    const bo = pos & 31;
-    if (bo + width <= 32) {
-      return (this.words[wi] >>> (32 - bo - width)) & MASKS[width];
-    }
-    const lo = bo + width - 32;
-    const hiBits = 32 - bo;
-    const w1 = (wi + 1) & this.wordMask;
-    return (((this.words[wi] & MASKS[hiBits]) << lo) | (this.words[w1] >>> (32 - lo))) >>> 0;
+    return readBits(this.words, this.wordMask, (this.headBit + bitOffset) & this.bitMask, width);
   }
 
   /** Non-destructively read `width` bits (0..32) starting at `bitOffset` from front. */
@@ -330,13 +278,9 @@ export class BitDeque {
       this._grow(this.lenBits + total);
     }
     // Walk backwards from end of `src` in 30-bit chunks, unshifting onto front of `this`.
-    let rem = total;
-    while (rem > 0) {
-      const chunk = rem > 30 ? 30 : rem;
-      const offset = rem - chunk;
-      const bits = src._peekSmallAt(offset, chunk);
-      this._unshiftSmall(bits, chunk);
-      rem -= chunk;
+    for (let end = total; end > 0; end -= 30) {
+      const start = Math.max(end - 30, 0);
+      this._unshiftSmall(src._peekSmallAt(start, end - start), end - start);
     }
     src.headBit = 0;
     src.lenBits = 0;
@@ -350,14 +294,11 @@ export class BitDeque {
     if (this.lenBits + total > this.capBits) {
       this._grow(this.lenBits + total);
     }
-    let moved = 0;
     while (src.lenBits > 0) {
-      const chunk = src.lenBits > 30 ? 30 : src.lenBits;
-      const bits = src.shiftBits(chunk);
-      this._pushSmall(bits, chunk);
-      moved += chunk;
+      const chunk = Math.min(src.lenBits, 30);
+      this._pushSmall(src.shiftBits(chunk), chunk);
     }
-    return moved;
+    return total;
   }
 
   /** Steal the backing buffer of `src` in O(1) (`0` bits copied), emptying `src`. */
