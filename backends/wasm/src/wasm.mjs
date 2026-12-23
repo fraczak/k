@@ -25,13 +25,13 @@ import { compileTypes } from "@fraczak/k/compiler.mjs";
 import codes from "@fraczak/k/codes.mjs";
 import { cloneSubpattern, withPattern } from "@fraczak/k/Value.mjs";
 import { lowerToWasm, getTagEntries, resetTagIds } from "./kvm2wasm.mjs";
+import { assembleWat } from "./assemble.mjs";
 import { appendCustomSection } from "./custom-section.mjs";
 import { compilePolymorphicKVM } from "../../polymorphic-kvm.mjs";
 import { linkPolymorphicWasm, readPolymorphicWasmPlan } from "./polymorphic.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const runtimeWat = fs.readFileSync(path.join(__dirname, "../runtime.wat"), "utf8");
-let wabtPromise;
 
 const METADATA_SECTION = "k.metadata";
 const ARTIFACT_FORMAT = "k-wasm";
@@ -63,31 +63,8 @@ function checkWasmOom(exports) {
 
 const cleanName = (name) => "rel_" + name.replace(/[^a-zA-Z0-9_]/g, "_");
 
-async function getWabt() {
-  if (!wabtPromise) {
-    wabtPromise = import("wabt").then(({ default: wabtFactory }) => wabtFactory());
-  }
-  return wabtPromise;
-}
-
 async function compileWat(watText) {
-  const wabtInstance = await getWabt();
-  const watModule = wabtInstance.parseWat("k_wasm.wat", watText, {
-    mutable_globals: true,
-    sat_float_to_int: true,
-    sign_extension: true,
-    multi_value: true,
-    bulk_memory: true,
-    reference_types: true
-  });
-  watModule.resolveNames();
-  watModule.validate();
-  return Buffer.from(watModule.toBinary({
-    log: false,
-    canonicalize_lebs: true,
-    relocatable: false,
-    write_debug_names: true
-  }).buffer);
+  return Buffer.from(await assembleWat("k_wasm.wat", watText, { debugNames: true }));
 }
 
 function scanCalls(insts, compiled, queue) {

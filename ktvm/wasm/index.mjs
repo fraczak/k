@@ -6,6 +6,7 @@
  */
 
 import { compileKTVMToWat, encodeHeaderBitsForPlist } from "./lower-wasm.mjs";
+import { assembleWat } from "../../backends/wasm/src/assemble.mjs";
 import { appendCustomSection } from "../../backends/wasm/src/custom-section.mjs";
 import { linkPolymorphicWasm, readPolymorphicWasmPlan } from "../../backends/wasm/src/polymorphic.mjs";
 import { adaptPolymorphicInput, restorePolymorphicOutput } from "../../codecs/runtime/polymorphic-wire.mjs";
@@ -14,67 +15,20 @@ import { validateModule } from "../validator.mjs";
 import { specializeKTVM } from "../specialize.mjs";
 import { optimizeKTVM } from "../optimize/index.mjs";
 import { compileKIRToKTVM } from "../lower-kir.mjs";
-import {
-  KTVMQuotaError,
-  KTVMSchemaError
-} from "../ast.mjs";
+import { KTVMQuotaError, KTVMSchemaError } from "../ast.mjs";
 import { fixedSchemaBitWidth, isClosedPlist, schemasEquivalent } from "../schema.mjs";
-import {
-  decodeDequeToValue,
-  dequeToPaddedBytes,
-  splitEnvelopedWire,
-  splitWireHeaderOnly
-} from "../wire.mjs";
+import { dequeToPaddedBytes, splitEnvelopedWire, splitWireHeaderOnly } from "../wire.mjs";
 import { decodeWire } from "../../codecs/runtime/prefix-codec.mjs";
 
 export { compileKTVMToWat } from "./lower-wasm.mjs";
 
 export const KTVM_WASM_METADATA_SECTION = "ktvm.metadata";
 
-let wabtPromise = null;
-
-async function getWabt() {
-  if (!wabtPromise) {
-    wabtPromise = import("wabt").then(({ default: wabtFactory }) => wabtFactory());
-  }
-  return wabtPromise;
-}
-
 /**
  * Compile WAT text to a validated WebAssembly binary (`Uint8Array`).
  */
 export async function assembleWatToWasm(watText, { filename = "ktvm.wat" } = {}) {
-  const wabt = await getWabt();
-  let mod = null;
-  try {
-    mod = wabt.parseWat(filename, watText, {
-      mutable_globals: true,
-      sat_float_to_int: true,
-      sign_extension: true,
-      multi_value: true,
-      bulk_memory: true,
-      reference_types: true
-    });
-    mod.resolveNames();
-    mod.validate();
-    const bin = mod.toBinary({
-      log: false,
-      canonicalize_lebs: true,
-      relocatable: false,
-      write_debug_names: false
-    });
-    return new Uint8Array(bin.buffer.slice(0));
-  } catch (err) {
-    // Reset shared wabt instance if Wasm trap corrupted its internal C stack/heap
-    if (err instanceof WebAssembly.RuntimeError) {
-      wabtPromise = null;
-    }
-    throw err;
-  } finally {
-    if (mod) {
-      try { mod.destroy(); } catch {}
-    }
-  }
+  return assembleWat(filename, watText);
 }
 
 /**
@@ -144,31 +98,23 @@ export async function instantiateKTVMWasm(input, { quota = null } = {}) {
   if (plan) checkCarrierInterface(plan, artifact.inPlist, artifact.outPlist);
   const instance = await WebAssembly.instantiate(module);
   const exports = instance.exports;
-  const {
-    memory,
-    ktvm_run_wire,
-    ktvm_set_quotas,
-    ktvm_reserve_io,
-    ktvm_get_io_base,
-    ktvm_get_steps,
-    ktvm_get_peak_nodes,
-    ktvm_get_peak_bytes,
-    ktvm_get_table_lookups,
-    ktvm_get_splices,
-    ktvm_get_mux_demux_fusions,
-    ktvm_get_spec_rollbacks,
-    ktvm_get_spec_upstream_aborts,
-    ktvm_get_spec_tail_splices,
-    ktvm_get_after_settlements
-  } = exports;
+  const { memory } = exports;
 
-  const defaultMaxSteps = quota?.maxSteps ?? 50_000_000;
-  const defaultMaxNodes = quota?.maxNodes ?? 200_000;
-  const defaultMaxBytes = quota?.maxBitDequeBytes ?? 64 * 1024 * 1024;
-  ktvm_set_quotas(defaultMaxSteps, defaultMaxNodes, defaultMaxBytes);
+  const limitsOf = (limits, defaults) => ({
+    maxSteps: limits?.maxSteps ?? defaults.maxSteps,
+    maxNodes: limits?.maxNodes ?? defaults.maxNodes,
+    maxBitDequeBytes: limits?.maxBitDequeBytes ?? defaults.maxBitDequeBytes
+  });
+  const setQuotas = (limits) => exports.ktvm_set_quotas(limits.maxSteps, limits.maxNodes, limits.maxBitDequeBytes);
+  const defaultLimits = limitsOf(quota, {
+    maxSteps: 50_000_000,
+    maxNodes: 200_000,
+    maxBitDequeBytes: 64 * 1024 * 1024
+  });
+  setQuotas(defaultLimits);
 
   let reservedIoBytes = 1048576; // default 1 MiB
-  const ioBase = ktvm_get_io_base();
+  const ioBase = exports.ktvm_get_io_base();
   const verifiedHeaders = [artifact.inHeader];
   const inFixedBits = fixedSchemaBitWidth(artifact.inPlist, 0);
   let cachedMemU8 = new Uint8Array(memory.buffer);
@@ -190,24 +136,24 @@ export async function instantiateKTVMWasm(input, { quota = null } = {}) {
 
   function readTelemetry() {
     return {
-      steps: ktvm_get_steps(),
-      peakActiveNodes: ktvm_get_peak_nodes(),
-      peakBitDequeBytes: ktvm_get_peak_bytes(),
-      tableLookups: ktvm_get_table_lookups(),
-      splices: ktvm_get_splices(),
-      muxDemuxFusions: ktvm_get_mux_demux_fusions(),
-      specRollbacks: ktvm_get_spec_rollbacks(),
-      specUpstreamAborts: ktvm_get_spec_upstream_aborts(),
-      specTailSplices: ktvm_get_spec_tail_splices(),
-      afterSettlements: ktvm_get_after_settlements()
+      steps: exports.ktvm_get_steps(),
+      peakActiveNodes: exports.ktvm_get_peak_nodes(),
+      peakBitDequeBytes: exports.ktvm_get_peak_bytes(),
+      tableLookups: exports.ktvm_get_table_lookups(),
+      splices: exports.ktvm_get_splices(),
+      muxDemuxFusions: exports.ktvm_get_mux_demux_fusions(),
+      specRollbacks: exports.ktvm_get_spec_rollbacks(),
+      specUpstreamAborts: exports.ktvm_get_spec_upstream_aborts(),
+      specTailSplices: exports.ktvm_get_spec_tail_splices(),
+      afterSettlements: exports.ktvm_get_after_settlements()
     };
   }
 
   function handleErrorCode(code, limits) {
     if (code === -1) return { status: "FAILED", wire: null, value: null, telemetry: readTelemetry() };
-    if (code === -2) throw new KTVMQuotaError("maxSteps", limits.maxSteps, ktvm_get_steps());
-    if (code === -3) throw new KTVMQuotaError("maxNodes", limits.maxNodes, ktvm_get_peak_nodes());
-    if (code === -4) throw new KTVMQuotaError("maxBitDequeBytes", limits.maxBytes, ktvm_get_peak_bytes());
+    if (code === -2) throw new KTVMQuotaError("maxSteps", limits.maxSteps, exports.ktvm_get_steps());
+    if (code === -3) throw new KTVMQuotaError("maxNodes", limits.maxNodes, exports.ktvm_get_peak_nodes());
+    if (code === -4) throw new KTVMQuotaError("maxBitDequeBytes", limits.maxBitDequeBytes, exports.ktvm_get_peak_bytes());
     if (code === -6) throw new Error("Malformed k-wire envelope payload (truncated, invalid ordinal, or nonzero padding)");
     if (code === -7) throw new Error("kTVM Wasm invariant violation: deadlock on unproduced channel");
     if (code === -8) throw new RangeError("kTVM Wasm out of linear memory (arena exhausted)");
@@ -220,34 +166,16 @@ export async function instantiateKTVMWasm(input, { quota = null } = {}) {
    * Fallback path: structurally equivalent reordered header -> splitEnvelopedWire!
    */
   function executeCarrier(wireBuffer, { decodeValue = false, quota: runQuota = null, trusted = false } = {}) {
-    const activeLimits = {
-      maxSteps: runQuota?.maxSteps ?? defaultMaxSteps,
-      maxNodes: runQuota?.maxNodes ?? defaultMaxNodes,
-      maxBytes: runQuota?.maxBitDequeBytes ?? defaultMaxBytes
-    };
-    if (runQuota) {
-      ktvm_set_quotas(activeLimits.maxSteps, activeLimits.maxNodes, activeLimits.maxBytes);
-    }
+    const activeLimits = limitsOf(runQuota, defaultLimits);
+    if (runQuota) setQuotas(activeLimits);
 
     const wireBytes = wireBuffer instanceof Uint8Array ? wireBuffer : new Uint8Array(wireBuffer);
     let inBytes = wireBytes;
-    let inBitOff = 0;
-    let inBitLen = 0;
-    let validatePad = 1;
+    let inBitOff = matchVerifiedHeader(wireBytes);
+    let inBitLen;
+    let validatePad;
 
-    const matchedBitLen = matchVerifiedHeader(wireBytes);
-    if (matchedBitLen >= 0) {
-      inBitOff = matchedBitLen;
-      const availBits = wireBytes.length * 8 - inBitOff;
-      if (trusted && inFixedBits >= 0) {
-        if (availBits < inFixedBits) return handleErrorCode(-6, activeLimits);
-        inBitLen = inFixedBits;
-        validatePad = 0;
-      } else {
-        inBitLen = availBits;
-        validatePad = trusted ? 2 : 1;
-      }
-    } else {
+    if (inBitOff < 0) {
       // Decode ONLY the pattern header prefix; if equivalent & canonical, cache it and stream
       // payload bits directly into Wasm (zero JS payload DPDA!).
       const { plist, headerBitLen, canonicalOrder } = splitWireHeaderOnly(wireBytes);
@@ -255,26 +183,25 @@ export async function instantiateKTVMWasm(input, { quota = null } = {}) {
         throw new KTVMSchemaError("Incoming k-wire schema does not match compiled kTVM Wasm input schema");
       }
       if (canonicalOrder) {
-        const hdrByteLen = (headerBitLen + 7) >> 3;
         if (verifiedHeaders.length < 16) {
-          verifiedHeaders.push({ bytes: wireBytes.slice(0, hdrByteLen), bitLen: headerBitLen });
+          verifiedHeaders.push({ bytes: wireBytes.slice(0, (headerBitLen + 7) >> 3), bitLen: headerBitLen });
         }
         inBitOff = headerBitLen;
-        const availBits = wireBytes.length * 8 - inBitOff;
-        if (trusted && inFixedBits >= 0) {
-          if (availBits < inFixedBits) return handleErrorCode(-6, activeLimits);
-          inBitLen = inFixedBits;
-          validatePad = 0;
-        } else {
-          inBitLen = availBits;
-          validatePad = trusted ? 2 : 1;
-        }
-      } else {
-        const { payloadDeque } = splitEnvelopedWire(wireBytes, { trusted });
-        inBitLen = payloadDeque.length;
-        inBytes = dequeToPaddedBytes(payloadDeque);
-        payloadDeque.release();
-        inBitOff = 0;
+      }
+    }
+    if (inBitOff < 0) {
+      const { payloadDeque } = splitEnvelopedWire(wireBytes, { trusted });
+      inBitLen = payloadDeque.length;
+      inBytes = dequeToPaddedBytes(payloadDeque);
+      payloadDeque.release();
+      inBitOff = 0;
+      validatePad = 0;
+    } else {
+      inBitLen = wireBytes.length * 8 - inBitOff;
+      validatePad = trusted ? 2 : 1;
+      if (trusted && inFixedBits >= 0) {
+        if (inBitLen < inFixedBits) return handleErrorCode(-6, activeLimits);
+        inBitLen = inFixedBits;
         validatePad = 0;
       }
     }
@@ -285,8 +212,7 @@ export async function instantiateKTVMWasm(input, { quota = null } = {}) {
       const inAligned = (inBytes.length + 15) & ~15;
       const needed = inAligned + outCap;
       if (needed > reservedIoBytes) {
-        const resBase = ktvm_reserve_io(needed);
-        if (!resBase) throw new RangeError(`kTVM Wasm failed to reserve ${needed} bytes for I/O buffer`);
+        if (!exports.ktvm_reserve_io(needed)) throw new RangeError(`kTVM Wasm failed to reserve ${needed} bytes for I/O buffer`);
         reservedIoBytes = needed;
       }
 
@@ -294,7 +220,7 @@ export async function instantiateKTVMWasm(input, { quota = null } = {}) {
       memU8.set(inBytes, ioBase);
       const outPtr = ioBase + inAligned;
 
-      const outByteLen = ktvm_run_wire(
+      const outByteLen = exports.ktvm_run_wire(
         ioBase,
         inBitOff,
         inBitLen,
@@ -309,9 +235,7 @@ export async function instantiateKTVMWasm(input, { quota = null } = {}) {
         continue;
       }
 
-      if (runQuota) {
-        ktvm_set_quotas(defaultMaxSteps, defaultMaxNodes, defaultMaxBytes);
-      }
+      if (runQuota) setQuotas(defaultLimits);
 
       if (outByteLen < 0) {
         return handleErrorCode(outByteLen, activeLimits);
