@@ -384,7 +384,7 @@ async function compileWasmArtifact(
   );
 }
 
-function createTagRegistry(entries) {
+export function createTagRegistry(entries) {
   const tagToId = new Map();
   const idToTag = new Map();
   let nextId = 1;
