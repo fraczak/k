@@ -1,4 +1,5 @@
 import hash from "./hash.mjs";
+import { mapFields } from "./expressions.mjs";
 
 const theRepository = { codes: {  } };
 
@@ -46,10 +47,9 @@ function are_different(classes, representatives, name1, name2, codes) {
   switch (code1.code) {
     case "union":
     case "product":
-      const [fields1, fields2] = [code1, code2].map((code) => {
-        const arg = code[code.code];
-        return Object.fromEntries(Object.entries(arg).map(([label, name]) => [label, representatives[name] ?? name]));
-      });
+      const [fields1, fields2] = [code1, code2].map((code) =>
+        mapFields(code[code.code], (name) => representatives[name] ?? name)
+      );
       if (Object.keys(fields1).length !== Object.keys(fields2).length)
         return true;
 
@@ -102,36 +102,30 @@ function minimize(codes) {
   return { classes, representatives };
 }
 
+// The names of a code: itself, or the target when it is an alias (ref) to a type in `codes`
+// or, by canonical hash, in the repository; and the definitions with every alias replaced.
 function resolveRefs(codes) {
-  const resolved = {};
-  
+  const names = {};
+  const definitions = {};
   for (const name in codes) {
     const code = codes[name];
-    if (code.code === "ref" && code.ref.startsWith("@")) {
-      // This is an alias to a canonical type (by name or by hash)
-      const refName = code.ref.substring(1); // Remove the @ prefix
-      
-      // Check if it's a reference to a user-defined type in the current codes
-      if (codes[refName] !== undefined) {
-        resolved[name] = refName;
-      } 
-      // Check if it's a reference to an existing canonical hash in the repository
-      else if (theRepository.codes[code.ref] !== undefined) {
-        resolved[name] = code.ref;
-      } 
-      else {
-        throw new Error(`Type alias references undefined type: ${code.ref}`);
-      }
-    } else {
-      resolved[name] = name;
+    if (code.code !== "ref" || !code.ref.startsWith("@")) {
+      names[name] = name;
+      definitions[name] = code;
+      continue;
+    }
+    const refName = code.ref.substring(1);
+    names[name] = codes[refName] !== undefined ? refName : code.ref;
+    definitions[name] = codes[refName] ?? theRepository.codes[code.ref];
+    if (definitions[name] === undefined) {
+      throw new Error(`Type alias references undefined type: ${code.ref}`);
     }
   }
-  
-  return resolved;
+  return { names, definitions };
 }
 
 function normalize(label_ref_map, representatives) {
-  return Object.fromEntries(Object.entries(label_ref_map).map(([label, name]) => [label, representatives[name] || name]));
+  return mapFields(label_ref_map, (name) => representatives[name] || name);
 }
 
 function normalizeAll(codes, representatives) {
@@ -161,40 +155,16 @@ function normalizeAll(codes, representatives) {
 
 function finalize(codes) {
   // First, resolve all @name references to their actual code definitions
-  const refResolution = resolveRefs(codes);
-  const resolvedCodes = {};
-  
-  for (const name in codes) {
-    const code = codes[name];
-    if (code.code === "ref" && code.ref.startsWith("@")) {
-      // This is an alias, use the resolved target's code
-      const target = refResolution[name];
-      
-      // Check if target is a canonical hash (starts with @)
-      if (target.startsWith("@")) {
-        // Reference to existing canonical hash in repository
-        resolvedCodes[name] = theRepository.codes[target];
-      } else {
-        // Reference to a user-defined type in current codes
-        resolvedCodes[name] = codes[target];
-      }
-    } else {
-      resolvedCodes[name] = code;
-    }
-  }
-  
-  const representatives = minimize(resolvedCodes).representatives;
+  const { names, definitions } = resolveRefs(codes);
+  const representatives = minimize(definitions).representatives;
   
   // Also update representatives to account for aliases
   // If name was aliased to target, and target maps to rep, then name should map to rep
-  for (const name in refResolution) {
-    if (refResolution[name] !== name) {
-      const target = refResolution[name];
-      representatives[name] = representatives[target] || target;
-    }
+  for (const [name, target] of Object.entries(names)) {
+    if (target !== name) representatives[name] = representatives[target] || target;
   }
   
-  const normalizedCodes = normalizeAll(resolvedCodes, representatives);
+  const normalizedCodes = normalizeAll(definitions, representatives);
   const globalNames = Object.keys(normalizedCodes).reduce((globalNames, name) => {
     const globalDef = encodeCodeToString(name, normalizedCodes);
     normalizedCodes[name].def = globalDef;
@@ -223,23 +193,7 @@ function finalize(codes) {
 }
 
 function finalizeIncremental(newCodes) {
-  const refResolution = resolveRefs(newCodes);
-  const resolvedCodes = {};
-
-  for (const name in newCodes) {
-    const code = newCodes[name];
-    if (code.code === "ref" && code.ref.startsWith("@")) {
-      const target = refResolution[name];
-      if (target.startsWith("@")) {
-        resolvedCodes[name] = theRepository.codes[target];
-      } else {
-        resolvedCodes[name] = newCodes[target];
-      }
-    } else {
-      resolvedCodes[name] = code;
-    }
-  }
-
+  const resolvedCodes = resolveRefs(newCodes).definitions;
   const reachableCodes = {};
   const queue = Object.keys(resolvedCodes);
   while (queue.length > 0) {

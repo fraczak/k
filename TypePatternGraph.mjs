@@ -47,29 +47,19 @@ class TypePatternGraph {
     const newCodeDefs= {}
     for(const patternId of singletonPatterns) {
       const pattern = this.get_pattern(patternId);
-      switch (pattern.pattern) {
-        case '<>': 
-        case '{}': {
-          const code = (pattern.pattern == '<>') ? 'union' : 'product';
-          const fieldsWithDest = this.edges[patternId];
-          newCodeDefs[`-${patternId}-`] = {
-            code: code,
-            [code]: Object.fromEntries(Object.keys(fieldsWithDest).map((lab) => {
-              const auxDests = Object.values(fieldsWithDest[lab]).map(id => this.find(id));
-              const destAsMapSet = auxDests.reduce( (mapSet, x) => ({...mapSet, [JSON.stringify(x)]: x}), {});
-              const dests = Object.values(destAsMapSet);
-              if (dests.length != 1) {
-                throw new Error(`Expected one destination for ${lab} in ${patternId}`); 
-              }
-              const destPattern = this.get_pattern(dests[0]);
-              return [lab, (destPattern.pattern == 'type') ? destPattern.type : `-${dests[0]}-`];
-            }))
-          }; 
-        }; break;
-        
-        default: 
-          throw new Error(`Unexpected pattern ${JSON.stringify(pattern)}`);
-      }
+      const code = {'<>': 'union', '{}': 'product'}[pattern.pattern];
+      if (!code) throw new Error(`Unexpected pattern ${JSON.stringify(pattern)}`);
+      newCodeDefs[`-${patternId}-`] = {
+        code: code,
+        [code]: Object.fromEntries(Object.entries(this.edges[patternId]).map(([lab, edge]) => {
+          const dests = asSet(Object.values(edge).map(id => this.find(id)));
+          if (dests.length != 1) {
+            throw new Error(`Expected one destination for ${lab} in ${patternId}`); 
+          }
+          const destPattern = this.get_pattern(dests[0]);
+          return [lab, (destPattern.pattern == 'type') ? destPattern.type : `-${dests[0]}-`];
+        }))
+      };
     } 
     //        - add them all to 'codes'
     const representatives  = this.registerCodeDef(newCodeDefs);
@@ -90,20 +80,9 @@ class TypePatternGraph {
 
   findSingletonPatterns() {
     const gNodes = this.patterns.nodes.map((x,i) => i).filter(x => this.patterns.parent[x] == undefined);
-    const gEdges = [].concat(
-      ...gNodes.map(x => 
-        [].concat( 
-          ...Object.values(this.edges[x]).map( asMap =>
-            [].concat(...Object.values(asMap).map(y => 
-              ({src: x, dst: this.find(y)}))
-            )
-          )
-        )
-      )
-    );
-
-    const gEdgesWithoutParrallelEdges  = Array.from(new Set(gEdges));
-    const gGraph = new Graph(gEdgesWithoutParrallelEdges);
+    const gGraph = new Graph(gNodes.flatMap(x =>
+      Object.values(this.edges[x]).flatMap(dests =>
+        Object.values(dests).map(y => ({src: x, dst: this.find(y)})))));
     const queue = gNodes.filter(x => 
       this.patterns.nodes[x].pattern in {'(...)':1,'{...}':1, '<...>':1});
     const excludedSet = new Set(queue);
@@ -132,10 +111,7 @@ class TypePatternGraph {
         result[old_id] = result[i];
         continue;
       }
-      const cloned = (pattern => {
-        if (pattern.pattern == 'type') return targetGraph.getTypeId(pattern.type);
-        return targetGraph.patterns.addNewNode(pattern);
-      })(this.patterns.nodes[i]);
+      const cloned = targetGraph.importPattern(this.patterns.nodes[i]);
       result[i] = cloned;
       result[old_id] = cloned;
       if (this.patterns.nodes[i].pattern == 'type') 
@@ -145,18 +121,21 @@ class TypePatternGraph {
         ids = ids.concat(Object.values(edges[lab]));
       }
     }
-    for (const i in result) {
-      if (i != find(i)) continue;
-      if (this.patterns.nodes[i].pattern == 'type') 
-        continue;
-      const edges = this.edges[i];
-      const new_id = result[i];
-      targetGraph.edges[new_id] = Object.create(null);
-      for (const lab in edges) {
-        targetGraph.edges[new_id][lab] = asSet(edges[lab].map(x => result[find(x)]));
-      }
-    }
+    this.copyEdges(targetGraph, result, (id) => result[find(id)]);
     return result;
+  }
+
+  // Copies the edges of the root patterns in `newIds`, which maps them to targetGraph.
+  copyEdges(targetGraph, newIds, rename) {
+    for (const id in newIds) {
+      if (id != this.find(id) || this.patterns.nodes[id].pattern == 'type')
+        continue;
+      const edges = Object.create(null);
+      for (const lab in this.edges[id]) {
+        edges[lab] = asSet(this.edges[id][lab].map((dst) => rename(dst)));
+      }
+      targetGraph.edges[newIds[id]] = edges;
+    }
   }
 
   cloneAll(targetGraph = this) {
@@ -184,14 +163,8 @@ class TypePatternGraph {
       e.message = `Unification rule "${rule}"\n - ${e.message}`;
       throw e;
     } })();
-    const new_id = (() => {
-      if (new_pattern.pattern == 'type') {
-        const id = this.getTypeId(new_pattern.type);
-        this.patterns.addChildren(id, reps);
-        return id;
-      };
-      return this.patterns.addNewNode(new_pattern, reps);
-    })();
+    const new_id = this.importPattern(new_pattern);
+    this.patterns.addChildren(new_id, reps);
     // console.log("    * new ", JSON.stringify({new_id, new_pattern}));
     // console.log("          ", JSON.stringify(rep_patters));
     this.edges[new_id] ??= Object.create(null);
@@ -220,6 +193,11 @@ class TypePatternGraph {
       this.edges[id][lab] = asSet(dest.map(find));
     }
     return id;
+  }
+
+  // Adds a node of another graph without its edges; types keep one node per graph.
+  importPattern(pattern) {
+    return pattern.pattern == 'type' ? this.getTypeId(pattern.type) : this.patterns.addNewNode(pattern);
   }
 
   getTypeId(type) {

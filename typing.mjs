@@ -1,61 +1,18 @@
 import { TypePatternGraph } from "./TypePatternGraph.mjs";
 
-function asSet(vector) { 
-  return Array.from(new Set(vector));
-}
-
 function getCompressed(typePatternGraph) {
-  const newTypePatternGraph = new TypePatternGraph(typePatternGraph.registerCodeDef, typePatternGraph.findCode);
+  const emptyGraph = () => new TypePatternGraph(typePatternGraph.registerCodeDef, typePatternGraph.findCode);
+  const rootPatternIds = (graph) => graph.patterns.nodes.map((x, i) => i).filter((i) => graph.find(i) == i);
 
-  const rootPatternIds = typePatternGraph.patterns.nodes
-    .map((x, i) => i)
-    .filter((i) => typePatternGraph.find(i) == i);
-
+  const newTypePatternGraph = emptyGraph();
   const renamedRoots = {};
-  for (const oldId of rootPatternIds) {
-    const pattern = typePatternGraph.get_pattern(oldId);
-    renamedRoots[oldId] = (pattern.pattern == "type")
-      ? newTypePatternGraph.getTypeId(pattern.type)
-      : newTypePatternGraph.patterns.addNewNode(pattern);
+  for (const oldId of rootPatternIds(typePatternGraph)) {
+    renamedRoots[oldId] = newTypePatternGraph.importPattern(typePatternGraph.get_pattern(oldId));
   }
-
-  for (const oldId of rootPatternIds) {
-    const newId = renamedRoots[oldId];
-    const pattern = typePatternGraph.get_pattern(oldId);
-    if (pattern.pattern == "type") {
-      continue;
-    }
-    const edges = typePatternGraph.edges[oldId];
-    newTypePatternGraph.edges[newId] = Object.create(null);
-    for (const lab in edges) {
-      const mapped = [];
-      const seen = new Set();
-      for (const dst of edges[lab]) {
-        const mappedId = renamedRoots[typePatternGraph.find(dst)];
-        if (!seen.has(mappedId)) {
-          seen.add(mappedId);
-          mapped.push(mappedId);
-        }
-      }
-      newTypePatternGraph.edges[newId][lab] = mapped;
-    }
-  }
-
-  const renamed = {};
-  for (let id = 0; id < typePatternGraph.patterns.nodes.length; id++) {
-    renamed[id] = renamedRoots[typePatternGraph.find(id)];
-  }
-
+  typePatternGraph.copyEdges(newTypePatternGraph, renamedRoots, (dst) => renamedRoots[typePatternGraph.find(dst)]);
   newTypePatternGraph.turnSingletonPatternsIntoCodes();
 
-  for (const id in renamed) {
-    renamed[id] = newTypePatternGraph.find(renamed[id]);
-  }
-
-  const compressedRootPatternIds = newTypePatternGraph.patterns.nodes.map((x,i) => i)
-  .filter(x => newTypePatternGraph.find(x) == x);
-
-  const equivalence = compressedRootPatternIds.reduce( (equivalence,i) => {
+  const equivalence = rootPatternIds(newTypePatternGraph).reduce( (equivalence,i) => {
     const pattern = newTypePatternGraph.get_pattern(i);
     switch (pattern.pattern) {
       case 'type':
@@ -75,9 +32,7 @@ function getCompressed(typePatternGraph) {
     return reps;
   }, {});
   
-  let count = 0;
   const areDifferent = (i1,i2) => {
-    count++;
     const p1 = newTypePatternGraph.get_pattern(i1);
     const p2 = newTypePatternGraph.get_pattern(i2);
     if (p1.pattern != p2.pattern) return true;
@@ -93,9 +48,7 @@ function getCompressed(typePatternGraph) {
     return false;
   }
   let changed = true;
-  let count2 = 0;
   while (changed) {
-    count2++;
     changed = false;
     const equivalenceSize = equivalence.length;
     for (let eqClassPos = 0; eqClassPos < equivalenceSize; eqClassPos++) {
@@ -123,33 +76,17 @@ function getCompressed(typePatternGraph) {
     }
   }
 
-  const compressedTypePatternGraph = new TypePatternGraph(typePatternGraph.registerCodeDef, typePatternGraph.findCode);
+  const compressedTypePatternGraph = emptyGraph();
   const newIds = {};
-  for (const eqClass of equivalence) {
-    const oldId = eqClass[0];
-    const pattern = newTypePatternGraph.get_pattern(oldId);
-    const newId = (() => {
-      if (pattern.pattern == 'type') return compressedTypePatternGraph.getTypeId(pattern.type);
-      return compressedTypePatternGraph.patterns.addNewNode(pattern);
-    })();
-    newIds[oldId] = newId;
+  for (const [oldId] of equivalence) {
+    newIds[oldId] = compressedTypePatternGraph.importPattern(newTypePatternGraph.get_pattern(oldId));
   }
-  for (const oldId in newIds) {
-    const newId = newIds[oldId];
-    const pattern = newTypePatternGraph.get_pattern(oldId);
-    if (pattern.pattern == 'type') 
-      continue;
-    const edges = newTypePatternGraph.edges[oldId];
-    compressedTypePatternGraph.edges[newId] = Object.create(null);
-    for (const lab in edges) {
-      compressedTypePatternGraph.edges[newId][lab] = asSet(edges[lab].map(x => 
-        newIds[reps[newTypePatternGraph.find(x)][0]]));
-    }
-  }
+  const compressedId = (id) => newIds[reps[newTypePatternGraph.find(id)][0]];
+  newTypePatternGraph.copyEdges(compressedTypePatternGraph, newIds, compressedId);
 
   const remapping = {};
-  for (const id in renamed) {
-    remapping[id] = newIds[ reps[renamed[id]][0] ];
+  for (let id = 0; id < typePatternGraph.patterns.nodes.length; id++) {
+    remapping[id] = compressedId(renamedRoots[typePatternGraph.find(id)]);
   }
   
   return {typePatternGraph: compressedTypePatternGraph, remapping};

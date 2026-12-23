@@ -4,26 +4,21 @@ function subsetP(v1,v2) {
 }
 
 function eqsetP(v1,v2) {
-  const v1Set = new Set(v1);
-  const v2Set = new Set(v2);
-  if (v1Set.size != v2Set.size) return false;
-
-  for (const value of v1Set) {
-    if (!v2Set.has(value)) {
-      return false;
-    }
-  }
-  return true;
+  return subsetP(v1, v2) && subsetP(v2, v1);
 }
 
-function setUnion(...vectors) {
-  const unionSet = new Set();
-  for (const v of vectors) {
-    for (const element of v) {
-      unionSet.add(element);
-    }
-  }
-  return Array.from(unionSet);
+const SHAPES = {
+  '(...)': { rank: 0, open: true },
+  '{...}': { rank: 1, code: 'product', open: true },
+  '<...>': { rank: 2, code: 'union', open: true },
+  '{}': { rank: 3, code: 'product' },
+  '<>': { rank: 4, code: 'union' },
+  'type': { rank: 5 }
+};
+
+// "{a,b,...}" for {pattern: '{...}', fields: ['a', 'b']}
+function showFields({ pattern, fields }) {
+  return `${pattern[0]}${fields}${SHAPES[pattern].open ? ',...' : ''}${pattern.at(-1)}`;
 }
 
 export function unify_two_patterns(findCode, p1, p2) {
@@ -34,124 +29,28 @@ export function unify_two_patterns(findCode, p1, p2) {
   if ((p1.pattern === '(...)' && (p1.fields || []).length !== 0) || (p2.pattern === '(...)' && (p2.fields || []).length !== 0)) {
     throw new Error("Unknown-kind pattern '(...)' cannot have fields.");
   }
-  switch (p1.pattern) {
-    case '(...)':
-      switch (p2.pattern) {
-        case '(...)':
-          return {...p2, fields: setUnion(p1.fields, p2.fields)};
-        case '{...}':
-          return {...p2, fields: setUnion(p1.fields, p2.fields)};
-        case '<...>':
-          return {...p2, fields: setUnion(p1.fields, p2.fields)};
-        case '{}':
-          if (subsetP(p1.fields, p2.fields)) return p2;
-          throw new Error(`Cannot unify (${p1.fields},...) with {${p2.fields}}`);
-        case '<>':
-          if (subsetP(p1.fields, p2.fields)) return p2;
-          throw new Error(`Cannot unify (${p1.fields},...) with <${p2.fields}>`);
-        case 'type': {
-            const code = findCode(p2.type);
-            // console.log(JSON.stringify({p1,p2,code}));
-            switch (code.code) {
-              case 'product':
-              case 'union': {
-                let p2_fields = Object.keys(code[code.code]);
-                if (subsetP(p1.fields, p2_fields)) return {...p2, fields: p2_fields};
-              }; break;
-            }
-            throw new Error(`Cannot unify ${JSON.stringify(p1)} with code ${p2.type}:${code.def}`);
-          }
-        } ;
-      break;
-    case '{...}':
-      switch (p2.pattern) {
-        case '{...}':
-          return {...p2, fields: setUnion(p1.fields, p2.fields)};
-        case '<...>':
-          throw new Error('Cannot unify {...} with <...>');
-        case '{}':
-          if (subsetP(p1.fields, p2.fields)) return p2;
-          throw new Error(`Cannot unify {${p1.fields},...} with {${p2.fields}}`);
-        case '<>':
-          throw new Error('Cannot unify {...} with <>');
-        case 'type': {
-          const code = findCode(p2.type);
-          switch (code.code) {
-            case 'product':{
-              let p2_fields = Object.keys(code[code.code]);
-              if (subsetP(p1.fields, p2_fields)) return {...p2, fields: p2_fields};
-            };
-          }
-          throw new Error(`Cannot unify ${JSON.stringify(p1)} with code ${p2.type}:${code.def}`);
-        }
-      };
-      break;
-    case '<...>':
-      switch (p2.pattern) {
-        case '<...>':
-          return {pattern: '<...>', fields: setUnion(p1.fields, p2.fields)};
-        case '{}':
-          throw new Error('Cannot unify <...> with {}');
-        case '<>':
-          if (subsetP(p1.fields, p2.fields)) return p2;
-          throw new Error(`Cannot unify <${p1.fields},...> with <${p2.fields}>`);
-        case 'type':{
-          const code = findCode(p2.type);
-          switch (code.code) {
-            
-            case 'union': {
-              let p2_fields = Object.keys(code[code.code]);
-              if (subsetP(p1.fields, p2_fields)) return {...p2, fields: p2_fields};
-            }
-          }
-          throw new Error(`Cannot unify ${JSON.stringify(p1)} with code ${p2.type}:${code.def}`);
-        };
-      }; 
-      break;
-    case '{}':
-      switch (p2.pattern) {
-        case '{}':
-          if (eqsetP(p1.fields, p2.fields)) return p2;
-          throw new Error(`Cannot unify {${p1.fields}} with {${p2.fields}}`);
-        case '<>':
-          throw new Error('Cannot unify {} with <>');
-        case 'type': {
-          const code = findCode(p2.type);
-          switch (code.code) {
-            case 'product':{
-              let p2_fields = Object.keys(code[code.code]);
-              if (eqsetP(p1.fields, p2_fields)) return {...p2, fields: p2_fields};
-            };
-          }
-          throw new Error(`Cannot unify ${JSON.stringify(p1)} with code ${p2.type}:${code.def}`);
-        }
-      };
-      break;
-    case '<>':
-      switch (p2.pattern) {
-        case '<>':
-          if (eqsetP(p1.fields, p2.fields)) return p2;
-          throw new Error(`Cannot unify <${p1.fields}> with <${p2.fields}>`);
-        case 'type': {
-          const code = findCode(p2.type);
-          switch (code.code) {
-            case 'union':{
-              let p2_fields = Object.keys(code[code.code]);
-              if (eqsetP(p1.fields, p2_fields)) return {...p2, fields: p2_fields};
-            };
-          }
-          throw new Error(`Cannot unify ${JSON.stringify(p1)} with code ${p2.type}:${code.def}`);
-        }
-      };
-      break;
-    case 'type':
-      switch (p2.pattern) {
-        case 'type': 
-          if (p1.type != p2.type)
-            throw new Error(`Cannot unify different types: ${p1.type}:${findCode(p1.type).def} and ${p2.type}:${findCode(p2.type).def}`);
-          return p2;
-      };
-      break;
+  const s1 = SHAPES[p1.pattern];
+  const s2 = SHAPES[p2.pattern];
+  if (s1.rank > s2.rank) return unify_two_patterns(findCode, p2, p1);
+
+  if (p1.pattern === 'type') {
+    if (p1.type != p2.type)
+      throw new Error(`Cannot unify different types: ${p1.type}:${findCode(p1.type).def} and ${p2.type}:${findCode(p2.type).def}`);
+    return p2;
   }
-  return unify_two_patterns(findCode, p2, p1);
+  const fieldsFit = s1.open ? subsetP : eqsetP;
+  if (p2.pattern === 'type') {
+    const code = findCode(p2.type);
+    if (s1.code ? code.code === s1.code : ['product', 'union'].includes(code.code)) {
+      const fields = Object.keys(code[code.code]);
+      if (fieldsFit(p1.fields, fields)) return {...p2, fields};
+    }
+    throw new Error(`Cannot unify ${JSON.stringify(p1)} with code ${p2.type}:${code.def}`);
+  }
+  if (s1.code && s1.code !== s2.code) {
+    throw new Error(`Cannot unify ${p1.pattern} with ${p2.pattern}`);
+  }
+  if (s2.open) return {...p2, fields: [...new Set([...p1.fields, ...p2.fields])]};
+  if (fieldsFit(p1.fields, p2.fields)) return p2;
+  throw new Error(`Cannot unify ${showFields(p1)} with ${showFields(p2)}`);
 }
