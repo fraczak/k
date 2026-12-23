@@ -6,10 +6,13 @@ import {
   NODE_KIND
 } from "./codec.mjs";
 import {
+  isClosedPlist,
   patternToPropertyList,
   propertyListToPattern
 } from "./pattern-json.mjs";
 import {
+  requireProduct,
+  requireVariant,
   textToStringValue,
   stringValueToText,
   unicodeValueToCodePoint,
@@ -18,10 +21,12 @@ import {
 
 import { CORE_PATTERN_PROPERTY_LIST } from "./core-pattern.mjs";
 
-const CORE_PATTERN_PATTERN = propertyListToPattern(CORE_PATTERN_PROPERTY_LIST);
+// Not the constants of unicode-string.mjs: decodeWire sets the pattern of the root value, which may be one of these.
 const UNIT = Value.product({});
 const BIT0 = Value.variant("0", UNIT);
 const BIT1 = Value.variant("1", UNIT);
+
+const CORE_PATTERN_PATTERN = propertyListToPattern(CORE_PATTERN_PROPERTY_LIST);
 
 class BitWriter {
   constructor(initialCapacity = 4096) {
@@ -47,9 +52,7 @@ class BitWriter {
     this.current = (this.current << 1) | (bit ? 1 : 0);
     this.bitCount += 1;
     if (this.bitCount === 8) {
-      if (this.byteLength >= this.buffer.length) {
-        this.ensureCapacity(1);
-      }
+      this.ensureCapacity(1);
       this.buffer[this.byteLength++] = this.current;
       this.current = 0;
       this.bitCount = 0;
@@ -71,9 +74,7 @@ class BitWriter {
 
   toBuffer() {
     if (this.bitCount > 0) {
-      if (this.byteLength >= this.buffer.length) {
-        this.ensureCapacity(1);
-      }
+      this.ensureCapacity(1);
       this.buffer[this.byteLength++] =
         this.current << (8 - this.bitCount);
       this.current = 0;
@@ -118,7 +119,11 @@ class BitReader {
     return value;
   }
 
-  assertZeroPadding() {
+  // Only zero bits that fill the last byte may follow the payload.
+  assertEnd() {
+    if ((this.buffer.length - this.byteOffset) * 8 - this.bitOffset >= 8) {
+      throw new Error("Extra trailing bytes after wire payload");
+    }
     while (this.byteOffset < this.buffer.length) {
       if (this.readBit() !== 0) {
         throw new Error("Non-zero trailing padding bits");
@@ -191,21 +196,14 @@ function encodeNode(writer, value, pattern, patternNodeId) {
         }
         const tag = frame.value.tag;
         const edges = patternNode.edges;
-        let tagOrdinal = patternNode.tagIndex !== undefined
-          ? patternNode.tagIndex[tag]
-          : undefined;
+        const tagOrdinal = patternNode.tagIndex[tag];
         if (tagOrdinal === undefined) {
-          tagOrdinal = edges.findIndex((edge) => edge.label === tag);
-          if (tagOrdinal === -1) {
-            throw new Error(
-              `Variant tag '${tag}' is not present in pattern node ` +
-              `${frame.patternNodeId}`
-            );
-          }
+          throw new Error(
+            `Variant tag '${tag}' is not present in pattern node ` +
+            `${frame.patternNodeId}`
+          );
         }
-        const width = patternNode.choiceBits !== undefined
-          ? patternNode.choiceBits
-          : choiceWidth(edges.length);
+        const width = patternNode.choiceBits;
         if (width > 0) {
           writer.writeBits(tagOrdinal, width);
         }
@@ -262,10 +260,7 @@ function decodeNode(reader, pattern, rootPatternNodeId) {
             `Union pattern node ${patternNodeId} has no tags`
           );
         }
-        const width = patternNode.choiceBits !== undefined
-          ? patternNode.choiceBits
-          : choiceWidth(edges.length);
-        const tagOrdinal = reader.readBits(width);
+        const tagOrdinal = reader.readBits(patternNode.choiceBits);
         if (tagOrdinal >= edges.length) {
           throw new Error(
             `Choice ${tagOrdinal} is out of range for pattern node ` +
@@ -291,56 +286,18 @@ function decodeNode(reader, pattern, rootPatternNodeId) {
   return result;
 }
 
-function isClosedPropertyList(propertyList) {
-  if (!Array.isArray(propertyList) || propertyList.length === 0) {
-    return false;
-  }
-  for (let i = 0; i < propertyList.length; i++) {
-    const kind = propertyList[i]?.[0];
-    if (kind !== "closed-product" && kind !== "closed-union") {
-      return false;
-    }
-  }
-  return true;
-}
-
 function preparePatternAndValue(value, propertyList, options) {
   const valuePattern = propertyList || value.pattern;
-  if (valuePattern && isClosedPropertyList(valuePattern)) {
-    const basePattern = propertyListToPattern(valuePattern);
-    const canonical = canonicalizePattern(basePattern);
-    return {
-      coercedValue: value,
-      refinedPattern: canonical,
-      propertyList: patternToPropertyList(canonical)
-    };
-  }
   // With no declared envelope the entire value is a witness, just as
   // for an unconstrained field in an explicit input pattern.
   const basePattern = propertyListToPattern(valuePattern || [["any", []]]);
+  if (isClosedPlist(valuePattern)) {
+    return { coercedValue: value, refinedPattern: canonicalizePattern(basePattern) };
+  }
   const coercedValue = valuePattern
     ? coerceValueForPattern(basePattern, value)
     : value;
-  const refinedPattern = refinePatternForValue(basePattern, coercedValue, options);
-  return {
-    coercedValue,
-    refinedPattern,
-    propertyList: patternToPropertyList(refinedPattern)
-  };
-}
-
-function requireProduct(value, where) {
-  if (!isProduct(value)) {
-    throw new Error(`${where}: expected Product`);
-  }
-  return value.product;
-}
-
-function requireVariant(value, where) {
-  if (!isVariant(value)) {
-    throw new Error(`${where}: expected Variant`);
-  }
-  return value;
+  return { coercedValue, refinedPattern: refinePatternForValue(basePattern, coercedValue, options) };
 }
 
 function listToK(items) {
@@ -393,18 +350,9 @@ function integerToBits(value) {
   if (!Number.isSafeInteger(value) || value < 0) {
     throw new Error(`bits target must be a non-negative safe integer, got ${value}`);
   }
-  if (value === 0) return Value.variant("_", UNIT);
-
-  const bits = [];
-  let n = value;
-  while (n > 0) {
-    bits.push(n & 1);
-    n = Math.floor(n / 2);
-  }
-
   let result = Value.variant("_", UNIT);
-  for (let i = bits.length - 1; i >= 0; i--) {
-    result = Value.variant(bits[i] ? "1" : "0", result);
+  if (value > 0) {
+    for (const bit of value.toString(2)) result = Value.variant(bit, result);
   }
   return result;
 }
@@ -461,19 +409,23 @@ function patternFromKValue(value) {
 }
 
 function encodeToWire(value, propertyList, options) {
-  const { coercedValue, refinedPattern, propertyList: encodedPattern } = preparePatternAndValue(value, propertyList, options);
-  const writer = new BitWriter();
-  encodeNode(writer, patternToKValue(encodedPattern), CORE_PATTERN_PATTERN, 0);
+  const { coercedValue, refinedPattern } = preparePatternAndValue(value, propertyList, options);
+  const writer = writePattern(refinedPattern);
   encodeNode(writer, coercedValue, refinedPattern, 0);
   return writer.toBuffer();
+}
+
+function writePattern(pattern) {
+  const writer = new BitWriter();
+  encodeNode(writer, patternToKValue(patternToPropertyList(pattern)), CORE_PATTERN_PATTERN, 0);
+  return writer;
 }
 
 // Match the exact canonical header and validate the packed payload without
 // constructing a K value. A different header needs the ordinary codec path.
 function makeWireValidator(propertyList) {
   const pattern = canonicalizePattern(propertyListToPattern(propertyList));
-  const writer = new BitWriter();
-  encodeNode(writer, patternToKValue(patternToPropertyList(pattern)), CORE_PATTERN_PATTERN, 0);
+  const writer = writePattern(pattern);
   const { byteLength, bitCount } = writer;
   const header = writer.toBuffer();
   const mask = (0xff << (8 - bitCount)) & 0xff;
@@ -521,7 +473,7 @@ function validatePackedPayload(reader, pattern) {
     stack.push(frame);
     if (node.kind === NODE_KIND.CLOSED_UNION || node.kind === NODE_KIND.OPEN_UNION) {
       if (node.edges.length === 0) throw new Error(`Empty union at pattern node ${id}`);
-      const ordinal = reader.readBits(node.choiceBits ?? choiceWidth(node.edges.length));
+      const ordinal = reader.readBits(node.choiceBits);
       if (!node.edges[ordinal]) throw new Error(`Invalid choice ${ordinal} at pattern node ${id}`);
       frame.next = node.edges.length;
       id = node.edges[ordinal].target;
@@ -543,10 +495,7 @@ function validatePackedPayload(reader, pattern) {
     }
     if (stack.length === 0) break;
   }
-  if ((reader.buffer.length - reader.byteOffset) * 8 - reader.bitOffset >= 8) {
-    throw new Error("Extra trailing bytes after wire payload");
-  }
-  reader.assertZeroPadding();
+  reader.assertEnd();
 }
 
 function readBitsAt(buffer, bitOffset, width) {
@@ -566,6 +515,12 @@ function readBitsAt(buffer, bitOffset, width) {
 }
 
 const SKIP_STACK = new Int32Array(2048);
+
+function grown(stack) {
+  const larger = new Int32Array(stack.length * 2);
+  larger.set(stack);
+  return larger;
+}
 
 function fastSkipSubtree(
   buffer,
@@ -592,11 +547,7 @@ function fastSkipSubtree(
     ) {
       const edges = node.edges;
       const count = edges.length;
-      if (stackPtr + count > stack.length) {
-        const newStack = new Int32Array(stack.length * 2);
-        newStack.set(stack);
-        stack = newStack;
-      }
+      if (stackPtr + count > stack.length) stack = grown(stack);
       for (let i = count - 1; i >= 0; i--) {
         stack[stackPtr++] = edges[i].target;
       }
@@ -605,12 +556,8 @@ function fastSkipSubtree(
       node.kind === NODE_KIND.OPEN_UNION
     ) {
       const edges = node.edges;
-      const width = node.choiceBits !== undefined
-        ? node.choiceBits
-        : choiceWidth(edges.length);
-      const tagOrdinal = width > 0
-        ? readBitsAt(buffer, bitOffset, width)
-        : 0;
+      const width = node.choiceBits;
+      const tagOrdinal = readBitsAt(buffer, bitOffset, width);
       bitOffset += width;
       if (tagOrdinal >= edges.length) {
         throw new Error(
@@ -618,11 +565,7 @@ function fastSkipSubtree(
           `node ${nodeId}`
         );
       }
-      if (stackPtr >= stack.length) {
-        const newStack = new Int32Array(stack.length * 2);
-        newStack.set(stack);
-        stack = newStack;
-      }
+      if (stackPtr >= stack.length) stack = grown(stack);
       stack[stackPtr++] = edges[tagOrdinal].target;
     }
   }
@@ -680,10 +623,8 @@ function createLazyVariant(buffer, bitOffset, pattern, patternNodeId) {
   if (edges.length === 0) {
     throw new Error(`Union pattern node ${patternNodeId} has no tags`);
   }
-  const width = node.choiceBits !== undefined
-    ? node.choiceBits
-    : choiceWidth(edges.length);
-  const tagOrdinal = width > 0 ? readBitsAt(buffer, bitOffset, width) : 0;
+  const width = node.choiceBits;
+  const tagOrdinal = readBitsAt(buffer, bitOffset, width);
   if (tagOrdinal >= edges.length) {
     throw new Error(
       `Choice ${tagOrdinal} is out of range for pattern ` +
@@ -722,10 +663,9 @@ class LazyConsProduct extends Value {
   constructor(buffer, bitOffset, pattern, carTarget, cdrTarget) {
     super();
     this.type = "{}";
-    this.pattern = null;
+    this.pattern = pattern;
     this.buffer = buffer;
     this.bitOffset = bitOffset;
-    this.pattern = pattern;
     this.carTarget = carTarget;
     this.cdrTarget = cdrTarget;
     let carVal = undefined;
@@ -774,75 +714,31 @@ class LazyGeneralProduct extends Value {
     super();
     this.type = "{}";
     this.pattern = null;
-    const node = pattern.nodes[patternNodeId];
-    const edges = node.edges;
-    const edgeCount = edges.length;
+    const { edges, staticOffsets } = pattern.nodes[patternNodeId];
     const product = {};
     this.product = product;
 
-    if (node.staticOffsets !== undefined) {
-      const staticOffsets = node.staticOffsets;
-      for (let i = 0; i < edgeCount; i++) {
-        const edge = edges[i];
-        const off = bitOffset + staticOffsets[i];
-        let cachedVal = undefined;
-        let resolved = false;
+    // Offsets that depend on the value are found from the left, as far as needed.
+    const edgeOffsets = [bitOffset];
 
-        Object.defineProperty(product, edge.label, {
-          get() {
-            if (!resolved) {
-              cachedVal = decodeLazyNode(buffer, off, pattern, edge.target);
-              resolved = true;
-            }
-            return cachedVal;
-          },
-          set(v) {
-            cachedVal = v;
-            resolved = true;
-          },
-          enumerable: true,
-          configurable: true
-        });
+    function dynamicOffset(index) {
+      while (edgeOffsets.length <= index) {
+        const last = edgeOffsets.length - 1;
+        edgeOffsets.push(fastSkipSubtree(buffer, edgeOffsets[last], pattern, edges[last].target));
       }
-      return;
+      return edgeOffsets[index];
     }
 
-    const edgeOffsets = new Array(edgeCount);
-    edgeOffsets[0] = bitOffset;
-    let nextKnownOffsetIndex = 1;
-
-    function ensureOffset(targetIndex) {
-      while (nextKnownOffsetIndex <= targetIndex) {
-        const prevIdx = nextKnownOffsetIndex - 1;
-        const prevStart = edgeOffsets[prevIdx];
-        const prevTargetId = edges[prevIdx].target;
-        edgeOffsets[nextKnownOffsetIndex] = fastSkipSubtree(
-          buffer,
-          prevStart,
-          pattern,
-          prevTargetId
-        );
-        nextKnownOffsetIndex++;
-      }
-      return edgeOffsets[targetIndex];
-    }
-
-    for (let i = 0; i < edgeCount; i++) {
+    for (let i = 0; i < edges.length; i++) {
       const edge = edges[i];
-      const edgeIndex = i;
       let cachedVal = undefined;
       let resolved = false;
 
       Object.defineProperty(product, edge.label, {
         get() {
           if (!resolved) {
-            const start = ensureOffset(edgeIndex);
-            cachedVal = decodeLazyNode(
-              buffer,
-              start,
-              pattern,
-              edge.target
-            );
+            const offset = staticOffsets === undefined ? dynamicOffset(i) : bitOffset + staticOffsets[i];
+            cachedVal = decodeLazyNode(buffer, offset, pattern, edge.target);
             resolved = true;
           }
           return cachedVal;
@@ -903,12 +799,7 @@ function decodeWire(buffer, options = {}) {
 
   if (options.eager) {
     const value = decodeNode(reader, pattern, 0);
-    if (!options.trusted) {
-      if ((reader.buffer.length - reader.byteOffset) * 8 - reader.bitOffset >= 8) {
-        throw new Error("Extra trailing bytes after wire payload");
-      }
-      reader.assertZeroPadding();
-    }
+    if (!options.trusted) reader.assertEnd();
     return {
       pattern: patternPropertyList,
       value: withPattern(value, patternPropertyList)
@@ -942,17 +833,12 @@ function isLazyCanonicalString(val) {
   }
   const nodes = val._pattern.nodes;
   if (!nodes || nodes.length < 4) return false;
-  const n0 = nodes[0];
-  const n1 = nodes[1];
-  const n2 = nodes[2];
-  const n3 = nodes[3];
+  const [n0, n1, n2, n3] = nodes;
+  const labelsAre = (node, labels) =>
+    node?.edges?.length === labels.length && labels.every((label, i) => node.edges[i]?.label === label);
   return (
-    n0?.edges?.length === 2 &&
-    n0.edges[0]?.label === "cons" &&
-    n0.edges[1]?.label === "nil" &&
-    n1?.edges?.length === 2 &&
-    n1.edges[0]?.label === "car" &&
-    n1.edges[1]?.label === "cdr" &&
+    labelsAre(n0, ["cons", "nil"]) &&
+    labelsAre(n1, ["car", "cdr"]) &&
     n2?.edges?.[0]?.label === "ascii" &&
     n3?.edges?.length === 7
   );
@@ -978,20 +864,15 @@ function fastDecodeLazyString(lazyVariant) {
         cp |= (readBitsAt(buffer, bitOffset + 3 + i, 1) << i);
       }
       chunk += String.fromCharCode(cp);
-      if (chunk.length >= 8192) {
-        chunks.push(chunk);
-        chunk = "";
-      }
       bitOffset += 10;
     } else {
       const charVal = decodeLazyNode(buffer, bitOffset, pattern, 2);
-      const cp = unicodeValueToCodePoint(charVal);
-      chunk += String.fromCodePoint(cp);
-      if (chunk.length >= 8192) {
-        chunks.push(chunk);
-        chunk = "";
-      }
+      chunk += String.fromCodePoint(unicodeValueToCodePoint(charVal));
       bitOffset = fastSkipSubtree(buffer, bitOffset, pattern, 2);
+    }
+    if (chunk.length >= 8192) {
+      chunks.push(chunk);
+      chunk = "";
     }
 
     const listTag = readBitsAt(buffer, bitOffset, 1);
