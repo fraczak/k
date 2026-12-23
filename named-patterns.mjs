@@ -1,16 +1,24 @@
 // named-patterns.mjs
 // Expansion of named patterns and parameterized type schemes in k ASTs.
 
+import { mapChildExps, mapFields, positionSuffix } from "./expressions.mjs";
+import { addCanonicalPatterns } from "./libraries.mjs";
+
 function cloneFilter(filter) {
   if (!filter || typeof filter !== "object") return filter;
   const copy = { ...filter };
   if (filter.fields) {
-    copy.fields = Object.fromEntries(Object.entries(filter.fields).map(([key, value]) => [key, cloneFilter(value)]));
+    copy.fields = mapFields(filter.fields, cloneFilter);
   }
   if (filter.args) {
     copy.args = filter.args.map(cloneFilter);
   }
   return copy;
+}
+
+// "(...)" without a name
+export function isWildcard(filter) {
+  return filter?.type === null && filter.open && !filter.name && Object.keys(filter.fields || {}).length === 0;
 }
 
 export function expandFilter(
@@ -31,16 +39,8 @@ export function expandFilter(
       template = patterns["@" + patternName];
     }
     if (!template) {
-      const pos =
-        filter.start && filter.end
-          ? ` (lines ${filter.start.line}:${filter.start.column}...` +
-            `${filter.end.line}:${filter.end.column})`
-          : filter.start
-          ? ` (lines ${filter.start.line}:${filter.start.column})`
-          : "";
-      const suffix = "[]";
       throw new Error(
-        `Unknown pattern template '${patternName}${suffix}'${pos}`
+        `Unknown pattern template '${patternName}[]'${positionSuffix(filter)}`
       );
     }
 
@@ -54,17 +54,10 @@ export function expandFilter(
     const expectedArity = template.params.length;
     const actualArity = (filter.args || []).length;
     if (expectedArity !== actualArity) {
-      const pos =
-        filter.start && filter.end
-          ? ` (lines ${filter.start.line}:${filter.start.column}...` +
-            `${filter.end.line}:${filter.end.column})`
-          : filter.start
-          ? ` (lines ${filter.start.line}:${filter.start.column})`
-          : "";
       throw new Error(
         `Pattern '${patternName}' expects ${expectedArity} ` +
         `argument${expectedArity === 1 ? "" : "s"}, ` +
-        `got ${actualArity}${pos}`
+        `got ${actualArity}${positionSuffix(filter)}`
       );
     }
 
@@ -88,15 +81,8 @@ export function expandFilter(
           varSubst[node.name] = `_${node.name}_np${++uniqueIdRef.val}`;
         }
       }
-      if (node.fields) {
-        for (const f of Object.values(node.fields)) {
-          collectInternalVars(f);
-        }
-      }
-      if (node.args) {
-        for (const a of node.args) {
-          collectInternalVars(a);
-        }
+      for (const child of [...Object.values(node.fields || {}), ...(node.args || [])]) {
+        collectInternalVars(child);
       }
     }
     collectInternalVars(template.filter);
@@ -106,14 +92,7 @@ export function expandFilter(
 
     const paramWildcardVars = {};
     for (let i = 0; i < expandedArgs.length; i++) {
-      const arg = expandedArgs[i];
-      if (
-        arg &&
-        arg.type === null &&
-        arg.open === true &&
-        (!arg.fields || Object.keys(arg.fields).length === 0) &&
-        !arg.name
-      ) {
+      if (isWildcard(expandedArgs[i])) {
         paramWildcardVars[i] = `_wildcard_np${++uniqueIdRef.val}`;
       }
     }
@@ -121,66 +100,26 @@ export function expandFilter(
     function substitute(node) {
       if (!node || typeof node !== "object") return node;
 
-      if (node.type === "name") {
-        const paramIdx = template.params.indexOf(node.name);
-        if (paramIdx !== -1) {
-          if (paramWildcardVars[paramIdx]) {
-            return {
-              type: "name",
-              name: paramWildcardVars[paramIdx],
-              open: true
-            };
-          }
-          const clonedArg = cloneFilter(expandedArgs[paramIdx]);
-          if (node.name && node.name !== template.params[paramIdx]) {
-            clonedArg.name = varSubst[node.name] || node.name;
-          }
-          return clonedArg;
-        } else {
-          const renamed = varSubst[node.name] || node.name;
-          return { ...node, name: renamed };
-        }
-      }
-
-      let knotName = undefined;
-      if (node.name) {
-        const paramIdx = template.params.indexOf(node.name);
-        if (paramIdx === -1) {
-          knotName = varSubst[node.name] || node.name;
-        } else {
-          knotName = node.name;
-        }
-      }
-
-      if (node.type === "union" || node.type === "product") {
-        const newFields = Object.fromEntries(Object.entries(node.fields || {}).map(([key, fieldFilter]) => [
-          key, substitute(fieldFilter)
-        ]));
-        const res = { ...node, fields: newFields };
-        if (knotName !== undefined) res.name = knotName;
-        else delete res.name;
-        return res;
-      }
-
-      if (node.type === "pattern_apply") {
-        const newArgs = (node.args || []).map(substitute);
-        const nestedApply = {
-          ...node,
-          args: newArgs,
-        };
-        if (knotName !== undefined) nestedApply.name = knotName;
-        else delete nestedApply.name;
-        return expandFilter(
-          nestedApply,
-          patterns,
-          nextStack,
-          uniqueIdRef
-        );
+      const paramIdx = node.type === "name" ? template.params.indexOf(node.name) : -1;
+      if (paramIdx !== -1) {
+        return paramWildcardVars[paramIdx]
+          ? { type: "name", name: paramWildcardVars[paramIdx], open: true }
+          : cloneFilter(expandedArgs[paramIdx]);
       }
 
       const res = { ...node };
-      if (knotName !== undefined) res.name = knotName;
-      else delete res.name;
+      if (!node.name) {
+        delete res.name;
+      } else if (!template.params.includes(node.name)) {
+        res.name = varSubst[node.name] || node.name;
+      }
+      if (node.type === "union" || node.type === "product") {
+        res.fields = mapFields(node.fields, substitute);
+      }
+      if (node.type === "pattern_apply") {
+        res.args = (node.args || []).map(substitute);
+        return expandFilter(res, patterns, nextStack, uniqueIdRef);
+      }
       return res;
     }
 
@@ -196,10 +135,10 @@ export function expandFilter(
   }
 
   if (filter.type === "union" || filter.type === "product") {
-    const newFields = Object.fromEntries(Object.entries(filter.fields || {}).map(([key, fieldFilter]) => [
-      key, expandFilter(fieldFilter, patterns, stack, uniqueIdRef)
-    ]));
-    return { ...filter, fields: newFields };
+    return {
+      ...filter,
+      fields: mapFields(filter.fields, (child) => expandFilter(child, patterns, stack, uniqueIdRef))
+    };
   }
 
   return cloneFilter(filter);
@@ -232,49 +171,20 @@ export function expandExp(
         end: exp.end,
       };
     case "comp":
-      return {
-        ...exp,
-        comp: exp.comp.map((subExp) =>
-          expandExp(subExp, patterns, stack, uniqueIdRef)
-        ),
-      };
     case "union":
-      return {
-        ...exp,
-        union: exp.union.map((subExp) =>
-          expandExp(subExp, patterns, stack, uniqueIdRef)
-        ),
-      };
     case "product":
-      return {
-        ...exp,
-        product: exp.product.map(({ label, exp: subExp }) => ({
-          label,
-          exp: expandExp(subExp, patterns, stack, uniqueIdRef),
-        })),
-      };
+      return mapChildExps(exp, (subExp) => expandExp(subExp, patterns, stack, uniqueIdRef));
     default:
       return exp;
   }
 }
 
-export function expandPatternsInRels(rels, patterns = {}, options = {}) {
-  const allPatterns = { ...(options.patterns || {}), ...patterns };
-  if (options.libraries) {
-    for (const lib of options.libraries) {
-      const libPatterns =
-        lib.patterns ||
-        lib.defs?.patterns ||
-        lib.sourceDefs?.patterns ||
-        {};
-      for (const [name, pat] of Object.entries(libPatterns)) {
-        if (name.startsWith("@") && !(name in allPatterns)) {
-          allPatterns[name] = pat;
-        }
-      }
-    }
-  }
+function visiblePatterns(patterns, options) {
+  return addCanonicalPatterns({ ...(options.patterns || {}), ...patterns }, options.libraries);
+}
 
+export function expandPatternsInRels(rels, patterns = {}, options = {}) {
+  const allPatterns = visiblePatterns(patterns, options);
   const uniqueIdRef = { val: 0 };
   for (const relName of Object.keys(rels)) {
     const rel = rels[relName];
@@ -290,22 +200,7 @@ export function validatePatternDefinitions(
   patterns = {},
   options = {}
 ) {
-  const allPatterns = { ...(options.patterns || {}), ...patterns };
-  if (options.libraries) {
-    for (const lib of options.libraries) {
-      const libPatterns =
-        lib.patterns ||
-        lib.defs?.patterns ||
-        lib.sourceDefs?.patterns ||
-        {};
-      for (const [name, pat] of Object.entries(libPatterns)) {
-        if (name.startsWith("@") && !(name in allPatterns)) {
-          allPatterns[name] = pat;
-        }
-      }
-    }
-  }
-
+  const allPatterns = visiblePatterns(patterns, options);
   for (const [name, pat] of Object.entries(patterns)) {
     if (name.startsWith("@")) continue;
     if (pat?.filter) {
