@@ -28,8 +28,10 @@ import { fileURLToPath } from "node:url";
 import k from "../index.mjs";
 import codes from "../codes.mjs";
 import { Value } from "../Value.mjs";
-import { compileLibrary, loadLibrary } from "../object.mjs";
+import { compileLibrary, compileObjectBuffer, decodeObject, loadLibrary } from "../object.mjs";
 import { encodeToWire, decodeWire } from "../codecs/runtime/prefix-codec.mjs";
+import { adaptPolymorphicInput, restorePolymorphicOutput } from "../codecs/runtime/polymorphic-wire.mjs";
+import { planPolymorphicRelation } from "../objects/polymorphic.mjs";
 import { parse as parseIntVal } from "../codecs/int.mjs";
 import { patternFromFilter } from "../codecs/runtime/codec-sdk.mjs";
 import { textToStringValue } from "../codecs/string-codec.mjs";
@@ -40,6 +42,7 @@ import {
   DEFAULT_L1_BUDGET_BYTES,
   allocateTableBudgets,
   compileKIRToKTVM,
+  compileObjectToKTVM,
   computeMWTR,
   executeKTVM,
   executeKTVMWire,
@@ -397,6 +400,44 @@ test("Graceful wide-alphabet fallback on lib/djson.k parse_json stays strictly i
     } else {
       assert.equal(optRes.status, "OK");
       assert.deepEqual(plainValue(optRes.value), plainValue(ref));
+    }
+  }
+});
+
+test("spec to switch preserves polymorphic selection through product presence checks", () => {
+  const definitions = `
+    index[] = < {} here, I next > = I;
+    list[X] = < { X car, L cdr } cons, {} nil > = L;
+    nth = ?{ index[] n, list[X] xs } <
+      { .n /here guard, .xs /cons .car result } .result,
+      { .n /next n, .xs /cons .cdr xs } nth
+    > ?X;
+    select = ?{ list[index[]] indices, list[X] xs } <
+      .indices /nil |nil,
+      {
+        { .indices /cons .car n, .xs xs } nth car,
+        { .indices /cons .cdr indices, .xs xs } select cdr
+      } |cons
+    > ?list[X];
+  `;
+  const plan = planPolymorphicRelation(decodeObject(compileObjectBuffer(definitions + "select")));
+  const { module } = compileObjectToKTVM(plan.carrierObject, plan.relation, plan.inputPattern);
+  const optimized = optimizeKTVM(module, { fuse: false, tables: false, unfold: false });
+  assert.ok(optimized.stats.simplify.specsConverted > 0, "must exercise spec to switch conversion");
+  const input = patternFromFilter(definitions + "?{ list[index[]] indices, list[<{} 0, {} 1>] xs }");
+  const output = patternFromFilter(definitions + "?list[<{} 0, {} 1>]");
+  const list = items => items.reduceRight((cdr, car) =>
+    Value.variant("cons", Value.product({ car, cdr })), Value.variant("nil", UNIT));
+  const index = i => i ? Value.variant("next", index(i - 1)) : Value.variant("here", UNIT);
+  const xs = [Value.variant("0", UNIT), Value.variant("1", UNIT)];
+  for (const ids of [[], [0], [1], [1, 0, 1], [2], [0, 2]]) {
+    const frame = encodeToWire(Value.product({ indices: list(ids.map(index)), xs: list(xs) }), input);
+    const state = adaptPolymorphicInput(plan, frame);
+    const expected = ids.some(i => i >= xs.length) ? null : encodeToWire(list(ids.map(i => xs[i])), output);
+    for (const program of [module, optimized.module]) {
+      const result = executeKTVMWire(program, state.wire);
+      assert.equal(result.status, expected ? "OK" : "FAILED", `select([${ids}])`);
+      if (expected) assert.deepEqual(restorePolymorphicOutput(plan, state, result.wire), expected);
     }
   }
 });

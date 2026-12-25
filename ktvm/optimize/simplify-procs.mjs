@@ -1918,6 +1918,26 @@ function downgradeMustInspect(g) {
   return g;
 }
 
+// A tuple is an ordered array of strings. Internal presence and handle
+// tags start with NUL, so joining and splitting on NUL loses tag boundaries.
+function tupleKey(parts) {
+  return JSON.stringify(parts);
+}
+
+function tupleParts(key) {
+  return JSON.parse(key);
+}
+
+// Project all columns in one pass so each tuple is decoded only once.
+function tupleMarginals(allowed, width) {
+  const columns = Array.from({ length: width }, () => new Map());
+  for (const key of allowed) {
+    const tags = tupleParts(key);
+    for (let j = 0; j < width; j++) columns[j].set(tags[j], GUARD_TOP);
+  }
+  return columns;
+}
+
 function promoteProductToBitprod(pr, bpInfo) {
   const colTags = [];
   let anyInspected = false;
@@ -1938,7 +1958,7 @@ function promoteProductToBitprod(pr, bpInfo) {
   const cur = new Array(colTags.length);
   const build = (idx) => {
     if (idx === colTags.length) {
-      allowed.add(cur.join("\x00"));
+      allowed.add(tupleKey(cur));
       return;
     }
     for (const t of colTags[idx]) {
@@ -2080,7 +2100,7 @@ function analyzeBlockReq(stmts, postReq, outerTypes, procGuards, resolvePlist, s
   for (const [k, v] of postReq.entries()) {
     if (v && v.kind !== "top") req.set(k, v);
   }
-  const tcByKey = new Map(); // chans.join("\x00") -> { chans, allTags, grid, allowed, mustInspect }
+  const tcByKey = new Map(); // tupleKey(chans) -> { chans, allTags, grid, allowed, mustInspect }
 
   const tighten = (ch, g) => {
     if (!g || g.kind === "top") return { changed: false, dead: false };
@@ -2095,7 +2115,7 @@ function analyzeBlockReq(stmts, postReq, outerTypes, procGuards, resolvePlist, s
 
   const addTupleConstraint = (chans, allTags, grid, allowed, mustInspect) => {
     if (allowed.size === 0) return { changed: true, dead: true };
-    const key = chans.join("\x00");
+    const key = tupleKey(chans);
     const prev = tcByKey.get(key);
     let nextAllowed = allowed;
     let nextMust = mustInspect;
@@ -2109,18 +2129,12 @@ function analyzeBlockReq(stmts, postReq, outerTypes, procGuards, resolvePlist, s
       }
     }
     tcByKey.set(key, { chans, allTags, grid, allowed: nextAllowed, mustInspect: nextMust });
-    // Also project marginals onto `req[chans[j]]`
-    let anyChanged = true;
+    const columns = tupleMarginals(nextAllowed, chans.length);
     for (let j = 0; j < chans.length; j++) {
-      const mTags = new Map();
-      for (const tk of nextAllowed) {
-        const t = tk.split("\x00")[j];
-        if (!mTags.has(t)) mTags.set(t, GUARD_TOP);
-      }
-      const tr = tighten(chans[j], { kind: "union", tags: mTags, mustInspect: nextMust });
+      const tr = tighten(chans[j], { kind: "union", tags: columns[j], mustInspect: nextMust });
       if (tr.dead) return { changed: true, dead: true };
     }
-    return { changed: anyChanged, dead: false };
+    return { changed: true, dead: false };
   };
 
   const remapTupleConstraints = (fromCh, toCh) => {
@@ -2142,12 +2156,12 @@ function analyzeBlockReq(stmts, postReq, outerTypes, procGuards, resolvePlist, s
     for (const tc of tcList) {
       const colMap = tc.chans.map((c) => cols.indexOf(c));
       if (colMap.every((idx) => idx >= 0)) {
-        const key = colMap.map((idx) => t[idx]).join("\x00");
+        const key = tupleKey(colMap.map((idx) => t[idx]));
         if (!tc.allowed.has(key)) return false;
       } else if (colMap.some((idx) => idx >= 0)) {
         let anyOk = false;
         for (const tk of tc.allowed) {
-          const parts = tk.split("\x00");
+          const parts = tupleParts(tk);
           let ok = true;
           for (let k = 0; k < colMap.length; k++) {
             if (colMap[k] >= 0 && parts[k] !== t[colMap[k]]) {
@@ -2338,16 +2352,16 @@ function analyzeBlockReq(stmts, postReq, outerTypes, procGuards, resolvePlist, s
             if (matchedPositions.length < 2) continue;
             const projAllowed = new Set();
             for (const tk of tc.allowed) {
-              const parts = tk.split("\x00");
-              projAllowed.add(matchedPositions.map((m) => parts[m.tcPos]).join("\x00"));
+              const parts = tupleParts(tk);
+              projAllowed.add(tupleKey(matchedPositions.map((m) => parts[m.tcPos])));
             }
             // Exact `BITPROD` over `bpInfo.labels` matching `projAllowed`!
             const allowed = new Set();
             const cur = new Array(bpInfo.labels.length);
             const emit = (k) => {
               if (k === bpInfo.labels.length) {
-                const projKey = matchedPositions.map((m) => cur[m.fIdx]).join("\x00");
-                if (projAllowed.has(projKey)) allowed.add(cur.join("\x00"));
+                const projKey = tupleKey(matchedPositions.map((m) => cur[m.fIdx]));
+                if (projAllowed.has(projKey)) allowed.add(tupleKey(cur));
                 return;
               }
               for (const t of bpInfo.allTags[k]) {
@@ -2455,12 +2469,12 @@ function analyzeBlockReq(stmts, postReq, outerTypes, procGuards, resolvePlist, s
         // Intersect/join shared tuple constraints on `s.inputs` across all surviving branches
         for (const tc0 of surv[0].tupleConstraints) {
           if (!tc0.chans.every((c) => s.inputs.includes(c))) continue;
-          const key = tc0.chans.join("\x00");
+          const key = tupleKey(tc0.chans);
           let allHave = true;
           const unionAllowed = new Set(tc0.allowed);
           let must = tc0.mustInspect;
           for (let k = 1; k < surv.length; k++) {
-            const matchTc = surv[k].tupleConstraints.find((x) => x.chans.join("\x00") === key);
+            const matchTc = surv[k].tupleConstraints.find((x) => tupleKey(x.chans) === key);
             if (!matchTc) {
               allHave = false;
               break;
@@ -2603,7 +2617,7 @@ function analyzeBlockReq(stmts, postReq, outerTypes, procGuards, resolvePlist, s
                 if (gj && gj.kind === "union" && !gj.tags.has(cur[j])) return;
               }
               if (!tuplePassesTcList(cur, s.inputs, r.tupleConstraints)) return;
-              survivingTuples.add(cur.join("\x00"));
+              survivingTuples.add(tupleKey(cur));
               survArmIdxs.add(matchedIdx);
               for (let j = 0; j < m; j++) {
                 const gj = r.req.get(s.inputs[j]);
@@ -3246,7 +3260,7 @@ function compileSpecsToSwitches(
           // Check exact interprocedural/backward joint tuple constraints on `t`
           for (const { tc, colMap, allMapped } of branchInfo[b].mappedTcs) {
             if (allMapped) {
-              const key = colMap.map((idx) => t[idx]).join("\x00");
+              const key = tupleKey(colMap.map((idx) => t[idx]));
               if (!tc.allowed.has(key)) {
                 ok = false;
                 break;
@@ -3254,7 +3268,7 @@ function compileSpecsToSwitches(
             } else {
               let anyOk = false;
               for (const tk of tc.allowed) {
-                const parts = tk.split("\x00");
+                const parts = tupleParts(tk);
                 let match = true;
                 for (let k = 0; k < colMap.length; k++) {
                   if (colMap[k] >= 0 && parts[k] !== t[colMap[k]]) {
@@ -3717,12 +3731,8 @@ function compileSpecsToSwitches(
       for (const tc of bi.tupleConstraints) {
         if (tc.chans.filter((c) => constrainedSet.has(c)).length >= 2) {
           // Check if `tc` is strictly non-Cartesian across its channels
-          const margCounts = tc.chans.map((_, j) => {
-            const s = new Set();
-            for (const tk of tc.allowed) s.add(tk.split("\x00")[j]);
-            return s.size;
-          });
-          const cart = margCounts.reduce((a, b) => a * b, 1);
+          const columns = tupleMarginals(tc.allowed, tc.chans.length);
+          const cart = columns.reduce((n, tags) => n * tags.size, 1);
           if (tc.allowed.size < cart) return null;
         }
       }
