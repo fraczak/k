@@ -422,7 +422,8 @@ test("spec to switch preserves polymorphic selection through product presence ch
   `;
   const plan = planPolymorphicRelation(decodeObject(compileObjectBuffer(definitions + "select")));
   const { module } = compileObjectToKTVM(plan.carrierObject, plan.relation, plan.inputPattern);
-  const optimized = optimizeKTVM(module, { fuse: false, tables: false, unfold: false }).module;
+  const optimized = optimizeKTVM(module, { fuse: false, tables: false, unfold: false });
+  assert.ok(optimized.stats.simplify.specsConverted > 0, "must exercise spec to switch conversion");
   const input = patternFromFilter(definitions + "?{ list[index[]] indices, list[<{} 0, {} 1>] xs }");
   const output = patternFromFilter(definitions + "?list[<{} 0, {} 1>]");
   const list = items => items.reduceRight((cdr, car) =>
@@ -432,8 +433,8 @@ test("spec to switch preserves polymorphic selection through product presence ch
   for (const ids of [[], [0], [1], [1, 0, 1], [2], [0, 2]]) {
     const frame = encodeToWire(Value.product({ indices: list(ids.map(index)), xs: list(xs) }), input);
     const state = adaptPolymorphicInput(plan, frame);
-    const expected = ids.includes(2) ? null : encodeToWire(list(ids.map(i => xs[i])), output);
-    for (const program of [module, optimized]) {
+    const expected = ids.some(i => i >= xs.length) ? null : encodeToWire(list(ids.map(i => xs[i])), output);
+    for (const program of [module, optimized.module]) {
       const result = executeKTVMWire(program, state.wire);
       assert.equal(result.status, expected ? "OK" : "FAILED", `select([${ids}])`);
       if (expected) assert.deepEqual(restorePolymorphicOutput(plan, state, result.wire), expected);
