@@ -62,6 +62,20 @@ PATH="$(lean --print-prefix)/bin:$PATH" lean formal/UVM.lean
 The file prints the axioms used by each final theorem. The bit-vector
 checks use Lean's native reduction to verify the solver certificates.
 
+### Products in enveloped values
+
+[ProductEnvelope.lean](../formal/ProductEnvelope.lean) checks a
+[conditional preservation result](PRODUCT_ENVELOPES.md). Assume
+every product visited in the input has a closed node with exactly its
+fields. Given the stated refinement laws for unification, the judgment
+survives refinement and successful typed structural paths. Every typed
+projection on such an input finds its field. Unused alternatives may
+still contain open product nodes.
+
+Run `lean formal/ProductEnvelope.lean` and `node tests/code-derivation/product-envelope.mjs`.
+The latter compares examples with the K interpreter. The proof assumes
+the typing and refinement laws and does not verify their implementation.
+
 ### Provider protocols
 
 The separate [protocol development](../formal/Protocol.lean) checks the

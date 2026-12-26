@@ -63,8 +63,11 @@ written to a stream.
 
 ## Payload bits
 
-For a product, encode each field payload in canonical edge order, concatenated
-without separators or repeated field names.
+For a product, encode exactly the fields listed at that node of the
+incoming header, in canonical edge order, without separators or repeated
+field names. This holds for both product markers. An `open-product`
+marker allows later schema refinement. There is no payload for unlisted
+fields and no presence bit for a listed field.
 
 For a union with `n` tags, encode the selected tag's zero-based ordinal using:
 
@@ -116,9 +119,25 @@ constraints. This is graph normalization of the pattern, not compression of
 repeated payload subtrees.
 
 When encoding an enveloped runtime `Value`, `encodeToWire` uses the carried
-pattern by default, or an explicitly supplied compatible pattern. Open or
-incomplete patterns are refined against the value; closed graphs are
-canonicalized and encoded directly.
+pattern by default, or an explicitly supplied compatible pattern. It
+canonicalizes closed graphs and refines open or incomplete patterns
+against the value. At a visited product the header records all actual
+fields. Occurrences sharing one product node must agree on their labels.
+
+**Default product rule.** Close an open product node if and only if at least
+one occurrence of the value visits it. An unvisited node keeps its
+declared constraints. For example, encoding `{} |ok` under
+`<{} ok, {{} x, ...} other>` leaves the product under `other` open.
+If another path reaches that same node, its observed fields determine
+the product everywhere in the graph.
+
+The default encoder thus supplies [closed products at visited positions](../DOCS/PRODUCT_ENVELOPES.md).
+The format also permits an explicitly open marker at such a position.
+`encodeToWire(value, pattern, { preserveOpenProducts: true })` retains
+open markers while recording all observed fields. The lower-level
+[`frameEnvelopedWire`](../ktvm/wire.mjs) writes the supplied graph and
+payload bits directly. Readers that depend on the default rule need a
+guarantee from the producer or a check of the original envelope.
 
 ## Navigation and runtime values
 

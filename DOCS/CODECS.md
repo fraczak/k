@@ -83,6 +83,11 @@ requests validation by default.
 Use `patternFromFilter` to derive fixed schemas from K source. Codecs whose structure depends on external input,
 such as JSON, can derive document-specific patterns.
 
+The REPL can use the pattern returned by `parse` directly. An open
+product marker can therefore reach a relation even when the default
+[wire encoder](../codecs/WIRE_FORMAT.md#witness-derived-patterns) would close it.
+The product itself always has a definite set of fields.
+
 ## Complete example
 
 Save this as `codecs/yesno.mjs`. It maps `yes`/`no` to unit variants under

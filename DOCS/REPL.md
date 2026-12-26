@@ -22,9 +22,11 @@ shows compilation and execution costs for the selected engine.
 
 The terminal and web REPLs reuse compiled polymorphic relations within a
 session. When a compatible input envelope changes, the selected Wasm
-engine binds the new schema and runs the same kernel. A projection of an
-absent field in an open input can fail into the next ordered alternative.
-An incompatible closed schema raises a type error.
+engine binds the new schema and runs the same kernel. If the supplied
+product header is open and omits a field required by a projection,
+unification can add the requirement while the field stays absent from
+the value. The projection can then fail into the next ordered alternative.
+A closed header missing that field raises a type error before evaluation.
 
 ## Commands
 
