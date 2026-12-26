@@ -1136,19 +1136,19 @@ export class KTVMRuntime {
       const ch = inspectChans[j];
       const [kind, edges] = ch.consSchema[ch.consNodeId];
       if (kind !== "closed-union" || edges.length === 0) {
-        return this._failSwitch(node);
+        return this._failNode(node);
       }
       const w = choiceWidth(edges.length);
       let ord = 0;
       if (w > 0) {
         if (ch.length < w) {
           if (ch.isOpen) return { needPull: ch };
-          return this._failSwitch(node);
+          return this._failNode(node);
         }
         ord = ch.peekBits(w);
       }
       if (ord >= edges.length) {
-        return this._failSwitch(node);
+        return this._failNode(node);
       }
       tags[j] = edges[ord][0];
     }
@@ -1170,7 +1170,7 @@ export class KTVMRuntime {
       }
     }
     if (!chosenBody) chosenBody = node.defaultBody;
-    if (!chosenBody) return this._failSwitch(node);
+    if (!chosenBody) return this._failNode(node);
 
     const { scope, env, barriers, tokens } = node;
     this._retireNode(node);
@@ -1178,7 +1178,7 @@ export class KTVMRuntime {
     return null;
   }
 
-  _failSwitch(node) {
+  _failNode(node) {
     const outs = [...node.outputs];
     const ins = [...node.inputs];
     this._retireNode(node);
@@ -1394,9 +1394,12 @@ export class KTVMRuntime {
     // In /a q the sole input depends on the tag guard. Let the match
     // run before q can spawn another call. Leave buffered prefixes and
     // the choice of port in multi-input procedures to the callee.
-    const input = node.inputs[0];
-    if (node.inputs.length === 1 && input.isOpen && input.length === 0 && input.prod?.kind === "match") {
-      return { needStepNode: input.prod };
+    if (node.inputs.length === 1) {
+      const input = node.inputs[0];
+      if (input.isFailed) return this._failNode(node);
+      if (input.isOpen && input.length === 0 && input.prod?.kind === "match") {
+        return { needStepNode: input.prod };
+      }
     }
 
     const proc = this.procMap.get(node.target);
