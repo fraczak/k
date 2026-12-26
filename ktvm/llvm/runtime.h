@@ -2571,7 +2571,7 @@ static int ktvm_step_gate(KtvmRuntime *rt, KtvmNode *n) {
   return STEP_OK;
 }
 
-static void ktvm_fail_switch(KtvmRuntime *rt, KtvmNode *n) {
+static void ktvm_fail_node(KtvmRuntime *rt, KtvmNode *n) {
   int32_t out_cnt = n->out_count, in_cnt = n->in_count;
   KtvmChan **outs = n->outs, **ins = n->ins;
   ktvm_retire_node(rt, n);
@@ -2588,17 +2588,17 @@ static int ktvm_step_switch(KtvmRuntime *rt, KtvmNode *n) {
   for (int32_t j = 0; j < desc->num_inspect; j++) {
     if (!(desc->tested_mask & (1u << (uint32_t)j))) { tags[j] = -1; continue; }
     KtvmChan *ch = insp[j];
-    if (ch->status == CHAN_FAILED) { ktvm_fail_switch(rt, n); return STEP_OK; }
+    if (ch->status == CHAN_FAILED) { ktvm_fail_node(rt, n); return STEP_OK; }
     const KtvmSchemaNode *sn = &KTVM_SCHEMA_NODES[ch->cons_schema];
-    if (sn->kind != 1 || sn->num_edges == 0) { ktvm_fail_switch(rt, n); return STEP_OK; }
+    if (sn->kind != 1 || sn->num_edges == 0) { ktvm_fail_node(rt, n); return STEP_OK; }
     int32_t w = sn->width;
     if (w > 0 && ch->len < w) {
       if (ch->status == CHAN_OPEN) { rt->need_pull = ch; return STEP_NEED_PULL; }
-      ktvm_fail_switch(rt, n);
+      ktvm_fail_node(rt, n);
       return STEP_OK;
     }
     uint32_t ord = w > 0 ? ktvm_bd_peek_bits_at(ch, 0, w) : 0u;
-    if ((int32_t)ord >= sn->num_edges) { ktvm_fail_switch(rt, n); return STEP_OK; }
+    if ((int32_t)ord >= sn->num_edges) { ktvm_fail_node(rt, n); return STEP_OK; }
     tags[j] = KTVM_SCHEMA_EDGES[sn->edges_off + (int32_t)ord].tag_id;
   }
 
@@ -2612,7 +2612,7 @@ static int ktvm_step_switch(KtvmRuntime *rt, KtvmNode *n) {
     if (ok) { chosen = desc->arms[a].fn; break; }
   }
   if (!chosen) chosen = desc->default_fn;
-  if (!chosen) { ktvm_fail_switch(rt, n); return STEP_OK; }
+  if (!chosen) { ktvm_fail_node(rt, n); return STEP_OK; }
 
   KtvmScope *sc = n->scope;
   ktvm_retire_node(rt, n);
@@ -2855,6 +2855,18 @@ static int ktvm_step_spawn(KtvmRuntime *rt, KtvmNode *n) {
     if (all_done) {
       ktvm_token_settle(rt, after_tok);
       rt->after_settlements++;
+    }
+  }
+  /* Resolve a tag guard on the sole empty input, leaving the tail lazy. */
+  if (n->in_count == 1) {
+    KtvmChan *ch = n->ins[0];
+    if (ch->status == CHAN_FAILED) {
+      ktvm_fail_node(rt, n);
+      return STEP_OK;
+    }
+    if (ch->status == CHAN_OPEN && ch->len == 0 && ch->producer && ch->producer->kind == NK_MATCH) {
+      rt->need_step_node = ch->producer;
+      return STEP_NEED_NODE;
     }
   }
   KtvmBlockFn fn = (KtvmBlockFn)n->p0;

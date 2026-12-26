@@ -3383,7 +3383,7 @@
     (i32.const 0)
   )
 
-  (func $fail_switch (param $n i32) (result i32)
+  (func $fail_node (param $n i32) (result i32)
     (local $i i32)
     (local $cnt i32)
     (call $retire_node (local.get $n))
@@ -3461,7 +3461,7 @@
             (local.set $sid (i32.load (i32.add (local.get $ch) (i32.const 8))))
             (if (i32.or (i32.ne (call $schema_kind (local.get $sid)) (i32.const 1))
                   (i32.le_s (call $schema_num_edges (local.get $sid)) (i32.const 0)))
-              (then (return (call $fail_switch (local.get $n)))))
+              (then (return (call $fail_node (local.get $n)))))
             (local.set $w (call $schema_width (local.get $sid)))
             (local.set $ord (i32.const 0))
             (if (i32.gt_s (local.get $w) (i32.const 0))
@@ -3470,12 +3470,12 @@
                   (then
                     (if (i32.eq (i32.load (local.get $ch)) (i32.const 0))
                       (then (global.set $g_need_pull (local.get $ch)) (return (i32.const 1))))
-                    (return (call $fail_switch (local.get $n)))))
+                    (return (call $fail_node (local.get $n)))))
                 (local.set $ord (call $bd_peek_bits_at (local.get $ch) (i32.const 0) (local.get $w)))
               )
             )
             (if (i32.ge_u (local.get $ord) (call $schema_num_edges (local.get $sid)))
-              (then (return (call $fail_switch (local.get $n)))))
+              (then (return (call $fail_node (local.get $n)))))
             (i32.store (i32.add (local.get $tagsPtr) (i32.shl (local.get $j) (i32.const 2)))
               (call $schema_edge_tag (local.get $sid) (local.get $ord)))
           )
@@ -3520,7 +3520,7 @@
     (if (i32.lt_s (local.get $chosenFn) (i32.const 0))
       (then (local.set $chosenFn (local.get $defFn))))
     (if (i32.lt_s (local.get $chosenFn) (i32.const 0))
-      (then (return (call $fail_switch (local.get $n)))))
+      (then (return (call $fail_node (local.get $n)))))
 
     (local.set $sc (i32.load (i32.add (local.get $n) (i32.const 8))))
     (local.set $env (i32.load (i32.add (local.get $n) (i32.const 36))))
@@ -3885,6 +3885,7 @@
   )
 
   (func $step_spawn (param $n i32) (result i32)
+    (local $producer i32)
     (local $tok i32)
     (local $tokOutPtr i32)
     (local $tokOutCnt i32)
@@ -3936,6 +3937,19 @@
     (local.set $fnIdx (i32.load (i32.add (local.get $n) (i32.const 32))))
     (local.set $sc (i32.load (i32.add (local.get $n) (i32.const 8))))
     (local.set $inCnt (i32.load (i32.add (local.get $n) (i32.const 20))))
+    ;; Resolve a tag guard on the sole empty input, leaving the tail lazy.
+    (block $expand
+      (br_if $expand (i32.ne (local.get $inCnt) (i32.const 1)))
+      (local.set $ch (call $node_get_in (local.get $n) (i32.const 0)))
+      (if (i32.eq (i32.load (local.get $ch)) (i32.const 2)) ;; failed
+        (then (return (call $fail_node (local.get $n)))))
+      (br_if $expand (i32.load (local.get $ch)))           ;; closed
+      (br_if $expand (i32.load offset=44 (local.get $ch))) ;; buffered bits
+      (local.set $producer (i32.load offset=16 (local.get $ch)))
+      (br_if $expand (i32.eqz (local.get $producer)))
+      (br_if $expand (i32.ne (i32.load (local.get $producer)) (i32.const 5))) ;; match
+      (global.set $g_need_step_node (local.get $producer))
+      (return (i32.const 3)))
     (local.set $outCnt (i32.load (i32.add (local.get $n) (i32.const 28))))
     (local.set $env (call $alloc (i32.shl (i32.add (local.get $inCnt) (local.get $outCnt)) (i32.const 2))))
     (if (i32.gt_s (local.get $inCnt) (i32.const 0))

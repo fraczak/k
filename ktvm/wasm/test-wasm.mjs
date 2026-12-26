@@ -14,6 +14,7 @@
  */
 
 import assert from "node:assert/strict";
+import { checkGuardedCall, guardedCalls } from "../../tests/helpers/ktvm-guarded-call.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -342,6 +343,13 @@ proc @main(%in: $bits) -> (%out: $bits) {
   assert.equal(r01.status, "OK");
   assert.deepEqual(plainValue(r01.value), plainValue(bitsFromStr("1")));
   assert.equal(r01.telemetry.specRollbacks, 0);
+});
+
+await test("Wasm resolves tag guards before expanding mutual recursion", async () => {
+  for (const { source, status } of guardedCalls) {
+    const runner = await instantiateKTVMWasm(await compileKTVMToWasm(parseModule(source)));
+    checkGuardedCall((wire, opts) => runner.executeWire(wire, opts), status);
+  }
 });
 
 await test("Wasm slab allocator recycles retired nodes, channels, and child scopes in constant memory", async () => {
