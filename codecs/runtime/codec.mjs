@@ -655,11 +655,13 @@ function refinePatternForValue(pattern, value, { preserveOpenProducts = false } 
     }
 
     if (baseNode.kind === NODE_KIND.CLOSED_PRODUCT || baseNode.kind === NODE_KIND.OPEN_PRODUCT) {
-      if (!preserveOpenProducts) result.kind = NODE_KIND.CLOSED_PRODUCT;
       const values = occurrences.get(patternNodeId) || [];
       const explicit = new Map(baseNode.edges.map((edge) => [edge.label, edge.target]));
       let labels = [...explicit.keys()].sort();
       if (values.length > 0) {
+        // Only an actual occurrence fixes the field set. A node under an
+        // unselected tag can still have an occurrence through a shared edge.
+        if (!preserveOpenProducts) result.kind = NODE_KIND.CLOSED_PRODUCT;
         const actual = sameSortedKeys(values, "product pattern", (node) => {
           if (!isProduct(node)) throw new Error("Expected Product while refining product pattern");
           return Object.keys(node.product);
