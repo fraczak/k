@@ -22,6 +22,7 @@
  */
 
 import assert from "node:assert/strict";
+import { checkGuardedCall, guardedCall } from "../tests/helpers/ktvm-guarded-call.mjs";
 import { Value } from "../Value.mjs";
 import { encodeToWire, decodeWire, propertyListToPattern } from "../codecs/runtime/prefix-codec.mjs";
 import {
@@ -1065,6 +1066,11 @@ test("spec: (a) local mismatch rolls back bit-exact replay; (b) upstream failure
   assert.equal(rAbort.status, "FAILED");
   assert.equal(rAbort.telemetry.specUpstreamAborts, 1);
   assert.equal(rAbort.telemetry.specRollbacks, 0, "upstream failure must NOT roll back to branch 1");
+});
+
+test("spawn resolves its tag guard before expanding mutual recursion", () => {
+  const mod = parseModule(guardedCall);
+  checkGuardedCall((wire, opts) => executeKTVMWire(mod, wire, opts));
 });
 
 test("after %tok sequential sibling settlement bounds peak active nodes on binary tree recursion", () => {

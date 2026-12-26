@@ -12,6 +12,7 @@
  */
 
 import assert from "node:assert/strict";
+import { checkGuardedCall, guardedCall } from "../../tests/helpers/ktvm-guarded-call.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -393,6 +394,12 @@ try {
     assert.equal(failRes.status, "FAILED");
     assert.equal(failRes.telemetry.specUpstreamAborts, 1);
     assert.equal(failRes.telemetry.specRollbacks, 0);
+  });
+
+  await test("Native backend resolves tag guards before expanding mutual recursion", () => {
+    const exe = path.join(tmpDir, "guarded-call");
+    compileKTVMToExecutable(parseModule(guardedCall), exe, { optimize: false });
+    checkGuardedCall((wire, opts) => executeKTVMExecutable(exe, wire, opts));
   });
 
   await test("Native slab allocator & strict mux->demux fusion bound nodes and buffers on Karatsuba & spec stress", async () => {
