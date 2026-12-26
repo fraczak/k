@@ -22,7 +22,7 @@
  */
 
 import assert from "node:assert/strict";
-import { checkGuardedCall, guardedCall } from "../tests/helpers/ktvm-guarded-call.mjs";
+import { checkGuardedCall, guardedCalls } from "../tests/helpers/ktvm-guarded-call.mjs";
 import { Value } from "../Value.mjs";
 import { encodeToWire, decodeWire, propertyListToPattern } from "../codecs/runtime/prefix-codec.mjs";
 import {
@@ -1069,8 +1069,10 @@ test("spec: (a) local mismatch rolls back bit-exact replay; (b) upstream failure
 });
 
 test("spawn resolves its tag guard before expanding mutual recursion", () => {
-  const mod = parseModule(guardedCall);
-  checkGuardedCall((wire, opts) => executeKTVMWire(mod, wire, opts));
+  for (const { source, status } of guardedCalls) {
+    const mod = parseModule(source);
+    checkGuardedCall((wire, opts) => executeKTVMWire(mod, wire, opts), status);
+  }
 });
 
 test("after %tok sequential sibling settlement bounds peak active nodes on binary tree recursion", () => {
