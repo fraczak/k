@@ -1391,6 +1391,14 @@ export class KTVMRuntime {
       this.telemetry.afterSettlements += 1;
     }
 
+    // In /a q the sole input depends on the tag guard. Let the match
+    // run before q can spawn another call. Leave buffered prefixes and
+    // the choice of port in multi-input procedures to the callee.
+    const input = node.inputs[0];
+    if (node.inputs.length === 1 && input.isOpen && input.length === 0 && input.prod?.kind === "match") {
+      return { needStepNode: input.prod };
+    }
+
     const proc = this.procMap.get(node.target);
     if (!proc) throw new Error(`Unknown proc '${node.target}'`);
 

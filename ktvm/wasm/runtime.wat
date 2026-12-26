@@ -3885,6 +3885,7 @@
   )
 
   (func $step_spawn (param $n i32) (result i32)
+    (local $producer i32)
     (local $tok i32)
     (local $tokOutPtr i32)
     (local $tokOutCnt i32)
@@ -3936,6 +3937,17 @@
     (local.set $fnIdx (i32.load (i32.add (local.get $n) (i32.const 32))))
     (local.set $sc (i32.load (i32.add (local.get $n) (i32.const 8))))
     (local.set $inCnt (i32.load (i32.add (local.get $n) (i32.const 20))))
+    ;; Resolve a tag guard on the sole empty input, leaving the tail lazy.
+    (block $expand
+      (br_if $expand (i32.ne (local.get $inCnt) (i32.const 1)))
+      (local.set $ch (call $node_get_in (local.get $n) (i32.const 0)))
+      (br_if $expand (i32.load (local.get $ch)))           ;; settled
+      (br_if $expand (i32.load offset=44 (local.get $ch))) ;; buffered bits
+      (local.set $producer (i32.load offset=16 (local.get $ch)))
+      (br_if $expand (i32.eqz (local.get $producer)))
+      (br_if $expand (i32.ne (i32.load (local.get $producer)) (i32.const 5))) ;; match
+      (global.set $g_need_step_node (local.get $producer))
+      (return (i32.const 3)))
     (local.set $outCnt (i32.load (i32.add (local.get $n) (i32.const 28))))
     (local.set $env (call $alloc (i32.shl (i32.add (local.get $inCnt) (local.get $outCnt)) (i32.const 2))))
     (if (i32.gt_s (local.get $inCnt) (i32.const 0))

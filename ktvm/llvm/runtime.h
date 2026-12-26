@@ -2857,6 +2857,14 @@ static int ktvm_step_spawn(KtvmRuntime *rt, KtvmNode *n) {
       rt->after_settlements++;
     }
   }
+  /* Resolve a tag guard on the sole empty input, leaving the tail lazy. */
+  if (n->in_count == 1) {
+    KtvmChan *ch = n->ins[0];
+    if (ch->status == CHAN_OPEN && ch->len == 0 && ch->producer && ch->producer->kind == NK_MATCH) {
+      rt->need_step_node = ch->producer;
+      return STEP_NEED_NODE;
+    }
+  }
   KtvmBlockFn fn = (KtvmBlockFn)n->p0;
   int32_t in_cnt = n->in_count, out_cnt = n->out_count;
   void *stack_env[32];
