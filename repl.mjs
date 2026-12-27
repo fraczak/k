@@ -21,7 +21,7 @@ import {
   DEFAULT_REPL_ENGINE, REPL_ENGINES, REPL_ENGINE_ALIASES, REPL_ENGINE_NAMES,
   resolveEngine
 } from "./repl-engines.mjs";
-import { exportPatternGraph } from "./codecs/runtime/codec.mjs";
+import { exportPatternGraph, withEffectiveProducts } from "./codecs/runtime/codec.mjs";
 import { encodeToWire } from "./codecs/runtime/prefix-codec.mjs";
 import { UnsupportedPolymorphicRelationError } from "./codecs/runtime/polymorphic-wire.mjs";
 import { patternToPropertyList } from "./codecs/runtime/pattern-json.mjs";
@@ -1540,7 +1540,7 @@ function compileSnippetArtifacts(source, state, sourceName = "<repl>") {
 }
 
 function expressionInput(mainRel, state) {
-  let inputValue = state.value ?? emptyValue();
+  let inputValue = withEffectiveProducts(state.value ?? emptyValue());
   if (mainRel.typePatternGraph && mainRel.def.patterns) {
     const graph = mainRel.typePatternGraph;
     const nodeId = graph.find(mainRel.def.patterns[0]);
@@ -1603,9 +1603,7 @@ async function executeExpressionWithPolymorphicWasm(annotated, state) {
   if (!main || !relationId) return null;
   const contract = relationBoundaryPropertyList(main);
   if (isClosedPlist(input.pattern) && isClosedPlist(contract)) return null;
-  // The original input envelope is part of the request. Binding it in
-  // expressionInput would add fields before the wire adapter sees the value.
-  const inputWire = encodeToWire(input, input.pattern, { preserveOpenProducts: true });
+  const inputWire = encodeToWire(input, input.pattern);
   const key = JSON.stringify([state.engine, relationId, contract]);
   const cache = state.polymorphicRunners;
   const cached = cache.get(key);

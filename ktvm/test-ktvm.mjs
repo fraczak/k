@@ -23,9 +23,12 @@
 
 import assert from "node:assert/strict";
 import { checkGuardedCall, guardedCalls } from "../tests/helpers/ktvm-guarded-call.mjs";
+import { compileObject, hydrateObject } from "../object.mjs";
 import { Value } from "../Value.mjs";
 import { encodeToWire, decodeWire, propertyListToPattern } from "../codecs/runtime/prefix-codec.mjs";
 import {
+  compileKIRToKTVM,
+  optimizeKTVM,
   KTVM_FORMAT,
   KTVM_VERSION,
   KTVMSyntaxError,
@@ -1068,11 +1071,103 @@ test("spec: (a) local mismatch rolls back bit-exact replay; (b) upstream failure
   assert.equal(rAbort.telemetry.specRollbacks, 0, "upstream failure must NOT roll back to branch 1");
 });
 
+test("a repeated tag test inside a choice must leave its fallback reachable", () => {
+  const source = "< { <.x /a, {}> a, <.x /a, {}> b } {} |yes, {} |no >";
+  const input = [["closed-product", [["x", 1]]], ["closed-union", [["a", 2], ["b", 2]]], ["closed-product", []]];
+  const object = hydrateObject(compileObject(source));
+  const { module } = compileKIRToKTVM(object, null, input);
+  for (const tag of ["a", "b"]) {
+    const value = Value.product({ x: Value.variant(tag, UNIT) });
+    const result = executeKTVMWire(module, encodeToWire(value, input));
+    assert.equal(result.value.tag, "yes");
+  }
+});
+
+test("KIR lowering respects strict composition and product order around recursive calls", () => {
+  const input = [["closed-union", [["a", 1], ["b", 1]]], ["closed-product", []]];
+  const wire = encodeToWire(Value.variant("b", UNIT), input);
+  const cases = [
+    ["loop <>", "pending"],
+    ["loop <>", "pending", "loop = ?X other ?X; other = ?X loop ?X;"],
+    ["loop <>", "pending", "loop = ?<{} a, {} b> /b |b loop ?<{} a, {} b>;"],
+    ["loop <>", "pending", "loop = ?<{} a, {} b> < /a |b, /b |a > loop ?<{} a, {} b>;"],
+    ["{/a z, loop a}", "done", "loop = ?<{} a, {} b> /b |b loop ?<{} a, {} b>;"],
+    ["loop |b /a", "pending"],
+    ["<> loop", "done"],
+    ["{loop z, /a a}", "pending"],
+    ["{/a z, loop a}", "done"],
+    ["{loop a, /a b, /b c}", "pending"],
+    ["{loop a, /a z}", "pending"],
+    ["{/a a, loop z}", "done"]
+  ];
+  for (const [first, expected, def = "loop = ?X loop ?X;"] of cases) {
+    const source = `${def} < ${first} {} |yes, {} |no >`;
+    const object = hydrateObject(compileObject(source));
+    for (const preserveCallOrder of [false, true]) {
+      const { module } = compileKIRToKTVM(object, null, input, { preserveCallOrder });
+      for (const target of [module, optimizeKTVM(module).module]) {
+        const run = () => executeKTVMWire(target, wire, { quota: { maxSteps: 1000 } });
+        if (expected === "pending") {
+          assert.throws(run, err => err.quotaKind === "maxSteps", source);
+        } else {
+          assert.equal(run().value.tag, "no", source);
+        }
+      }
+    }
+  }
+});
+
+test("checking a field and rebuilding the same product need not make recursion progress", () => {
+  const input = [["closed-product", [["x", 1], ["y", 1]]],
+    ["closed-union", [["a", 2], ["b", 2]]], ["closed-product", []]];
+  const b = Value.variant("b", UNIT);
+  const wire = encodeToWire(Value.product({ x: b, y: b }), input);
+  for (const step of ["{.x /b |b x, .y y}", "{.x /b check, () value} .value"]) {
+    const source = `
+      pair[] = {<{} a, {} b> = B x, B y};
+      loop = ?pair[] ${step} loop ?pair[];
+      <loop <> {} |yes, {} |no>
+    `;
+    const { module } = compileKIRToKTVM(hydrateObject(compileObject(source)), null, input);
+    for (const target of [module, optimizeKTVM(module).module]) {
+      assert.throws(() => executeKTVMWire(target, wire, { quota: { maxSteps: 1000 } }),
+        error => error.quotaKind === "maxSteps", step);
+    }
+  }
+});
+
 test("spawn resolves its tag guard before expanding mutual recursion", () => {
   for (const { source, status } of guardedCalls) {
     const mod = parseModule(source);
     checkGuardedCall((wire, opts) => executeKTVMWire(mod, wire, opts), status);
   }
+});
+
+test("after %tok follows a sibling output spliced before its producer runs", () => {
+  const mod = `
+    ktvm 0.1 mono entry @pair;
+    schema $bits = union { 0: $bits, 1: $bits, _: unit };
+    proc @id(%x: $bits) -> (%out: $bits) {
+      splice %x -> %out;
+    }
+    proc @pair(%x: $bits, %y: $bits) -> (%out: $bits) {
+      chan %a : $bits;
+      chan %b : $bits;
+      chan %c : $bits;
+      chan %d : $bits;
+      barrier %done;
+      spawn @id(%x) -> (%a) as %first;
+      splice %a -> %b;
+      splice %b -> %c;
+      drain %c : $bits -> %done;
+      spawn @id(%y) -> (%d) after %first;
+      gate %done, %d -> %out;
+    }
+  `;
+  const res = executeKTVM(mod, [bitsFromString("01"), bitsFromString("110")]);
+  assert.equal(res.status, "OK");
+  assert.equal(bitsToString(res.value), "110");
+  assert.equal(res.telemetry.afterSettlements, 1);
 });
 
 test("after %tok sequential sibling settlement bounds peak active nodes on binary tree recursion", () => {

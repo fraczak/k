@@ -17,7 +17,7 @@ import {
   specializeObjectRelations
 } from "@fraczak/k/backend-api.mjs";
 import { makeWireValidator } from "@fraczak/k/codecs/runtime/prefix-codec.mjs";
-import { intersectPropertyListPatterns } from "@fraczak/k/codecs/runtime/codec.mjs";
+import { intersectPropertyListPatterns, withEffectiveProducts } from "@fraczak/k/codecs/runtime/codec.mjs";
 import { adaptPolymorphicInput, restorePolymorphicOutput } from "@fraczak/k/codecs/runtime/polymorphic-wire.mjs";
 import { propertyListToFilter } from "@fraczak/k/codecs/runtime/show-value.mjs";
 import { parse } from "@fraczak/k/index.mjs";
@@ -1080,6 +1080,7 @@ async function instantiateWasmArtifact(wasmBuffer) {
   }
 
   function executeValue(inputValue, options = {}) {
+    inputValue = withEffectiveProducts(inputValue);
     if (plan) {
       try {
         const result = execute(encodeToWire(inputValue), options);

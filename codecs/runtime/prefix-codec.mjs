@@ -505,7 +505,7 @@ function makeWireValidator(propertyList) {
   return validator;
 }
 
-function validatePackedPayload(reader, pattern) {
+function validatePackedPayload(reader, pattern, products = null, checkPadding = true) {
   // An active node can recur only after the scan has consumed input.
   const activeAt = new Float64Array(pattern.nodes.length).fill(-1);
   const stack = [];
@@ -530,6 +530,7 @@ function validatePackedPayload(reader, pattern) {
     if (node.kind !== NODE_KIND.CLOSED_PRODUCT && node.kind !== NODE_KIND.OPEN_PRODUCT) {
       throw new Error("Expected a concrete wire pattern");
     }
+    if (node.kind === NODE_KIND.OPEN_PRODUCT) products?.add(id);
 
     while (stack.length > 0) {
       const top = stack[stack.length - 1];
@@ -543,10 +544,24 @@ function validatePackedPayload(reader, pattern) {
     }
     if (stack.length === 0) break;
   }
+  if (!checkPadding) return;
   if ((reader.buffer.length - reader.byteOffset) * 8 - reader.bitOffset >= 8) {
     throw new Error("Extra trailing bytes after wire payload");
   }
   reader.assertZeroPadding();
+}
+
+// The transmitted product edges are the complete field set at each
+// occurrence. A node reached through any path is fixed everywhere it is
+// shared. Keep node numbers, union ordinals and payload offsets unchanged.
+export function effectiveWirePattern(buffer, header, payloadStart) {
+  if (!header.some(([kind]) => kind === "open-product")) return header;
+  const reader = new BitReader(buffer);
+  reader.byteOffset = Math.floor(payloadStart / 8);
+  reader.bitOffset = payloadStart % 8;
+  const products = new Set();
+  validatePackedPayload(reader, propertyListToPattern(header), products, false);
+  return header.map((node, id) => products.has(id) ? ["closed-product", node[1]] : node);
 }
 
 function readBitsAt(buffer, bitOffset, width) {
@@ -896,9 +911,11 @@ function decodeWire(buffer, options = {}) {
     throw new Error("Wire input must be a Buffer");
   }
   const reader = new BitReader(buffer);
-  const patternPropertyList = patternFromKValue(
+  const header = patternFromKValue(
     decodeNode(reader, CORE_PATTERN_PATTERN, 0)
   );
+  const valBitOffset = reader.byteOffset * 8 + reader.bitOffset;
+  const patternPropertyList = effectiveWirePattern(buffer, header, valBitOffset);
   const pattern = propertyListToPattern(patternPropertyList);
 
   if (options.eager) {
@@ -915,7 +932,6 @@ function decodeWire(buffer, options = {}) {
     };
   }
 
-  const valBitOffset = reader.byteOffset * 8 + reader.bitOffset;
   if (options.validate === true || options.trusted === false) {
     validatePackedPayload(reader, pattern);
   } else {

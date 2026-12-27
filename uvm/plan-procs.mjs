@@ -3,9 +3,9 @@
  *
  * Transforms `mod.procs` from a validated `mono` kTVM module into an execution-ready
  * UVM IR with:
- *   1. Closed-product `proc` port unboxing (up to 8 fields) + thin `@__uvm_entry` wrapper
- *   2. Exact producer-before-consumer topological sorting on every DAG block
- *   3. Peephole optimizations:
+ *   1. Optional closed-product `proc` port unboxing (up to 8 fields) + entry wrapper
+ *   2. Producer-before-consumer scheduling, including lowering gates to moves
+ *   3. Optional peephole optimizations:
  *        - `mux -> [gate/splice] -> demux` tuple elimination
  *        - `mux + wrap |tag` -> `wrap_mux` (`UTAG_FUSED_PROD`)
  *        - `match /tag + demux` -> `match_demux`
@@ -70,10 +70,8 @@ function uniquifyProcChannels(proc) {
  * Step 1: Unbox non-IMM closed-product ports (1..8 fields) on internal procedures.
  * Keeps a 1-in, 1-out entry procedure by wrapping the original entry if unboxed.
  */
-function unboxProductPorts(procs, entryName, schemaInfo, noUnboxSet = new Set()) {
+function unboxProductPorts(cloned, entryName, schemaInfo, noUnboxSet) {
   const { schemaNodes, internSchemaExpr } = schemaInfo;
-  const cloned = procs.map((p) => cloneAst(p));
-  for (const p of cloned) uniquifyProcChannels(p);
   const procMap = new Map(cloned.map((p) => [p.name, p]));
   let gensym = 0;
   const fresh = (prefix) => `%ub_${prefix}_${gensym++}`;
@@ -491,6 +489,10 @@ function topoSortBlock(stmts, availIn, where) {
         body: topoSortBlock(br.body, new Set(s.inputs), `${where}/sp${idx}`)
       }));
       sorted.push({ ...s, branches: sortedBranches });
+    } else if (s.op === "gate") {
+      // Scheduling has placed every drain of this barrier before the gate.
+      // Its remaining effect is a move, even with peepholes disabled.
+      sorted.push({ op: "splice", src: s.src, dst: s.dst });
     } else {
       sorted.push(s);
     }
@@ -559,10 +561,8 @@ function countProcChanOccurrences(stmts, counts = new Map()) {
 
 /**
  * Step 3: Peephole optimizations on topologically sorted blocks:
- *   - Eliminate `gate %bar, %src -> %dst` into `splice %src -> %dst` (topological sort
- *     has already placed all `drain -> %bar` statements ahead of `gate`!)
  *   - Propagate single-use local `splice %a -> %b` within the same block so adjacent
- *     `mux -> gate -> demux` and `mux -> wrap` expose direct connections
+ *     `mux -> splice -> demux` and `mux -> wrap` expose direct connections
  *   - Eliminate single-use `mux (...) -> %p` + `demux %p -> (...)` in the same block
  *   - Fuse single-use `mux (...) -> %p` + `wrap |tag %p -> %u` (`STRUCT`) into `wrap_mux`
  *   - Fuse `match /tag %u -> %p` + single-use `demux %p -> (...)` (`STRUCT`) into `match_demux`
@@ -570,9 +570,6 @@ function countProcChanOccurrences(stmts, counts = new Map()) {
 function optimizeBlockPeepholes(stmts, procPortSet, occCounts, chanSchemas, schemaNodes) {
   // Recurse into nested blocks first
   let list = stmts.map((s) => {
-    if (s.op === "gate") {
-      return { op: "splice", src: s.src, dst: s.dst };
-    }
     if (s.op === "switch") {
       return {
         ...s,
@@ -1175,7 +1172,7 @@ function annotatePerceusBlock(stmts, liveAfter) {
   return live;
 }
 
-export function planProcs(mod, schemaInfo, { providerProcs = [] } = {}) {
+export function planProcs(mod, schemaInfo, { providerProcs = [], optimize = true } = {}) {
   const { schemaNodes } = schemaInfo;
   const boxedProcs = new Set(providerProcs);
   for (const k of mod.kernels || []) {
@@ -1183,7 +1180,11 @@ export function planProcs(mod, schemaInfo, { providerProcs = [] } = {}) {
       if (b.term?.op === "handoff") boxedProcs.add(b.term.target);
     }
   }
-  const { procs, entryName } = unboxProductPorts(mod.procs || [], schemaInfo.entryName, schemaInfo, boxedProcs);
+  const cloned = (mod.procs || []).map(p => cloneAst(p));
+  for (const p of cloned) uniquifyProcChannels(p);
+  const { procs, entryName } = optimize
+    ? unboxProductPorts(cloned, schemaInfo.entryName, schemaInfo, boxedProcs)
+    : { procs: cloned, entryName: schemaInfo.entryName };
 
   const chanSchemasMap = new Map();
   for (const p of procs) {
@@ -1215,12 +1216,13 @@ export function planProcs(mod, schemaInfo, { providerProcs = [] } = {}) {
   };
 
   for (const p of procs) {
-    const cs = chanSchemasMap.get(p.name);
     p.body = topoSortBlock(p.body, new Set(p.inputs.map((x) => x.name)), p.name);
-    const portSet = new Set([...p.inputs.map((x) => x.name), ...p.outputs.map((x) => x.name)]);
-    const occ = countProcChanOccurrences(p.body);
-    for (const pt of portSet) occ.set(pt, (occ.get(pt) || 0) + 2);
-    p.body = optimizeBlockPeepholes(p.body, portSet, occ, cs, schemaNodes);
+    if (optimize) {
+      const portSet = new Set([...p.inputs.map((x) => x.name), ...p.outputs.map((x) => x.name)]);
+      const occ = countProcChanOccurrences(p.body);
+      for (const pt of portSet) occ.set(pt, (occ.get(pt) || 0) + 2);
+      p.body = optimizeBlockPeepholes(p.body, portSet, occ, chanSchemasMap.get(p.name), schemaNodes);
+    }
     markDemuxSplit(p.body);
   }
 

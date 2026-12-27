@@ -244,6 +244,7 @@ export function compileMonoModuleToUVMC(
     entry = null,
     validate = true,
     verifyTables = true,
+    optimize = true,
     runtimeHeader,
     providerSlots = null
   } = {}
@@ -258,7 +259,7 @@ export function compileMonoModuleToUVMC(
   const schemaInfo = analyzeSchemas(mod, { entry });
   const { schemaNodes, tagStrings, internTag, internSchemaExpr } = schemaInfo;
   const hosted = Boolean(providerSlots?.byProc.size);
-  const procPlan = planProcs(mod, schemaInfo, { providerProcs: providerSlots?.byProc.keys() });
+  const procPlan = planProcs(mod, schemaInfo, { providerProcs: providerSlots?.byProc.keys(), optimize });
   const { procs, procByName } = procPlan;
 
   for (const p of procs) {

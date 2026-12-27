@@ -639,7 +639,7 @@ assert.match(output[1], /\(ktvm-wasm\)/);
       parse(name) { return decodeWire(fixtures[name], { eager: true }).value; }
     }, "presence.mjs");
     await evaluateInput(`lookup = ${PRESENCE_RELATION};`, presenceState);
-    for (const [index, name] of ["missing", "present", "missing"].entries()) {
+    for (const [index, name] of ["openPresent", "present", "openPresent"].entries()) {
       await evaluateInput(`:input presence.mjs ${name}`, presenceState);
       await evaluateInput("lookup", presenceState);
       assert.equal(presenceState.lastTiming.engine, engine);
@@ -647,8 +647,10 @@ assert.match(output[1], /\(ktvm-wasm\)/);
       if (index === 0) assert.ok(presenceState.lastTiming.backendCompileMs > 0);
       else assert.equal(presenceState.lastTiming.backendCompileMs, 0);
     }
-    await evaluateInput(":input presence.mjs closedMissing", presenceState);
-    await assert.rejects(() => evaluateInput("lookup", presenceState), /contradicts the relation contract/);
+    for (const name of ["missing", "openEmpty", "closedMissing"]) {
+      await evaluateInput(":input presence.mjs " + name, presenceState);
+      await assert.rejects(() => evaluateInput("lookup", presenceState), /contradicts the relation contract/);
+    }
 
     await evaluateInput("lookup = {} |updated;", presenceState);
     await evaluateInput(":input presence.mjs missing", presenceState);

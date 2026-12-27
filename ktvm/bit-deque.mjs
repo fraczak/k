@@ -104,6 +104,7 @@ export class BitDeque {
 
     this.prod = prod;
     this.cons = cons;
+    this.forwardedTo = null; // A splice can move an outstanding producer to another channel.
     this.scope = scope;
     this.quota = quota;
     this.retired = false;

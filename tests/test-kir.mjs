@@ -1,6 +1,7 @@
 import assert from "node:assert";
 import { compileLibraryBuffer, compileObjectBuffer, decodeObject } from "../object.mjs";
-import { objectToKIRP, retypeObjectRelation, retypeObjectRelationForBackend } from "../kir.mjs";
+import { compileKIRToKTVM } from "../ktvm/lower-kir.mjs";
+import { objectToKIRP, resolveRelation, retypeObjectRelation, retypeObjectRelationForBackend } from "../kir.mjs";
 import {
   objectToKIRP as backendObjectToKIRP,
   objectToKVMArtifact,
@@ -94,5 +95,18 @@ const libraryKir = objectToKIRP(library);
 assert.equal(libraryKir.kind, "library");
 assert.equal(libraryKir.main, null);
 assert(Object.values(libraryKir.rels).some((rel) => rel.body.op === "vid"));
+
+// Executables keep source names as keys, while libraries may already
+// have the canonical name as a key.
+{
+  const canonical = helperObject.relAlias.pick;
+  const input = [["closed-product", [["x", 1]]], ["closed-product", []]];
+  const local = resolveRelation(helperObject, "pick");
+  assert.equal(resolveRelation(helperObject, canonical).rel, local.rel);
+  const source = objectToKIRP(helperObject);
+  assert.equal(compileKIRToKTVM(source, canonical, input).entry,
+    compileKIRToKTVM(source, "pick", input).entry);
+  assert.throws(() => resolveRelation(helperObject, "toString"), /not found/);
+}
 
 console.log("OK");

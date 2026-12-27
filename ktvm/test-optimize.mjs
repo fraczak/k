@@ -404,7 +404,7 @@ test("Graceful wide-alphabet fallback on lib/djson.k parse_json stays strictly i
   }
 });
 
-test("spec to switch preserves polymorphic selection through product presence checks", () => {
+test("spec to switch preserves polymorphic selection on closed product fields", () => {
   const definitions = `
     index[] = < {} here, I next > = I;
     list[X] = < { X car, L cdr } cons, {} nil > = L;

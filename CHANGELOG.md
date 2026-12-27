@@ -7,10 +7,30 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [11.0.0] — 2026-12-27 — Product envelopes and polymorphic compilation
+
+- **Breaking change.** [Enveloped values](DOCS/PRODUCT_ENVELOPES.md) close
+  every product reached by the payload before binding, including when
+  the supplied header is open. Missing required fields cause a type error
+  before ordered choice. Unvisited product nodes remain refinable. The
+  wire format is unchanged. Rebuild version 2 polymorphic Wasm modules
+  and native sidecars with their kernels. Version 3 uses direct fields.
+
 - **Breaking change.** In [textual K values](DOCS/TEXTUAL_VALUES.md),
   `"hello"` now constructs a Unicode `string[]`. Write `hello` or `'hello'`
   for a unit variant. `k-print` and the JavaScript `printValue` API use
   the same notation. K relation source and the binary format are unchanged.
+
+- Add an experimental [factorization API](factorization/README.md) for
+  compiling a polymorphic relation once and adapting each incoming
+  envelope. Compare kVM, kTVM and uVM against the reference interpreter.
+- Preserve the binding between input and output patterns during
+  envelope-free evaluation. Keep open unions refinable during specialization.
+- Fix kTVM handling of internal tags and pending guards on recursive calls.
+- Document [foreign binding contexts](DOCS/FOREIGN_RELATIONS_DESIGN.md)
+  and [provider protocols](foreign/README.md).
+- Run quick checks on `npm test` and before publication. Run the full suite
+  with `npm run test:full` and in CI.
 
 ## [10.0.0] — 2026-12-14 — uVM embedding and binary64 wire layout
 

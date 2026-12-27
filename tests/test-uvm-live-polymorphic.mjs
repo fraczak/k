@@ -64,8 +64,10 @@ assert.deepEqual(treeCase.direct.execute(treeInput).wire,
 treeCase.direct.close();
 
 const fixtures = presenceFixtures();
-const presence = await compare(PRESENCE_RELATION, [fixtures.missing, fixtures.present, fixtures.openEmpty]);
-assert.equal(decodeWire(presence.direct.execute(fixtures.missing).wire).value.tag, "missing");
+const presence = await compare(PRESENCE_RELATION, [fixtures.openPresent, fixtures.present]);
+assert.equal(decodeWire(presence.direct.execute(fixtures.openPresent).wire).value.tag, "found");
+assert.throws(() => presence.direct.execute(fixtures.missing), PolymorphicSchemaError);
+assert.throws(() => presence.direct.execute(fixtures.openEmpty), PolymorphicSchemaError);
 assert.throws(() => presence.direct.execute(fixtures.closedMissing), PolymorphicSchemaError);
 presence.direct.close();
 
@@ -94,7 +96,7 @@ const row = encodeToWire(Value.product({ shade: tag("blue"), x: unit }), [
   ["open-product", [["shade", 1], ["x", 2]]],
   ["closed-union", [["blue", 2], ["red", 2]]],
   empty
-]);
+], { preserveOpenProducts: true });
 const rowCase = await compare("?{X x, ...} ()", [row]);
 assert.equal(decodeWire(rowCase.direct.execute(row).wire).value.product.shade.tag, "blue");
 rowCase.direct.close();

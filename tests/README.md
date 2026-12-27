@@ -16,6 +16,12 @@ client. The source parser and runtime can run without a browser.
 | `npm run test:backends` | Both backend suites |
 | `npm --prefix k-vscode test` | Editor grammar, expression backgrounds, and symbol navigation |
 | `node harness/experiments/handles/run.mjs` | [Representation experiment](../harness/experiments/handles/README.md) with polymorphic selection, explicit conversions and live calls. Run separately from the quick checks. |
+| `node harness/experiments/factorization/run.mjs` | [Factorization benchmark](../harness/experiments/factorization/README.md) with preparation, closed execution, restoration and end-to-end measurements. Run separately. |
+| `node tests/test-factorization.mjs` | [Closed factor and wire transformations](../factorization/README.md) checked against K, kVM and kTVM in the quick checks |
+| `node tests/test-factorization-order.mjs` | Finite unfolding, choice and product order, canonical names and JSON round trips in the quick checks |
+| `node tests/test-factorization-recursive.mjs` | [Recursive K examples](fixtures/factorization-recursive.k) over chains, trees and pairs with open unions, extra fields and shared variables. Compares K, the direct factor, kTVM with and without optimization, kVM (JS and Wasm) and uVM (Wasm). Full checks only. |
+| `node tests/test-factorization-library.mjs` | Compile each serialized `lib/generic.k` plan for all four targets and run the same `reverse` on two layouts. Full checks only. |
+| `node factorization/check-products.mjs` | [Product envelopes](../factorization/PRODUCTS.md) in the interpreter and the factor, including shared nodes, unused alternatives and closure of visited open products. Run separately with `lean formal/ProductEnvelope.lean`. |
 | `node tests/test-foreign-context.mjs` | [Foreign binding context](../foreign/README.md) fixtures and semantic model, included in the quick checks |
 | `node tests/test-paper-examples.mjs` | Publication examples, including canonical hashes and the half adder |
 | `node tests/test-doc-examples.mjs` | Textual value pipelines and JavaScript example, selected README, REPL, compiler, live uVM, kTVM, wire and codec examples |
@@ -71,6 +77,7 @@ cases; shared helpers live outside the discovered directory.
 | Canonical identities | `test-hash-normalization.mjs` (including code fingerprints), `test-hash-fuzz.mjs` |
 | Wire values and codecs | `test-textual-values.mjs`, `test-codecs.mjs`, `test-deep-wire-value.mjs`, `test-structural-values.mjs`, `test-trusted-wire.mjs` |
 | Objects and portable export | `test-k-object.mjs`, `test-kir.mjs`, `test-validate-object.mjs` |
+| Factoring polymorphic relations | `test-factorization.mjs`, `test-factorization-order.mjs`, `test-factorization-recursive.mjs`, `test-factorization-library.mjs` |
 | Interactive state and browser UI | `test-repl.mjs`, `test-repl-html.mjs`, `test-tree-view.mjs` |
 | Execution layers | `test-kvm.mjs`, `test-kvm-polymorphic.mjs`, `ktvm/test-ktvm.mjs`, `ktvm/test-conformance.mjs`, `ktvm/test-optimize.mjs`, `ktvm/wasm/test-wasm.mjs`, `ktvm/llvm/test-llvm.mjs`, `test-uvm.mjs`, `test-polymorphic-boundary.mjs`, `test-polymorphic-tdd.mjs`, `test-uvm-wire-providers.mjs`, `test-uvm-live-session.mjs`, `test-uvm-live.mjs`, `test-uvm-live-device.mjs`, `test-uvm-live-polymorphic.mjs`, `test-uvm-cpu-images.mjs` |
 | Libraries | `test-generic.mjs`, `test-integer.mjs`, `test-ieee.mjs`, `test-djson.mjs`, `test-lib.mjs`, and example suites (`test-arithmetics.mjs`, `test-poly.mjs`, `test-ieee-arithmetic.mjs`, `test-djson-methods.mjs`) |

@@ -1,9 +1,11 @@
 # k
 
-k is a small language for describing algebraic data and transforming it.
-Values are products and tagged unions. Programs are partial functions
-called *relations*. Named patterns describe reusable schemas, and the
-compiler derives structural input and output contracts.
+k is a small language for describing relations between structured values.
+A *relation* is a set of pairs. Values are products and tagged variants.
+The compiler derives a joint pattern for both sides. Given a value on
+the left, pure K computes the value on the right when defined.
+[Relations, documents and execution](DOCS/RELATIONS.md) explains the
+distinction using a field projection and its converse.
 
 [Try k in the browser](https://fraczak.github.io/k/) ·
 [Getting started](DOCS/GETTING_STARTED.md) ·
@@ -43,6 +45,8 @@ node codecs/unit.mjs --parse |
 ```
 
 The processes exchange `k-wire`, a binary schema and payload.
+The header can leave products open. Each product in the payload fixes
+its complete field set [before the relation is applied](DOCS/PRODUCT_ENVELOPES.md).
 In [textual K values](DOCS/TEXTUAL_VALUES.md), `ok` denotes a tag
 and `"ok"` denotes a Unicode string.
 

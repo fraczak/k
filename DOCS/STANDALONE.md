@@ -90,14 +90,13 @@ node backends/bin/k-native-run.mjs "$out/uvm-poly" "$out/unit.wire" > "$out/ok.w
 
 The adapter supports converged contracts with fixed inspected structure
 and opaque payloads. It preserves extra fields when the relation returns
-a whole product through an open pattern. Schema checking uses the
-original relation contract. A closed input header that omits a required
-field causes a schema error. With an open header, unification can add
-the requirement while the field stays absent from the value. A presence
-bit in the carrier lets the projection fail inside the compiled relation,
-leaving an ordered alternative available. If adding a presence bit would
-change a concrete code guard, the compiler selects a carrier that
-requires the listed fields to be present.
+a whole product through an open pattern. Before unification, both
+native and Wasm runners derive the [effective input pattern](PRODUCT_ENVELOPES.md).
+Each visited product fixes its fields. A missing required field causes a
+schema error before any ordered alternative is tried. Unselected tags can
+retain refinable product constraints. Carrier version 3 represents listed
+fields directly. Recompile version 2 artifacts, including both the native
+executable and its sidecar.
 
 Native builds use Clang. uVM Wasm uses the bundled compiler.
 kVM and kTVM use WABT for their Wasm builds.
@@ -106,7 +105,8 @@ kVM and kTVM use WABT for their Wasm builds.
 
 The runners default to full validation. When the producer guarantees
 well-formed frames, the consumer can skip redundant checks with
-`--trusted`. It still rejects empty input and checks the header.
+`--trusted`. It still rejects empty input, checks the header and determines
+which open product nodes the payload visits before binding.
 
 ```text
 set -o pipefail
@@ -265,10 +265,11 @@ releases those references even when their guest ticket has expired.
 For a polymorphic wire caller, `compileUVMLivePolymorphicWasm` produces a
 live carrier and attaches the polymorphic contract. Open it with
 `instantiateUVMLivePolymorphicWasm` and pass the original k-wire frame to
-`execute(frame, { trusted })`. The adapter checks the envelope, represents
-opaque payloads as leases on the input frame, and restores the output under its
-bound schema (skipping upfront opaque-span and padding scans when `trusted` is
-`true`).
+`execute(frame, { trusted })`. The adapter binds the effective input pattern,
+represents opaque payloads as leases on the input frame and restores the
+output under its bound schema. Trusted mode can defer locating the end of
+an opaque span and skip padding checks. It still walks the payload when
+the header contains open products.
 The direct Wasm adapter handles structural carriers and rejects foreign
 imports. It keeps its span handles private to the request. The framed
 adapter supports native and Wasm targets, including relations that need

@@ -2,7 +2,7 @@
  * K pattern graph runtime helpers.
  */
 
-import { Value, isProduct, isVariant, setOwnField } from "../../Value.mjs";
+import { Value, composePattern, isProduct, isVariant, setOwnField, withPattern } from "../../Value.mjs";
 import { STRING_PATTERN_PROPERTY_LIST } from "./core-pattern.mjs";
 import { TypePatternGraph } from "../../TypePatternGraph.mjs";
 import { getCompressed } from "../../typing.mjs";
@@ -471,11 +471,28 @@ function intersectPropertyListPatterns(left, right) {
   return patternToPropertyList(exportPatternGraph(compressed.typePatternGraph, compressed.remapping[root]));
 }
 
+// Bind the two roots together. An input occurrence can fix the layout
+// of an output occurrence even when the evaluator erases all envelopes.
+export function bindEnvelopePattern(signature, input) {
+  const actual = composePattern("closed-product", [
+    ["input", input], ["output", [["any", []]]]
+  ]);
+  return intersectPropertyListPatterns(signature, actual);
+}
+
 // Keep the recursive string schema at literal positions, including empty
 // strings. The refinement graph uses node references instead of indices.
 const stringNodes = propertyListToPattern(STRING_PATTERN_PROPERTY_LIST).nodes;
 for (const node of stringNodes) {
   for (const edge of node.edges) edge.target = stringNodes[edge.target];
+}
+
+// At a JS entry point the value can have more fields than its declaration.
+// Use the same witnesses as the wire writer before meeting any constraint.
+export function withEffectiveProducts(value) {
+  if (!value?.pattern?.some(([kind]) => kind === "open-product")) return value;
+  const refined = refinePatternForValue(propertyListToPattern(value.pattern), value);
+  return withPattern(value, patternToPropertyList(refined));
 }
 
 function refinePatternForValue(pattern, value, { preserveOpenProducts = false } = {}) {

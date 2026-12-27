@@ -1,8 +1,15 @@
 # Contract derivation
 
-The compiler derives an input/output pattern graph for each relation.
-The graph constrains schemas accepted and produced by an expression; shared
-nodes express equality of schema constraints across positions.
+The compiler derives a signature for each relation. It is one graph
+with two distinguished roots. The names `input` and `output` follow
+K's direction of evaluation. A [closed instance](RELATIONS.md#values-and-documents)
+satisfies the constraints at both roots simultaneously.
+
+For example, `|x` has roots `X` and `<X x, ...>`. The roots of `/x`
+are the same two patterns in reverse order. In either case, fixing the
+union fixes the pattern of the payload at `x`. Fixing that payload
+alone leaves the other alternatives unspecified. An enclosing expression
+can constrain either root.
 
 A contract does not prove execution termination or that a shared-schema output
 is the same payload as an input.
@@ -16,6 +23,11 @@ or references to canonical closed schemas.
 `find` resolves representatives; `unify` combines compatible constraints;
 `clone` imports a callee's input/output graph together, retaining sharing;
 `compact` reduces the graph and registers fully determined schemas.
+
+These rules concern patterns. For an actual envelope `(P, v)`, derive
+[the effective input pattern](PRODUCT_ENVELOPES.md) before unification.
+The value fixes the fields of visited product nodes. Derivation of the
+generic signature is independent of this step.
 
 Unification refines constraints:
 

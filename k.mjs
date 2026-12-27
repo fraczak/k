@@ -12,6 +12,7 @@ import { UnsupportedPolymorphicRelationError } from "./codecs/runtime/polymorphi
 import { relationBoundaryPropertyList, resolveRelation } from "./kir.mjs";
 import {
   decodeWire,
+  effectiveWirePattern,
   encodeToWire
 } from "./codecs/runtime/prefix-codec.mjs";
 import {
@@ -143,10 +144,11 @@ async function executeUVM(object, inputWire, inputPattern, target, { trusted = f
 }
 
 async function executeWire(executable, inputWire, target, explicitEngine, { trusted = false } = {}) {
-  const { plist, rawPlist } = splitWireHeaderOnly(inputWire);
+  const { rawPlist, headerBitLen } = splitWireHeaderOnly(inputWire);
+  const inputPattern = effectiveWirePattern(inputWire, rawPlist, headerBitLen);
   const object = isHydratedObject(executable) ? executable : hydrateObject(executable);
   const { rel } = resolveRelation(object);
-  const closedInput = isClosedPlist(rawPlist);
+  const closedInput = isClosedPlist(inputPattern);
   const interpreter = () => executeInterpreter(objectToFunction(object), inputWire, { trusted });
   if (!closedInput || !isClosedPlist(relationBoundaryPropertyList(rel))) {
     try {
@@ -161,7 +163,7 @@ async function executeWire(executable, inputWire, target, explicitEngine, { trus
       }
     }
   }
-  const wire = await executeUVM(object, inputWire, plist, target, { trusted });
+  const wire = await executeUVM(object, inputWire, inputPattern, target, { trusted });
   if (wire !== null) return wire;
   if (!explicitEngine) return interpreter();
   throw new Error("k expression failed in UVM (undefined result)");

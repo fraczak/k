@@ -253,17 +253,8 @@ export function objectToKIRP(object, { includeRelationOrigins = false } = {}) {
 export function resolveRelation(object, relationName = null) {
   const name = relationName || object.main;
   if (!name) throw new Error("KIR retyping requires a relation name");
-  if (object.rels?.[name]) return { name, rel: object.rels[name] };
-
-  const alias = object.relAlias?.[name];
-  if (alias && object.rels?.[alias]) return { name: alias, rel: object.rels[alias] };
-  if (alias && object.rels?.[name]) return { name, rel: object.rels[name] };
-  if (alias) {
-    for (const [k, rel] of Object.entries(object.rels || {})) {
-      if (object.relAlias?.[k] === alias) return { name: k, rel };
-    }
-  }
-
+  const target = findRelation(object.rels, object.relAlias, name);
+  if (target) return target;
   throw new Error(`Relation '${name}' not found`);
 }
 
@@ -349,15 +340,16 @@ function findCallSites(exp) {
   return calls;
 }
 
-function findRelation(rels, relAlias, name) {
-  if (!name) return null;
-  if (rels[name]) return { name, rel: rels[name] };
-  const alias = relAlias?.[name];
-  if (alias && rels[alias]) return { name: alias, rel: rels[alias] };
-  if (alias) {
-    for (const [k, rel] of Object.entries(rels)) {
-      if (relAlias?.[k] === alias) return { name: k, rel };
-    }
+// A source object can key a relation by its local name and a library by
+// its hash. Resolve both representations before choosing a specialization.
+export function findRelation(rels, relAlias, name) {
+  if (!name || !rels) return null;
+  if (Object.hasOwn(rels, name)) return { name, rel: rels[name] };
+  const hash = isFullHash(name) ? name : relAlias && Object.hasOwn(relAlias, name) && relAlias[name];
+  if (!hash) return null;
+  if (Object.hasOwn(rels, hash)) return { name: hash, rel: rels[hash] };
+  for (const [key, rel] of Object.entries(rels)) {
+    if (relAlias?.[key] === hash) return { name: key, rel };
   }
   return null;
 }

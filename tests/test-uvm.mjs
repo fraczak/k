@@ -479,11 +479,13 @@ async function testBarrierReadiness() {
       drain %guard2 : unit -> %ready;
     }
   `);
-  const plan = planProcs(multiple, analyzeSchemas(multiple));
-  const body = plan.procs.find(p => p.name === "@guarded").body;
-  const forward = body.findIndex(s => s.op === "splice" && s.dst === "%out");
-  assert.ok(forward > 0);
-  assert.equal(body.slice(0, forward).filter(s => s.op === "drain").length, 2);
+  for (const optimize of [false, true]) {
+    const plan = planProcs(multiple, analyzeSchemas(multiple), { optimize });
+    const body = plan.procs.find(p => p.name === "@guarded").body;
+    const forward = body.findIndex(s => s.op === "splice" && s.dst === "%out");
+    assert.ok(forward > 0);
+    assert.equal(body.slice(0, forward).filter(s => s.op === "drain").length, 2);
+  }
 
   const nested = parseModule(`
     ktvm 0.1 mono entry @guarded;

@@ -5,11 +5,17 @@ a pattern. For example, `{ {} x, {} y } ?{{} x, ...}` produces a product
 with exactly two fields. The pattern requires `x` and allows more fields.
 The ellipsis introduces no unknown part of the value.
 
-**Assumption for a receiver.** In the original incoming envelope, every
-product reached by the payload has a closed product node with exactly the
-fields of that product. The default [wire encoder](../codecs/WIRE_FORMAT.md#witness-derived-patterns)
-establishes this condition. The general wire interface also admits frames
-from other producers that do not establish it.
+An envelope $(P,v)$ supplies a pattern and a value encoded under it. Its
+header $P$ can have open products anywhere. Define the **effective
+pattern** $P_v$ by changing each visited open product to a closed product
+with the same edges. Retain all other kinds, edges and sharing. Binding a
+relation uses $P_v$. In particular, a type constraint can never supply
+a missing field of an actual value.
+
+This operation preserves the payload, including every tag ordinal and
+bit offset. Applying it twice has the same effect as applying it once.
+A [closed document](RELATIONS.md#values-and-documents) is a special case.
+It fixes every union and all alternatives as well.
 
 ## What the value determines
 
@@ -52,45 +58,37 @@ the fields of `P` to `x` and `y` at both positions. Similarly, under
 `cons` product open and `X` free. A nonempty list determines their
 layouts even though the final occurrence of the union selects `nil`.
 
-## Why the assumption concerns the original envelope
+## Before unification
 
-The [wire format](../codecs/WIRE_FORMAT.md#payload-bits) uses exactly
-the fields listed in the incoming header at each product, including a
-product marked open. Unification can add a requirement to an open
-pattern. It cannot add a field to the value already received.
+On the [wire](../codecs/WIRE_FORMAT.md#payload-bits), the header lists
+every field of each product the payload visits. Both product markers
+encode exactly that list. An in-memory value can instead be supplied
+with a declaration that mentions only some of its fields. The value
+then supplies all the additional fields and their layouts, using the
+same witness refinement as the encoder.
+
+Consider a relation whose first arm projects a required field.
 
 ```k
 missing = < .x {} |yes, {} |no > /no;
 missing
 ```
 
-The input requirement for `x` follows from the projection. All three
-frames below carry zero payload bits.
+All the following frames have zero payload bits.
 
-| Incoming pattern | Fields in the value | Outcome |
-| --- | --- | --- |
-| `{}` | None | Type error. Unification fails before evaluation. |
-| `{...}` | None | Unification adds the requirement. The projection fails, the second arm produces `no`, and `/no` returns unit. |
-| `{{} x, {} y}` | Both `x` and `y` hold unit | The first arm succeeds with `yes`. The final `/no` fails, giving ordinary undefinedness. |
+| Header $P$ | Value | Effective pattern $P_v$ | Result |
+| --- | --- | --- | --- |
+| `{}` | `{}` | `{}` | Type error, required `x` is absent |
+| `{...}` | `{}` | `{}` | Same type error |
+| `{{} x, {} y, ...}` | `{{} x, {} y}` | `{{} x, {} y}` | Ordinary failure. The choice produces `yes` and the final `/no` fails |
 
-The second frame is possible through the explicit
-`preserveOpenProducts` option, a codec that supplies an open header or
-a low-level frame writer. Closing this incoming header silently would
-change the outcome. A type error cannot select a fallback.
+A type error prevents the choice from running. This rule applies
+recursively. Under `{{...} a}`, the value at `a` is unit. The requirement
+`?{{{} x} a}` contradicts the effective pattern `{{} a}`. Unifying the raw
+header first would incorrectly add `x` to the inner node.
 
-Checking only the root misses nested products. For example, under
-`{{...} a}` the value at `a` is an empty map. Applying
-`?{{{} x} a} .a .x` closes that node during unification and lists
-`x`, yet the projection still fails. Checking only the kinds in the
-unified graph would also miss this case.
-
-More generally, a visited open product admits a projection path that
-can fail this way. Follow the finite path to it using field projections
-and tests for the selected tags. Append a projection of a fresh label.
-The path requires only edges already present up to that last step.
-The open node admits the new requirement, but the actual map lacks the
-field. A particular relation such as identity can safely accept a
-wider domain.
+The distinction matters even for identity. Under `{...}` the empty
+product is a valid input and identity returns it with pattern `{}`.
 
 ## Preservation for typed structural relations
 
@@ -104,7 +102,14 @@ at node `i` of the pattern graph `S`.
 3. There are no other cases. In particular, a visited free variable
    supplies no layout.
 
-Suppose `Fits(S,root,v)` holds. Unify `S` with the input of a fresh copy
+**Witness.** Take $S=P_v$. A well-formed frame gives `Fits(S,root,v)`
+by induction on the decoded value. A visited product has exactly the
+listed fields by framing, and its node is closed by construction. At
+a variant the selected edge remains unchanged. Apply induction to
+every field or the selected payload. A shared node visited anywhere
+is closed throughout the graph.
+
+Unify `S` with the input of a fresh copy
 of the relation's joint signature. A contradiction is a type error.
 On success, assume the expression ports and instantiated calls satisfy
 the [structural typing equations](TYPE_DERIVATION.md#local-constraints)
@@ -141,24 +146,23 @@ termination guarantee and no induction on a possibly cyclic graph.
 
 ## Consequences for implementations
 
-The REPL starts with unit under `{}`. The assumption propagates through
-a chain of successful typed structural calls whose writers preserve the
-solved output patterns. A receiver importing a new frame must either
-rely on the producer or check the original envelope while walking the
-payload, including any subtree later carried by a handle.
+The [wire decoder](../codecs/runtime/prefix-codec.mjs), the
+[polymorphic adapter](../codecs/runtime/polymorphic-wire.mjs) and the
+[factor](../factorization/README.md) determine the effective pattern
+before binding. The walk includes opaque subtrees, unlisted alternatives
+and extra fields. Trusted input still needs this information. The wire
+reader retains the original bytes for span lookup and recoding.
 
-Under this assumption a compiler can omit the private presence tag in
-a field slot `<{} absent, D present>` and use `D` directly. This
-simplification must apply consistently to the compiled body and both
-wire transformations. The original joint signature stays intact.
-Additional fields still matter. A relation forwarding the whole product
-through `{{} x, ...}` must return `y` too if the input contained it.
+The [binding operation](../codecs/runtime/codec.mjs) unifies the joint
+signature with $(P_v,Y)$ for a fresh variable $Y$. The output root of the
+solved graph gives the result pattern. For example, identity has signature
+$(X,X)$. An empty product under `{...}` fixes both occurrences of $X$ to
+`{}`. Even an evaluator that omits intermediate envelopes can attach this
+pattern when it returns the result.
 
-The general [polymorphic adapter](STANDALONE.md) supports explicit
-open product headers and can still need presence tags. Introducing
-genuinely incomplete product values in a future language would require
-definitions of their construction, projections and encoding, and a new
-preservation argument.
+A projection can use its field directly. A relation forwarding the whole
+product through `{{} x, ...}` must also return `y` if the value contained
+it. The carrier can retain the extra fields in a row handle.
 
 ## Sources and checks
 
@@ -167,15 +171,16 @@ preservation argument.
   each product a finite domain. The `open-product` tag in
   [`pattern[]`](../core.k) describes a pattern as data.
 - The [evaluator](../run.mjs) constructs closed products. A bare host
-  value may lack an envelope. The [converged API](../object.mjs) can
-  attach a static open pattern to a complete map.
+  value may lack an envelope. Attached product patterns are refined
+  from the actual map at the [host boundary](../object.mjs).
 - The [codec](../codecs/runtime/codec.mjs) refines the graph against the
   value. The [wire reader](../ktvm/wire.mjs) distinguishes the supplied
   header from the field layout. The [shared adapter](../codecs/runtime/polymorphic-wire.mjs)
-  consults the original header. See the [REPL](REPL.md),
+  uses the effective pattern. See the [REPL](REPL.md),
   [codec contract](CODECS.md#module-contract), [uVM paper](../paper/uvm.tex)
   and [boundary fixtures](../tests/helpers/polymorphic-presence.mjs).
-- [ProductEnvelope.lean](../formal/ProductEnvelope.lean) checks refinement,
+- [ProductEnvelope.lean](../formal/ProductEnvelope.lean) proves `fits_effective` for the
+  decoded frame model and checks refinement,
   projection and preservation for successful typed paths after unfolding
   calls and selecting successful arms. Its `field_after_prefix` theorem
   stops just before the projection. The typing and refinement laws are

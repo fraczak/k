@@ -656,9 +656,78 @@ function inlineSmallAcyclicProcs(
 // Pass 2: Fixpoint SPSC Channel-Graph Deforestation
 // ---------------------------------------------------------------------------
 
+// Failure freedom says nothing about when a stream closes. Keep completion
+// checks around calls outside the strict-helper fragment, including cycles
+// through other procedures and recursive calls on a reconstructed tag.
+function pendingCalls(mod) {
+  const procs = new Map(mod.procs.map(p => [p.name, p]));
+  const pending = new Map();
+  function mayWait(s) {
+    if (s.op === "exec") return true;
+    if (s.op === "spawn") return check(s.target);
+    if (s.op === "spec") return s.branches.some(b => b.body.some(mayWait));
+    if (s.op === "switch") return s.arms.some(a => a.body.some(mayWait)) || s.defaultBody?.some(mayWait);
+    return false;
+  }
+  function check(name) {
+    if (pending.has(name)) return pending.get(name);
+    // A second visit before the result is cached means mutual recursion.
+    pending.set(name, true);
+    const proc = procs.get(name);
+    // A match on a discarded copy does not advance the recursive
+    // argument. Track untouched and rebuilt channels through products so
+    // projecting one field cannot take credit for inspecting a sibling.
+    function rebuilt(value) {
+      return value === true || (value instanceof Map && [...value.values()].every(rebuilt));
+    }
+    function visit(stmts, origins) {
+      for (const s of stmts) {
+        const src = origins.get(s.src);
+        switch (s.op) {
+          case "spawn":
+            if (s.target === name) {
+              if (s.inputs.every(c => rebuilt(origins.get(c)))) return true;
+            } else if (check(s.target)) return true;
+            break;
+          case "wrap": case "const_unit": origins.set(s.dst, true); break;
+          case "gate": case "splice": case "coerce": origins.set(s.dst, src); break;
+          case "tee":
+            for (const c of s.dsts) origins.set(c, src);
+            break;
+          case "mux":
+            origins.set(s.dst, new Map(s.fields.map(f => [f.label, origins.get(f.name)])));
+            break;
+          case "demux":
+            for (const f of s.fields) origins.set(f.name, src instanceof Map ? src.get(f.label) : src);
+            break;
+          case "chan": origins.set(s.name, undefined); break;
+          case "switch": {
+            const bodies = s.arms.map(a => a.body);
+            if (s.defaultBody) bodies.push(s.defaultBody);
+            const outputs = collectBlockIO([s], origins).prod;
+            for (const body of bodies) {
+              const branch = new Map(origins);
+              if (visit(body, branch)) return true;
+              for (const c of outputs) if (rebuilt(branch.get(c))) origins.set(c, true);
+            }
+            break;
+          }
+        }
+      }
+      return false;
+    }
+    const result = !proc || !isSafeStrictHelper(name, procs) ||
+      visit(proc.body, new Map(proc.inputs.map(p => [p.name, true])));
+    pending.set(name, result);
+    return result;
+  }
+  return mayWait;
+}
+
 function deforestModule(mod, resolvePlist, totalProcs, freshBox = { seq: 0 }, targetProcNames = null) {
   const kernelMap = new Map((mod.kernels || []).map((k) => [k.name, k]));
   const moduleStrictFailure = computeModuleStrictFailure(mod);
+  const mayWait = pendingCalls(mod);
   const stats = {
     splicesEliminated: 0,
     muxDemuxEliminated: 0,
@@ -1131,15 +1200,15 @@ function deforestModule(mod, resolvePlist, totalProcs, freshBox = { seq: 0 }, ta
           }
         }
 
-        // 5e: Eliminate redundant direct `drain` output of a `tee` on a total stream
-        // or in a strict-failure module (where the remaining kept copy still propagates any failure)!
+        // 5e: A kept copy propagates failure in a strict module. A gated
+        // drain also orders the work, even when failure is impossible.
         if (s.dsts.length >= 2 && (totalHere.has(s.src) || moduleStrictFailure)) {
           let drainDstIdx = -1;
           for (let j = 0; j < s.dsts.length; j++) {
             const d = s.dsts[j];
             if (localDecls.has(d) && consAt.has(d)) {
               const cs = cur[consAt.get(d)];
-              if (cs.op === "drain" && cs.src === d) {
+              if (cs.op === "drain" && cs.src === d && (!cs.barrier || !cur.some(mayWait))) {
                 drainDstIdx = j;
                 break;
               }
@@ -1918,7 +1987,7 @@ function downgradeMustInspect(g) {
   return g;
 }
 
-// A tuple is an ordered array of strings. Internal presence and handle
+// A tuple is an ordered array of strings. Internal handle
 // tags start with NUL, so joining and splitting on NUL loses tag boundaries.
 function tupleKey(parts) {
   return JSON.stringify(parts);
@@ -2093,6 +2162,17 @@ function analyzeBlockReq(stmts, postReq, outerTypes, procGuards, resolvePlist, s
     if (s.op === "chan") {
       if (!outerTypes.has(s.name)) localChans.add(s.name);
       types.set(s.name, resolvePlist(s.schema));
+    }
+  }
+
+  // No test following a potentially pending call can be used to skip
+  // that call. Keep the entry requirements of the call itself.
+  const copies = new Set(stmts.filter(s => s.op === "tee").flatMap(s => s.dsts));
+  if (procGuards && stmts.some(s => s.op === "drain" && s.barrier && copies.has(s.src))) {
+    const i = stmts.findIndex(procGuards.mayWait);
+    if (i >= 0) {
+      stmts = stmts.slice(0, i + 1);
+      postReq = new Map();
     }
   }
 
@@ -2424,7 +2504,7 @@ function analyzeBlockReq(stmts, postReq, outerTypes, procGuards, resolvePlist, s
           if (req.get(o)?.kind === "empty") return { dead: true, req, tupleConstraints: [] };
         }
         if (strictFailure && procGuards) {
-          const cg = procGuards.get(s.target);
+          const cg = procGuards.byName.get(s.target);
           if (cg) {
             for (let k = 0; k < s.inputs.length && k < cg.length; k++) {
               const g = s.after ? downgradeMustInspect(cg[k]) : cg[k];
@@ -2810,7 +2890,7 @@ function compileSpecsToSwitches(
 ) {
   const kernelMap = new Map((mod.kernels || []).map((k) => [k.name, k]));
   const strictFailure = computeModuleStrictFailure(mod);
-  const procGuards = new Map(); // procName -> Guard[]
+  const procGuards = { byName: new Map(), mayWait: pendingCalls(mod) };
   let converted = 0;
   const nextFresh = (prefix) => `%${prefix}_${freshBox.seq++}`;
 
@@ -3916,7 +3996,7 @@ function compileSpecsToSwitches(
     const newProc = { ...proc, body: rewriteBlock(proc.body, outerTypes, outerExprs) };
     rewrittenByName.set(name, newProc);
     if (strictFailure) {
-      procGuards.set(name, analyzeProcEntryGuards(newProc, procGuards, resolvePlist, strictFailure));
+      procGuards.byName.set(name, analyzeProcEntryGuards(newProc, procGuards, resolvePlist, strictFailure));
     }
   }
 

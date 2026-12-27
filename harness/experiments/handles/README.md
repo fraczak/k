@@ -36,8 +36,8 @@ occurrence of `X` a slot. The same Wasm instance handles both cases.
 For two elements, the adapter constructs the same words in both cases.
 
 ```text
-cons  present  #0  present  cons  present  #1  present  nil
-   0        1   0        1     0        1   1        1    1
+cons  #0  cons  #1  nil
+   0   0     0   1    1
 ```
 
 These are internal transfer words before the live session assigns leases.

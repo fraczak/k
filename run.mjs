@@ -1,6 +1,6 @@
 import assert from "assert";
 import { Value, edgeSubpattern, composePattern, withPattern, isProduct, isVariant, setOwnField } from "./Value.mjs"
-import { exportPatternGraph, intersectPropertyListPatterns } from "./codecs/runtime/codec.mjs";
+import { bindEnvelopePattern, exportPatternGraph, intersectPropertyListPatterns, withEffectiveProducts } from "./codecs/runtime/codec.mjs";
 import { patternToPropertyList } from "./codecs/runtime/pattern-json.mjs";
 import { jsIntrinsicFunctions } from "./intrinsics.mjs";
 
@@ -456,18 +456,34 @@ function verify(findCode, code, value) {
 }
 
 function run(findCode, exp, value, typePatternGraph) {
-  return compiledExp(findCode, exp, typePatternGraph || null)(value);
+  return compiledExp(findCode, exp, typePatternGraph || null)(withEffectiveProducts(value));
 }
 
 function run_rel(findCode, relDef, value, name) {
-  return compiledRel(findCode, relDef, name)(value);
+  return compiledRel(findCode, relDef, name)(withEffectiveProducts(value));
+}
+
+export function boundOutputPattern(signature, input) {
+  try {
+    return edgeSubpattern(bindEnvelopePattern(signature, input), "output");
+  } catch (cause) {
+    throw new TypeError("Type Error: Value envelope does not intersect expression input pattern.", { cause });
+  }
 }
 
 function run_converged(findCode, exp, value, typePatternGraph, options = {}) {
   const graph = typePatternGraph || null;
+  value = withEffectiveProducts(value);
+  let output = outputPattern(graph, exp);
+  if (value?.pattern && output && !isSingletonPattern(output)) {
+    const signature = patternToPropertyList(exportPatternGraph(graph, exp.patterns[0], exp.patterns[1]));
+    output = boundOutputPattern(signature, value.pattern);
+  } else if (value?.pattern) {
+    value = constrainInput(value, graph, exp);
+  }
   const result = compiledConvergedExp(findCode, exp, graph, options)(value);
   if (result === undefined) return undefined;
-  return withPattern(result, outputPattern(graph, exp));
+  return withEffectiveProducts(withPattern(result, output));
 }
 
 run.builtin = builtin;

@@ -397,10 +397,12 @@ large heap tree could pay for a full traversal merely to read its first tag.
 
 \subsection{How K exposes a transducer}
 
-K makes field selection, tag tests, and construction explicit.
-Its relations are first-order partial functions over finite trees of
-products and tagged variants~\cite{klanguage}. A projection selects a
-field, a tag test exposes a child, and a constructor supplies a tag.
+A K relation is a set of pairs of finite trees built from products
+and tagged variants~\cite{klanguage}. With the two schemas fixed,
+pure K evaluates a relation from left to right as a partial function.
+For example, \verb!|x! wraps a value in tag \texttt{x} and its
+converse \verb!/x! extracts the payload of that tag. A projection
+selects a field. Its converse can relate one value to many products.
 Composition connects the output of one operation to the input of the
 next. A product gives each field the same input. All fields must
 succeed. Ordered choice tries the next alternative on the original
@@ -785,19 +787,25 @@ schemas~\cite{klanguage}. The projection \verb|{.x x, .y y}| has contract
 The compiler substitutes a closed handle schema \(H\) at opaque
 positions. It retains the original contract so that \(X\) and \(Y\)
 can bind to different schemas even though both use \(H\).
-Let \(P\) be the incoming schema, \(\sigma\) the bindings determined
-by its intersection with the contract, and \(Q\) the resulting output
-schema. For a value \(v\) under \(P\) the adapter constructs a
+Let \(P\) be the incoming schema and \(v\) the value encoded under
+it. Each product reached by \(v\) contains exactly the fields listed
+in \(P\), even when the node is open. The effective schema \(P_v\)
+closes each such node wherever it occurs in the graph. A variant
+visits only its selected payload. Unvisited product nodes remain
+refinable. This step preserves all bit offsets.
+
+Intersecting \(P_v\) with the contract gives bindings \(\sigma\)
+and an output schema \(Q\). A missing required field at a visited
+product is a schema error before ordered choice. The adapter constructs a
 \emph{carrier} \(\widehat v\) and a call-local table \(M\).
 For each opaque occurrence the handle indexes an entry in \(M\)
 that records a source schema node and a half-open interval of
 payload bits in the retained input frame.
 
-A projection can discard unmentioned fields. Returning a whole open
-product requires a row handle recording those fields by label, schema,
-and span. A presence tag can represent a missing field in an open product,
-allowing a projection to fail inside the procedure. A closed input
-schema missing a required field is a schema error. For a variant,
+A projection can discard unmentioned fields. Returning a whole product
+through an open pattern requires retaining those fields, for example
+in a row handle recording each label, schema and span. A listed
+field can be projected directly. For a variant,
 the adapter translates the tag ordinal between layouts. Adding a case
 can change both the ordinal and its width. A catch-all case can carry
 a handle for a variant that the procedure only forwards.

@@ -113,8 +113,16 @@ try {
     compileUVMLivePolymorphicWasm, instantiateUVMLivePolymorphicWasm
   } = await import(pathToFileURL(path.join(packageDir, "uvm/index.mjs")));
   const { instantiateUVMWasm } = await import(pathToFileURL(path.join(packageDir, "uvm/wasm.mjs")));
-  const { encodeToWire } = await import(pathToFileURL(path.join(packageDir, "codecs/runtime/prefix-codec.mjs")));
+  const { encodeToWire, decodeWire } = await import(pathToFileURL(path.join(packageDir, "codecs/runtime/prefix-codec.mjs")));
   const { Value } = await import(pathToFileURL(path.join(packageDir, "Value.mjs")));
+  const { factorize, compileFactor } = await import(pathToFileURL(path.join(packageDir, "factorization/index.mjs")));
+  const openUnit = encodeToWire(Value.product({}), [["open-product", []]], { preserveOpenProducts: true });
+  assert.deepEqual(decodeWire(openUnit).pattern, [["closed-product", []]]);
+  const identity = compileFactor(factorize(normalizeKObject("()")));
+  assert.deepEqual(identity.execute(openUnit), { status: "OK", wire: unit });
+  const choice = compileFactor(factorize(normalizeKObject("< .x, {} >")));
+  assert.throws(() => choice.prepare(openUnit), /Incompatible input pattern/);
+
   const hosted = normalizeKObject("constant = {} |ok; constant");
   const hostedArtifact = await compileUVMWasm(hosted, [["closed-product", []]], {
     wireProviderHashes: [hosted.relAlias.constant]

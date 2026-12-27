@@ -24,20 +24,26 @@ the rules and tuning options.
 `Value.mjs` represents products and variants with an optional `pattern`.
 At wire boundaries, the pattern and payload are serialized together.
 
-`run.mjs` implements the reference evaluator. Its envelope-aware path
-intersects arriving patterns with compiled constraints and carries subpatterns
-through projection and construction. A schema contradiction is a type error;
-ordinary undefinedness is a separate partial-function result.
+`run.mjs` evaluates [relations](RELATIONS.md) from left to right.
+At entry, the value fixes the fields of every product node it visits.
+The evaluator intersects this [effective pattern](PRODUCT_ENVELOPES.md)
+with compiled constraints and carries subpatterns through projection
+and construction.
+A schema contradiction is a type error. Ordinary failure can select the
+next arm of an ordered choice.
 
 The envelope-free `run_converged` path requires converged derivation.
-Specialized execution can use static patterns instead of carrying them through
-every operation. Sharing a schema variable constrains the shape of
+For an enveloped input, it and kVM bind a polymorphic result using the
+[joint signature](../codecs/runtime/codec.mjs) at entry. They can then
+omit envelopes on intermediate values and attach the bound pattern on
+success. Sharing a schema variable constrains the shape of
 two values without determining which input occurrence a result contains.
 
 The command-line runners validate whole frames by default. Callers of
 [`decodeWire`](../codecs/WIRE_FORMAT.md#javascript-decoder) must request
 full validation explicitly. A trusted producer can let the consumer
 defer some work, including the scan for the end of a uVM input span.
+Both modes determine product witnesses before unification.
 
 ## Artifacts and execution layers
 
@@ -68,7 +74,7 @@ the native executable or the freestanding Wasm module.
 
 For a polymorphic entry, [`objects/polymorphic.mjs`](../objects/polymorphic.mjs)
 builds a joint input and output plan. The [wire adapter](../codecs/runtime/polymorphic-wire.mjs)
-binds the arriving envelope and replaces subtrees the relation only
+binds the effective pattern and replaces subtrees the relation only
 forwards with private indices into a table of spans in the retained frame.
 On return it restores the payloads under the bound output pattern.
 All three engines can run a closed kernel on this representation.

@@ -21,9 +21,14 @@
  */
 
 import codes from "../codes.mjs";
+import { withPattern } from "../Value.mjs";
+import { withEffectiveProducts } from "../codecs/runtime/codec.mjs";
+import { decodeWire, effectiveWirePattern, encodeToWire } from "../codecs/runtime/prefix-codec.mjs";
+import { adaptPolymorphicInput, restorePolymorphicOutput } from "../codecs/runtime/polymorphic-wire.mjs";
+import { checkCarrierInterface, planPolymorphicRelation } from "../objects/polymorphic.mjs";
 import { isIdentityIntrinsic, isIntrinsic, unsupportedIntrinsic } from "../intrinsics.mjs";
 import {
-  objectToKIRP, relationPatternPropertyList, relationSourceHash, retypeObjectRelationForBackend
+  findRelation, objectToKIRP, relationPatternPropertyList, relationSourceHash, retypeObjectRelationForBackend
 } from "../kir.mjs";
 import { KTVMSchemaError, S, createModule } from "./ast.mjs";
 import {
@@ -41,7 +46,7 @@ import {
 } from "./schema.mjs";
 import { validateModule } from "./validator.mjs";
 import { executeKTVM, executeKTVMWire } from "./vm.mjs";
-import { splitEnvelopedWire } from "./wire.mjs";
+import { splitEnvelopedWire, splitWireHeaderOnly } from "./wire.mjs";
 
 const UNIT_PLIST = [["closed-product", []]];
 
@@ -85,16 +90,7 @@ function makeCodeLookup(kir) {
 }
 
 function resolveRelHash(kir, name) {
-  if (!name) return null;
-  if (kir.rels?.[name]) return name;
-  const alias = kir.relAlias?.[name];
-  if (alias && kir.rels?.[alias]) return alias;
-  if (alias) {
-    for (const k of Object.keys(kir.rels || {})) {
-      if (kir.relAlias?.[k] === alias) return k;
-    }
-  }
-  return null;
+  return findRelation(kir.rels, kir.relAlias, name)?.name ?? null;
 }
 
 function buildDisplayNameMap(kir) {
@@ -696,9 +692,13 @@ function findCommonLeadingTagOnField(exp, fieldLabel) {
       case "product":
         for (const f of e.fields) visit(f.expr);
         return;
-      case "union":
-        for (const b of e.items) visit(b);
+      case "union": {
+        // A failed test may be caught locally, even when every access to
+        // this field starts with the same test. Keep it inside the choice.
+        const uses = analyzeFieldUses(e);
+        if (uses === "ALL" || uses?.has(fieldLabel)) foundTag = null;
         return;
+      }
       default:
         return;
     }
@@ -750,7 +750,7 @@ function peelLeadingTagOnField(exp, fieldLabel, tag) {
  * Compute sound leading head-tag guards `Map<key, Set<tag>> | "DEAD"`
  * where `key` is `""` for root input or `label` for top-level field `.label`.
  */
-function computeLeadingGuards(exp) {
+function computeLeadingGuards(exp, mayRecur) {
   if (!exp) return new Map();
   switch (exp.op) {
     case "empty":
@@ -771,21 +771,23 @@ function computeLeadingGuards(exp) {
       if (exp.items.length === 0) return new Map();
       const [first, ...rest] = exp.items;
       if (first.op === "identity") {
-        return computeLeadingGuards({ op: "comp", items: rest });
+        return computeLeadingGuards({ op: "comp", items: rest }, mayRecur);
       }
       if (first.op === "dot") {
-        const sub = computeLeadingGuards({ op: "comp", items: rest });
+        const sub = computeLeadingGuards({ op: "comp", items: rest }, mayRecur);
         if (sub === "DEAD") return "DEAD";
         const shifted = new Map();
         if (sub.has("")) shifted.set(first.label, new Set(sub.get("")));
         return shifted;
       }
-      return computeLeadingGuards(first);
+      return computeLeadingGuards(first, mayRecur);
     }
     case "product": {
       const merged = new Map();
       for (const f of exp.fields) {
-        const sub = computeLeadingGuards(f.expr);
+        // A later contradiction cannot decide a pending earlier field.
+        if (mayRecur(f.expr)) break;
+        const sub = computeLeadingGuards(f.expr, mayRecur);
         if (sub === "DEAD") return "DEAD";
         for (const [k, tags] of sub.entries()) {
           if (!merged.has(k)) {
@@ -802,7 +804,7 @@ function computeLeadingGuards(exp) {
     case "union": {
       const liveSubs = [];
       for (const b of exp.items) {
-        const sub = computeLeadingGuards(b);
+        const sub = computeLeadingGuards(b, mayRecur);
         if (sub !== "DEAD") liveSubs.push(sub);
       }
       if (liveSubs.length === 0) return "DEAD";
@@ -994,6 +996,35 @@ function compileKIRInternal(kir, entryHash, entryInPlist, { validate, verifyTabl
     return sccCache.get(h);
   }
 
+  // Recursion is the only source of a pending computation in structural K.
+  // Follow non-recursive helpers too, stopping at recursive components.
+  const recurrence = new WeakMap();
+  function mayRecur(exp) {
+    if (recurrence.has(exp)) return recurrence.get(exp);
+    let result = false;
+    if (exp.op === "ref") {
+      const target = resolveRelHash(kir, exp.ref);
+      if (target) result = getSccInfo(target).scc.size > 0 || mayRecur(kir.rels[target].body);
+    } else if (exp.items) {
+      result = exp.items.some(mayRecur);
+    } else if (exp.fields) {
+      result = exp.fields.some(f => mayRecur(f.expr));
+    }
+    recurrence.set(exp, result);
+    return result;
+  }
+
+  function mayFail(exp) {
+    switch (exp.op) {
+      case "identity":
+      case "vid": return false;
+      case "product": return exp.fields.some(f => mayFail(f.expr));
+      case "comp": return exp.items.some(mayFail);
+      case "union": return exp.items.every(mayFail);
+      default: return true;
+    }
+  }
+
   const specMemo = new Map(); // `${relHash}::${mooreKey(inPlist)}` -> { procName, inPlist, outPlist }
   const emittedProcs = [];
   const relationContracts = [];
@@ -1114,6 +1145,28 @@ function compileKIRInternal(kir, entryHash, entryInPlist, { validate, verifyTabl
         stmts.push({ op: "drain", src: varName, schema: sRec.expr, barrier: bar });
       }
       return bar;
+    }
+
+    // Preserve a result for its consumer and demand its completion first.
+    // The gate belongs on the whole continuation: an empty choice or a
+    // rejected prefix can fail without ever demanding its input.
+    function settleFirst(result, stmts, barriers) {
+      const { outVar, outPlist } = result;
+      const check = emitChan(stmts, outPlist, "check");
+      const value = emitChan(stmts, outPlist, "saved");
+      stmts.push({ op: "tee", src: outVar, dsts: [check, value] });
+      barriers.push(drainScope({ kind: "single", varName: check, plist: outPlist }, stmts));
+      return value;
+    }
+
+    function inOrder(result, stmts, barriers) {
+      let src = result.outVar;
+      for (const barrier of barriers.reverse()) {
+        const dst = emitChan(stmts, result.outPlist, "ordered");
+        stmts.push({ op: "gate", barrier, src, dst });
+        src = dst;
+      }
+      return { ...result, outVar: src };
     }
 
     function failScope(scope, desiredOut, stmts) {
@@ -1376,6 +1429,9 @@ function compileKIRInternal(kir, entryHash, entryInPlist, { validate, verifyTabl
           let curAfter = afterToken;
           let lastSccTok = null;
           let lastRes = null;
+          const barriers = [];
+          let pending = false;
+          let partial = false;
           for (let i = 0; i < exp.items.length; i++) {
             const isLast = i === exp.items.length - 1;
             const stepDesired = isLast ? (desiredOut || lpgClosedOut(exp.items[i])) : lpgClosedOut(exp.items[i]);
@@ -1386,10 +1442,16 @@ function compileKIRInternal(kir, entryHash, entryInPlist, { validate, verifyTabl
             }
             lastRes = res;
             if (!isLast) {
-              curScope = { kind: "single", varName: res.outVar, plist: res.outPlist };
+              pending ||= mayRecur(exp.items[i]);
+              partial ||= mayFail(exp.items[i]);
+              const next = exp.items[i + 1];
+              const order = (pending && mayFail(next)) || (partial && mayRecur(next));
+              const varName = order ? settleFirst(res, stmts, barriers) : res.outVar;
+              if (order) pending = partial = false;
+              curScope = { kind: "single", varName, plist: res.outPlist };
             }
           }
-          return { ...lastRes, sccToken: lastSccTok };
+          return inOrder({ ...lastRes, sccToken: lastSccTok }, stmts, barriers);
         }
 
         case "product": {
@@ -1405,7 +1467,8 @@ function compileKIRInternal(kir, entryHash, entryInPlist, { validate, verifyTabl
           }
 
           let fields = [...exp.fields];
-          if (!preserveCallOrder) fields.sort((a, b) => compareLabels(a.label, b.label));
+          const ordered = preserveCallOrder || mayRecur(exp);
+          if (!ordered) fields.sort((a, b) => compareLabels(a.label, b.label));
 
           // Rule 1: Demux input product ONCE if all branches only project fields!
           const wholeUses = analyzeFieldUses({ op: "product", fields });
@@ -1413,7 +1476,7 @@ function compileKIRInternal(kir, entryHash, entryInPlist, { validate, verifyTabl
 
           // Rule 2: Common leading `/tag` hoisting on any field used 2+ times with same tag!
           // (Transforms `_reverse`'s `.xs /cons .cdr` + `.xs /cons .car` into ZERO tees!)
-          if (!preserveCallOrder && curScope.kind === "fields") {
+          if (!ordered && curScope.kind === "fields") {
             const fieldUseCounts = new Map();
             for (const f of fields) {
               const u = analyzeFieldUses(f.expr);
@@ -1581,8 +1644,21 @@ function compileKIRInternal(kir, entryHash, entryInPlist, { validate, verifyTabl
             loweredFields.push({ label: f.label, varName: res.outVar, plist: res.outPlist });
           }
 
-          // Layout order is independent of evaluation order.
-          if (preserveCallOrder) loweredFields.sort((a, b) => compareLabels(a.label, b.label));
+          // The mux pulls in wire order. Settle an earlier field first if a
+          // later failure could bypass its recursion, or conversely.
+          const barriers = [];
+          if (ordered) {
+            for (let i = 0; i < fields.length - 1; i++) {
+              const current = fields[i].expr;
+              const later = fields.slice(i + 1);
+              if ((mayRecur(current) && later.some(f => mayFail(f.expr))) ||
+                  (mayFail(current) && later.some(f => mayRecur(f.expr)))) {
+                const field = loweredFields[i];
+                field.varName = settleFirst({ outVar: field.varName, outPlist: field.plist }, stmts, barriers);
+              }
+            }
+            loweredFields.sort((a, b) => compareLabels(a.label, b.label));
+          }
           const prodPl = composeClosedProductPlist(loweredFields.map((f) => ({ label: f.label, plist: f.plist })));
           const muxOut = emitChan(stmts, prodPl, "prod");
           stmts.push({
@@ -1592,12 +1668,8 @@ function compileKIRInternal(kir, entryHash, entryInPlist, { validate, verifyTabl
             schema: internSchema(prodPl, "prod").expr
           });
 
-          if (!unusedBarrier) {
-            return { outVar: muxOut, outPlist: prodPl, sccToken: lastSccTok };
-          }
-          const gated = emitChan(stmts, prodPl, "pg");
-          stmts.push({ op: "gate", barrier: unusedBarrier, src: muxOut, dst: gated });
-          return { outVar: gated, outPlist: prodPl, sccToken: lastSccTok };
+          if (unusedBarrier) barriers.push(unusedBarrier);
+          return inOrder({ outVar: muxOut, outPlist: prodPl, sccToken: lastSccTok }, stmts, barriers);
         }
 
         case "union": {
@@ -1624,7 +1696,7 @@ function compileKIRInternal(kir, entryHash, entryInPlist, { validate, verifyTabl
           for (const br of exp.items) {
             // In a hosted build a later failed test cannot skip an earlier call
             // that could report a host error.
-            const g = preserveCallOrder ? new Map() : computeLeadingGuards(br);
+            const g = preserveCallOrder ? new Map() : computeLeadingGuards(br, mayRecur);
             if (g === "DEAD") continue;
             let dead = false;
             const filteredGuards = new Map();
@@ -2200,15 +2272,41 @@ export function compileObjectToKTVM(object, relationName = null, inputPlist = nu
  */
 export function executeObjectWithKTVM(object, relationName, inputValOrWire, opts = {}) {
   const relName = relationName || object.main;
+  const framed = inputValOrWire instanceof Uint8Array;
+  const header = framed ? splitWireHeaderOnly(inputValOrWire, { quota: opts.quota }) : null;
+  const supplied = framed
+    ? effectiveWirePattern(inputValOrWire, header.rawPlist, header.headerBitLen)
+    : withEffectiveProducts(withPattern(inputValOrWire, opts.inputPlist))?.pattern;
 
-  if (inputValOrWire instanceof Uint8Array) {
-    const { plist: inPlist, payloadDeque } = splitEnvelopedWire(inputValOrWire, { quota: opts.quota });
-    const compiled = compileKIRToKTVM(object, relName, inPlist, {
+  // A channel layout closes even unvisited products and open unions.
+  // At the K object boundary these still participate in unification.
+  if (supplied && !isClosedPlist(supplied)) {
+    const plan = planPolymorphicRelation(object, relName);
+    const input = framed ? inputValOrWire : encodeToWire(inputValOrWire, supplied);
+    const state = adaptPolymorphicInput(plan, input);
+    const compiled = compileKIRToKTVM(plan.carrierObject, plan.relation, plan.inputPattern, opts);
+    checkCarrierInterface(plan, compiled.inputPlist, compiled.outputPlist);
+    const result = executeKTVMWire(compiled.module, state.wire, {
+      entry: compiled.entry, validate: false, quota: opts.quota, decodeValue: false
+    });
+    if (result.status !== "OK") return result;
+    const wire = restorePolymorphicOutput(plan, state, result.wire);
+    const decode = framed ? opts.decodeValue : opts.decodeValues;
+    const value = decode === false ? null : decodeWire(wire, { eager: true }).value;
+    if (framed) return { ...result, wire, value, outputPlist: state.outputPattern };
+    const { payloadDeque } = splitEnvelopedWire(wire, { quota: opts.quota });
+    return {
+      status: "OK", outputDeques: [payloadDeque], outputPlists: [state.outputPattern],
+      values: value ? [value] : null, value, telemetry: result.telemetry
+    };
+  }
+
+  if (framed) {
+    const compiled = compileKIRToKTVM(object, relName, supplied, {
       validate: opts.validate !== false,
       verifyTables: opts.verifyTables !== false,
       useCache: opts.useCache !== false
     });
-    payloadDeque.release();
     return executeKTVMWire(compiled.module, inputValOrWire, {
       entry: compiled.entry,
       validate: false, // already validated during compileKIRToKTVM
@@ -2218,7 +2316,7 @@ export function executeObjectWithKTVM(object, relationName, inputValOrWire, opts
   }
 
   // In-memory K Value path
-  let inPlist = opts.inputPlist || inputValOrWire?.pattern || null;
+  let inPlist = supplied;
   if (!inPlist) {
     const relHash = resolveRelHash(object, relName);
     const rel = object.rels?.[relHash];

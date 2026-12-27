@@ -5,6 +5,14 @@ Node.js 22+, project dependencies and Clang. The npm package excludes
 this directory. See the [profiling guide](../../DOCS/PROFILING_AND_TRACING.md)
 for other benchmarks.
 
+## Factoring polymorphic relations
+
+`node harness/experiments/factorization/run.mjs > results.json` checks
+six relations against the K interpreter and times the common envelope
+transformations and closed factors on kVM, kTVM and uVM. The
+[experiment guide](factorization/README.md) includes two baseline runs
+and a comparison command.
+
 ## Polymorphic selection and foreign calls
 
 `node harness/experiments/handles/run.mjs` runs one compiled selector on
