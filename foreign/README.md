@@ -1,7 +1,8 @@
 # Foreign binding context
 
 A **binding context** associates a K relation with a foreign implementation.
-Every K relation is binary. Its pairs have the form `(input, output)`.
+Every [K relation](../DOCS/RELATIONS.md) is binary. A binding implements
+the left-to-right call, so its two sides are named `input` and `output`.
 For portable values, the pattern on each side determines how to read
 and write the payload bits. A live binding can also use resources
 owned by the host.

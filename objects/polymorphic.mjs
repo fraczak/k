@@ -3,7 +3,6 @@ import {
   buildPolymorphicPlan, isPolymorphicAdapterLabel, UnsupportedPolymorphicRelationError
 } from "../codecs/runtime/polymorphic-wire.mjs";
 import { schemasEquivalent } from "../ktvm/schema.mjs";
-import { liftProductPresence } from "./product-presence.mjs";
 
 function checkDerivation(object, entry) {
   const relations = new Map();
@@ -39,28 +38,13 @@ function checkDerivation(object, entry) {
       }
     }
   }
-  return relations;
 }
 
 export function planPolymorphicRelation(object, relation) {
   const entry = resolveRelation(object, relation);
-  const relations = checkDerivation(object, entry);
-  const contract = relationBoundaryPropertyList(entry.rel);
-  const plan = buildPolymorphicPlan(contract);
-  if (!plan.presenceLabels.size) {
-    return { ...plan, version: 1, relation: entry.name, carrierObject: object };
-  }
-  const rels = { ...object.rels };
-  for (const [name, rel] of relations) {
-    const lifted = liftProductPresence(rel, plan.presenceLabels);
-    if (!lifted) {
-      // A concrete code guard checks the full value. Keep its existing
-      // carrier until that guard can verify field presence recursively.
-      return { ...buildPolymorphicPlan(contract, 1), relation: entry.name, carrierObject: object };
-    }
-    rels[name] = lifted;
-  }
-  return { ...plan, relation: entry.name, carrierObject: { ...object, rels } };
+  checkDerivation(object, entry);
+  const plan = buildPolymorphicPlan(relationBoundaryPropertyList(entry.rel));
+  return { ...plan, relation: entry.name, carrierObject: object };
 }
 
 export function checkCarrierInterface(plan, input, output) {

@@ -73,8 +73,8 @@ object. We call the point at which calls synchronize through that
 reference a \emph{location}.
 
 \sub{One creation or two?}
-A K relation is binary. A pair $(x,y)$ belongs to it when input $x$
-yields output $y$. In pure K each input has at most one output.
+A K relation is a set of pairs $(x,y)$ of values. With patterns fixed,
+pure K reads from left to right and yields at most one $y$ for each $x$.
 In \code{f g} the output of \code{f} becomes the input of \code{g}.
 The product \code{\{ f left, g right \}} relates $x$ to a product whose
 fields \code{left} and \code{right} are the respective results on $x$.

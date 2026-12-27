@@ -10,6 +10,12 @@ encode(pattern_value : pattern[]) encode(payload : decoded_pattern)
 There is no JSON transport container or value-DAG table in this format.
 Property-list graphs shown below are host-side inspection notation.
 
+A frame with a closed pattern encodes a [document](../DOCS/RELATIONS.md#values-and-documents).
+The wire format also permits patterns that leave constraints open.
+For example, a list carrying only the `nil` tag can be encoded while
+the element pattern remains free. A boundary requiring closed documents
+must also fix the element pattern.
+
 The pattern distinguishes `byte[]` from `{ byte[] byte }`. The product
 adds no payload bits, so the same eight bits describe different K values
 under the two patterns. An adapter may index a span in a retained frame.
@@ -66,8 +72,8 @@ written to a stream.
 For a product, encode exactly the fields listed at that node of the
 incoming header, in canonical edge order, without separators or repeated
 field names. This holds for both product markers. An `open-product`
-marker allows later schema refinement. There is no payload for unlisted
-fields and no presence bit for a listed field.
+marker permits later field refinement only at unvisited nodes. There is no
+payload for unlisted fields and no presence bit for a listed field.
 
 For a union with `n` tags, encode the selected tag's zero-based ordinal using:
 
@@ -131,13 +137,18 @@ declared constraints. For example, encoding `{} |ok` under
 If another path reaches that same node, its observed fields determine
 the product everywhere in the graph.
 
-The default encoder thus supplies [closed products at visited positions](../DOCS/PRODUCT_ENVELOPES.md).
-The format also permits an explicitly open marker at such a position.
+The format also permits open markers at visited products.
 `encodeToWire(value, pattern, { preserveOpenProducts: true })` retains
-open markers while recording all observed fields. The lower-level
+them while recording all observed fields. The lower-level
 [`frameEnvelopedWire`](../ktvm/wire.mjs) writes the supplied graph and
-payload bits directly. Readers that depend on the default rule need a
-guarantee from the producer or a check of the original envelope.
+payload bits directly.
+
+**Reader rule.** Given a frame $(P,v)$, determine the
+[effective pattern](../DOCS/PRODUCT_ENVELOPES.md) $P_v$ before binding.
+Close every product reached by the payload, including unit and products
+inside opaque spans. The closure changes no labels, bits or offsets.
+A required field missing from a visited product is a type error for
+either marker. Keep unions and unvisited nodes as transmitted.
 
 ## Navigation and runtime values
 
@@ -153,11 +164,16 @@ for new products and variants.
 ### JavaScript decoder
 
 [`decodeWire`](runtime/prefix-codec.mjs) returns `{ pattern, value }`.
-The low-level function and the command-line tools have different defaults.
+Both `pattern` and `value.pattern` expose the effective pattern.
+For the original header use `splitWireHeaderOnly(buffer).rawPlist` from
+[`ktvm/wire.mjs`](../ktvm/wire.mjs). Its separate `plist` describes the
+concrete bit layout and closes even unused nodes and unions. Whenever
+the header contains open products, all decoding modes walk the payload
+to identify visited nodes. This leaves lazy values lazily materialized.
 
 | Call | Result and validation |
 | --- | --- |
-| `decodeWire(buffer)` or `decodeWireLazy(buffer)` | Lazy view. Checks the header and minimum fixed-width length. Skips the full payload scan. |
+| `decodeWire(buffer)` or `decodeWireLazy(buffer)` | Lazy view. Checks the header and minimum fixed-width length. Scans for product witnesses when needed. |
 | `decodeWire(buffer, { trusted: false })` or `{ validate: true }` | Lazy view after a complete payload and padding check. |
 | `decodeWire(buffer, { trusted: true })` | Lazy view with the same checks as the no-options call. |
 | `decodeWire(buffer, { eager: true })` | Materializes the tree and checks trailing bytes and padding. Adding `trusted: true` skips the trailing checks. |
@@ -204,9 +220,9 @@ ordinal need not behave like ordinary failure in ordered choice.
 
 | Path | Work under trusted ingress |
 | --- | --- |
-| JavaScript interpreter and `k-vm` | Build a lazy root without `validatePackedPayload`. |
+| JavaScript interpreter and `k-vm` | Build a lazy root. Determine product witnesses when the header has open products. |
 | uVM concrete wire entry, including hosted wire calls | Use known bounds for fixed-width spans. Defer the end of a variable-width span with `UVM_SPAN_LAZY_END` until an operation needs it. |
-| Polymorphic wire adapters | Bind the envelope, skip known-width opaque spans, and defer eligible trailing spans. Output restoration may still need their bounds. |
+| Polymorphic wire adapters | Determine the effective pattern, then skip known-width opaque spans and defer eligible trailing spans during adaptation. Output restoration may still need their bounds. |
 | kTVM | Use the fixed payload width when known. Variable-width framing still finds the end of the tree so padding stays outside the input channel. Internal drains can still traverse discarded data. |
 | Compiled kVM | Usually materialize the arena tree. A proven Wasm identity can forward a frame with a matching header without converting the tree. |
 

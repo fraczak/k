@@ -3,12 +3,13 @@ import fs from "node:fs";
 import { argv, stdin, exit, stdout } from "node:process";
 import { Value, composePattern, withPattern, isProduct, isVariant, edgeSubpattern, isValue, setOwnField } from "./Value.mjs";
 import {
+  boundOutputPattern,
   constrainWithPattern,
   projectionPattern,
   verify
 } from "./run.mjs";
 import { decodeWire, encodeToWire } from "./codecs/runtime/prefix-codec.mjs";
-import { intersectPropertyListPatterns } from "./codecs/runtime/codec.mjs";
+import { intersectPropertyListPatterns, withEffectiveProducts } from "./codecs/runtime/codec.mjs";
 import {
   compileLibrary,
   compileObjectBuffer,
@@ -52,7 +53,7 @@ function kirTypePatternKind(node, codesTable = {}) {
   throw new Error(`KIR type pattern ${node.code || "<missing>"} is missing a product/union code definition`);
 }
 
-function kirPatternToPropertyList(patternGraph, codesTable, rootId) {
+function kirPatternToPropertyList(patternGraph, codesTable, rootId, outputId = null) {
   if (rootId == null) return null;
   const nodes = patternGraph?.nodes || [];
   const nodeById = new Map(nodes.map((node) => [node.id, node]));
@@ -64,7 +65,7 @@ function kirPatternToPropertyList(patternGraph, codesTable, rootId) {
     const node = nodeById.get(nodeId);
     if (!node) throw new Error(`KIR pattern graph references missing node ${nodeId}`);
 
-    idToIndex.set(nodeId, ordered.length);
+    idToIndex.set(nodeId, ordered.length + (outputId == null ? 0 : 1));
     ordered.push(node);
     for (const edge of [...(node.edges || [])].sort((a, b) => a.label.localeCompare(b.label) || a.target - b.target)) {
       visit(edge.target);
@@ -72,8 +73,9 @@ function kirPatternToPropertyList(patternGraph, codesTable, rootId) {
   }
 
   visit(rootId);
+  if (outputId != null) visit(outputId);
 
-  return ordered.map((node) => {
+  const pattern = ordered.map((node) => {
     const kind = node.kind === "type"
       ? kirTypePatternKind(node, codesTable)
       : KIR_PATTERN_KIND_TO_PROPERTY_LIST_KIND[node.kind];
@@ -83,6 +85,10 @@ function kirPatternToPropertyList(patternGraph, codesTable, rootId) {
       .map((edge) => [edge.label, idToIndex.get(edge.target)]);
     return [kind, edges];
   });
+  if (outputId != null) {
+    pattern.unshift(["closed-product", [["input", 1], ["output", idToIndex.get(outputId)]]]);
+  }
+  return pattern;
 }
 
 function isKIRRelation(relDef) {
@@ -325,6 +331,11 @@ export function lowerKIRRelationToKVM(kirRel, name, options = {}) {
     name,
     inputPattern,
     outputPattern,
+    // Independent projections lose the sharing needed to recover the
+    // output pattern at the end of an envelope-free call.
+    boundaryPattern: inputPattern && outputPattern && !isSingletonKVMInputPattern(outputPattern)
+      ? kirPatternToPropertyList(kirRel.patternGraph, builder.codes, kirRel.inputPattern, kirRel.outputPattern)
+      : null,
     isConverged: kirRel.typeDerivation?.status === "converged",
     body: builder.instructions
   };
@@ -422,37 +433,16 @@ export function checkEnvelopeCompatibility(targetPattern, inputPattern) {
   const [targetKind, targetEdges] = targetPattern[0];
   const [inputKind, inputEdges] = inputPattern[0];
 
-  if (targetKind === "any") {
-    return inputPattern;
-  }
-
-  if (targetKind === "open-product" || targetKind === "closed-product") {
-    if (inputKind !== "open-product" && inputKind !== "closed-product") {
-      throw new TypeError(`Type Error: expected product envelope, got ${inputKind}`);
+  // A static closed tag set can restrict a compiled dispatch to a
+  // subset of its arms. Keep the child constraints, including products
+  // below the retained tags. Open unions still need the full meet.
+  if (inputKind === "closed-union" && targetKind.endsWith("-union") &&
+      inputEdges.length < targetEdges.length) {
+    const tags = new Set(inputEdges.map(([label]) => label));
+    const retained = targetEdges.filter(([label]) => tags.has(label));
+    if (retained.length === tags.size) {
+      targetPattern = [[targetKind, retained], ...targetPattern.slice(1)];
     }
-    const inputLabels = new Set(inputEdges.map(([label]) => label));
-    const missing = targetEdges.filter(([label]) => !inputLabels.has(label));
-    if (missing.length > 0) {
-      throw new TypeError(`Type Error: input product missing required fields: ${missing.map(([l]) => l).join(", ")}`);
-    }
-    if (targetKind === "closed-product" && inputKind === "closed-product") {
-      if (inputEdges.length !== targetEdges.length) {
-        throw new TypeError(`Type Error: closed product field mismatch`);
-      }
-    }
-    return inputPattern;
-  }
-
-  if (targetKind === "open-union" || targetKind === "closed-union") {
-    if (inputKind !== "open-union" && inputKind !== "closed-union") {
-      throw new TypeError(`Type Error: expected union envelope, got ${inputKind}`);
-    }
-    const targetTags = new Set(targetEdges.map(([tag]) => tag));
-    const unhandled = inputEdges.filter(([tag]) => !targetTags.has(tag));
-    if (unhandled.length > 0) {
-      throw new TypeError(`Type Error: unhandled variant tags: ${unhandled.map(([t]) => t).join(", ")}`);
-    }
-    return inputPattern;
   }
 
   try {
@@ -463,10 +453,8 @@ export function checkEnvelopeCompatibility(targetPattern, inputPattern) {
 }
 
 export function specializeKVM(artifactOrFunc, inputEnvelope, options = {}) {
-  let inputPattern = inputEnvelope;
-  if (inputEnvelope && isValue(inputEnvelope)) {
-    inputPattern = inputEnvelope.pattern;
-  }
+  const value = isValue(inputEnvelope) ? withEffectiveProducts(inputEnvelope) : null;
+  let inputPattern = value ? value.pattern : inputEnvelope;
   if (inputPattern && !Array.isArray(inputPattern) && typeof inputPattern.toPropertyList === "function") {
     inputPattern = inputPattern.toPropertyList();
   }
@@ -482,7 +470,9 @@ export function specializeKVM(artifactOrFunc, inputEnvelope, options = {}) {
 
   // 1. Boundary Type Check & Pattern Intersection
   let specializedInputPattern;
-  if (targetFunc.inputPattern) {
+  if (value) {
+    specializedInputPattern = constrainWithPattern(value, targetFunc.inputPattern, { op: targetFunc.name }).pattern;
+  } else if (targetFunc.inputPattern) {
     specializedInputPattern = checkEnvelopeCompatibility(targetFunc.inputPattern, inputPattern);
   } else {
     specializedInputPattern = inputPattern;
@@ -616,7 +606,7 @@ export function specializeKVM(artifactOrFunc, inputEnvelope, options = {}) {
             const firstInst = branch.body?.[0];
             if (firstInst?.op === "project_variant" && srcPattern) {
               const tagPattern = edgeSubpattern(srcPattern, firstInst.tag);
-              if (srcPattern[0]?.[0]?.endsWith("union") && !tagPattern) {
+              if (srcPattern[0]?.[0] === "closed-union" && !tagPattern) {
                 continue;
               }
             }
@@ -671,7 +661,9 @@ export function specializeKVM(artifactOrFunc, inputEnvelope, options = {}) {
     new Map([["%in", specializedInputPattern]])
   );
 
-  const derivedOutputPattern = returnPattern || targetFunc.outputPattern;
+  const derivedOutputPattern = value && targetFunc.boundaryPattern
+    ? boundOutputPattern(targetFunc.boundaryPattern, inputPattern)
+    : returnPattern || targetFunc.outputPattern;
 
   const specializedFunc = {
     name: `${targetFunc.name}__spec`,
@@ -835,7 +827,7 @@ function executeInstruction(inst, registers, context, instructions = null, instI
       if (!options.trace && isTail && instructions && tailValueAfter(instructions, instIndex + 1, inst.dest)) {
         return { [TAIL_CALL]: true, func: relDef._kvmFunc, val };
       }
-      const res = executeKVM(relDef._kvmFunc, val, context);
+      const res = executeKVMBody(relDef._kvmFunc, val, context);
       if (options.trace) {
         console.log(`[Trace] Returned from ${inst.func} ->:`, res ? res.toString() : "fail");
       }
@@ -899,6 +891,22 @@ function executeInstruction(inst, registers, context, instructions = null, instI
 }
 
 export function executeKVM(kvmFunc, inputVal, context) {
+  const options = context.options || {};
+  inputVal = withEffectiveProducts(inputVal);
+  let output;
+  const entry = kvmFunc.body[0]?.exp ?? { op: kvmFunc.name ?? "entry" };
+  if (inputVal?.pattern && kvmFunc.boundaryPattern) {
+    output = boundOutputPattern(kvmFunc.boundaryPattern, inputVal.pattern, entry);
+  } else if (options.envelopeFree && inputVal?.pattern) {
+    constrainWithPattern(inputVal, kvmFunc.inputPattern, entry);
+  }
+  const result = executeKVMBody(kvmFunc, inputVal, context);
+  if (result === undefined) return undefined;
+  if (options.envelopeFree) return withEffectiveProducts(withPattern(result, output));
+  return withEffectiveProducts(output ? constrainWithPattern(result, output, entry) : result);
+}
+
+function executeKVMBody(kvmFunc, inputVal, context) {
   const options = context.options || {};
   let currentFunc = kvmFunc;
   let currentVal = inputVal;

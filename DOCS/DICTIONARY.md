@@ -4,18 +4,23 @@ These terms are used throughout the [documentation](README.md).
 
 | Term | Meaning |
 | --- | --- |
-| **Relation** | A first-order partial function transforming one input value into one output value, or returning undefined. |
+| **Relation** | A set of ordered pairs of values. For a fixed instance, a pure K expression relates each left value to at most one right value. |
+| **Converse** | The relation obtained by exchanging the two values in every pair. The [converse of a projection](RELATIONS.md#converse) can be multivalued. |
+| **Value** | A finite tree built from products and tagged variants. |
+| **Document** | A pair `(P, v)` with `P` a closed pattern and `v` a value of `P`. |
 | **Product** | A finite map from labels to values. A product expression applies every field relation to the same input. Openness is a property of a product pattern. |
 | **Variant** | One tag and its payload. A union schema lists possible tags; `\|tag` constructs a variant. |
 | **Unit** | The empty product `{}`. |
-| **Ordered choice** | `<f, g, ...>` tries relations in source order, selecting the first defined result. |
+| **Ordered choice** | `<f, g, ...>` tries arms in source order. Only ordinary failure permits the next arm to run. |
 | **Schema** | A structural description of products and tagged unions, possibly recursive. |
 | **Pattern** | A graph of schema constraints, including open positions and shared variables. Closed, fully determined patterns describe concrete schemas. |
 | **Filter** | A relation `?P` that constrains the schema and leaves the payload unchanged. |
 | **Named pattern** | A template declared as `name[A, ...] = P;` and instantiated as `name[argument, ...]`. |
 | **Knot** | A binding `P = X` that makes occurrences of `X` refer back to a node in a recursive pattern. |
-| **Envelope** | The pattern carried with a runtime payload. An enveloped value is the pair `(pattern, payload)`. |
-| **Contract** | The input/output pattern graph derived for a relation. Shared nodes express shared schema constraints; they do not alone establish payload identity. |
+| **Envelope** | A pair `(P, v)` of a pattern and a value encoded under that pattern. The header can contain open products and unions. |
+| **Effective pattern** | [The pattern used for binding](PRODUCT_ENVELOPES.md). Close precisely the product nodes reached by the payload. Preserve the remaining constraints and graph sharing. |
+| **Signature** | The joint pattern graph derived for a relation, also called its contract. The roots constrain the two sides. Shared nodes express equality of patterns. Values at those nodes can differ. |
+| **Closed instance** | A pair of closed patterns satisfying the signature together, including all sharing constraints. |
 | **Canonical skeleton** | The normalized structure of a named pattern with a separate port for each open leaf position. |
 | **Routing vector** | Arguments connecting caller parameters, repeated variables, and wildcards to a canonical skeleton's ports. |
 | **Content hash** | The `@hash` of a normalized definition. Named-pattern constraints also depend on their routing arguments. |

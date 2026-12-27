@@ -1,22 +1,48 @@
 # Semantics and compiler verification
 
-Each K relation is a binary relation between input and output trees of
-products and tagged variants. In pure K, each input has at most one output,
-so the relation is the graph of a partial function.
+The [relation specified by a K expression](RELATIONS.md) consists of
+successful pairs of values. At a fixed closed instance, pure K is
+single-valued from left to right. Its graph therefore describes a
+partial function in that direction. The converse can be multivalued.
+
+Equality of successful pairs does not by itself establish observational
+equivalence. A failing arm of an ordered choice permits fallback.
+A diverging arm can have the same empty graph and prevent fallback.
+
 The [language paper](../paper/k-paper.tex) describes the source
 operations, and [`run.mjs`](../run.mjs) implements the envelope-aware
 reference evaluator. For a terminating call, its observable result is a
 value or ordinary partial failure. An invalid input frame, a schema
 error, and an exhausted resource limit are separate outcomes.
 
-The compiler correctness goal is the following. For a supported relation
-and a well-formed frame admitted by its compiled input contract, the
-generated program agrees with K on success and partial failure. On
-success, decoding the generated output under the compiled output
-contract gives the reference value. The ABI also has to preserve the
-layout of the promised output schema. An end-to-end theorem would
-relate terminating executions in both directions and account explicitly
-for divergence and target limits.
+The compiler correctness goal is agreement with K on success and
+ordinary failure for every well-formed frame admitted by a supported
+relation's compiled input contract. On success, decoding the result
+under the compiled output contract must give the reference value.
+The ABI also has to preserve the layout of the promised output
+schema. An end-to-end theorem would establish this correspondence
+from source to target and from target to source, accounting for
+divergence and target limits.
+
+## Ordered choice
+
+Fix one closed instance for the arms `f` and `g`. Write $R_f$ for
+the successful pairs of `f` and $D_f$ for the set of left values on
+which `f` fails ordinarily. Define $R_g$ and $D_g$ similarly. For the
+choice `c = < f, g >` the rule is
+
+$$
+\begin{aligned}
+(u,v)\in R_c &\iff (u,v)\in R_f \lor
+  (u\in D_f \ \land\ (u,v)\in R_g),\\
+D_c &= D_f\cap D_g.
+\end{aligned}
+$$
+
+For example, `<>` and an infinite loop both have an empty success
+relation. For `<>` the failure set contains every admissible left
+value. For the loop it is empty. This explains why only the former
+admits fallback, and why the compiler must preserve both observations.
 
 ## Mechanically checked results
 
@@ -65,12 +91,12 @@ checks use Lean's native reduction to verify the solver certificates.
 ### Products in enveloped values
 
 [ProductEnvelope.lean](../formal/ProductEnvelope.lean) checks a
-[conditional preservation result](PRODUCT_ENVELOPES.md). Assume
-every product visited in the input has a closed node with exactly its
-fields. Given the stated refinement laws for unification, the judgment
-survives refinement and successful typed structural paths. Every typed
-projection on such an input finds its field. Unused alternatives may
-still contain open product nodes.
+[preservation result](PRODUCT_ENVELOPES.md). For any decoded frame
+satisfying `WireFits`, `fits_effective` proves that closing the product
+nodes reached by the value gives `Fits`. This permits either product
+marker in the header. Under the stated unification laws, the judgment
+survives refinement and successful typed structural paths. Every reached
+typed projection finds its field. Unvisited product nodes can remain open.
 
 Run `lean formal/ProductEnvelope.lean` and `node tests/code-derivation/product-envelope.mjs`.
 The latter compares examples with the K interpreter. The proof assumes
@@ -134,8 +160,9 @@ layout when its listed edges match. In default `safe` mode, the ingress
 scanner checks payload ordinals, lengths, and zero padding even for
 fields the relation discards. In `trusted` mode (`--trusted` /
 `{ trusted: true }`), header verification and empty-stream (`EOF`) bounds
-checks still run, while payload well-formedness is assumed from the
-upstream producer so uninspected subtrees need not be scanned upfront; see
+checks still run. The consumer assumes payload well-formedness and can
+skip validation of uninspected subtrees. Whenever a binding depends on
+open products, both modes still identify the visited nodes. See
 [wire ingress validation](../codecs/WIRE_FORMAT.md#ingress-validation-safe-and-trusted-modes).
 
 The tests exercise the embedding interfaces. The proposed external

@@ -138,7 +138,11 @@ Its input schema has two \texttt{bit[]} fields, \texttt{a} and \texttt{b} (tag \
 
 The heap-oriented \kvm{} backends used in the comparison in Section~\ref{sec:eval} decode wire inputs into pointer-linked trees and re-encode results at the boundary. A constructor can share a subtree by storing a pointer. Marshaling, temporary tree allocation, and host stack depth can each affect the cost of a run.
 
-In \ktvm{}, the input envelope supplies the concrete schema $S_{\mathrm{in}}$ for specialization. Internal channels carry payload bits in wire format between producers and consumers. Figure~\ref{fig:pipeline} summarizes the resulting compilation and execution pipeline. Sections~\ref{sec:schemas} and~\ref{sec:channels} formalize the schema algebra, \BitDeque{} channel state, and \texttt{splice}. Section~\ref{sec:semantics} defines the abstract machine and operational semantics of K combinators. Sections~\ref{sec:poly} and~\ref{sec:opt} cover boundary specialization, kernel fusion, MWTR lookup tables, and target backends. Section~\ref{sec:eval} summarizes the main qualitative performance trade-offs, and Section~\ref{sec:conclusion} discusses related work, open directions, and concludes.
+In \ktvm{}, specialization requires a concrete input schema
+$S_{\mathrm{in}}$. For an envelope $(P,v)$ the receiver first closes
+the product nodes reached by $v$ in $P$. Each such node has exactly
+its listed fields. Unvisited nodes and open unions can still require
+refinement to obtain a concrete layout. Internal channels carry payload bits in wire format between producers and consumers. Figure~\ref{fig:pipeline} summarizes the resulting compilation and execution pipeline. Sections~\ref{sec:schemas} and~\ref{sec:channels} formalize the schema algebra, \BitDeque{} channel state, and \texttt{splice}. Section~\ref{sec:semantics} defines the abstract machine and operational semantics of K combinators. Sections~\ref{sec:poly} and~\ref{sec:opt} cover boundary specialization, kernel fusion, MWTR lookup tables, and target backends. Section~\ref{sec:eval} summarizes the main qualitative performance trade-offs, and Section~\ref{sec:conclusion} discusses related work, open directions, and concludes.
 
 \begin{figure}[t]
 \centering

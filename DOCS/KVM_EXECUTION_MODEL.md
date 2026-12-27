@@ -16,8 +16,10 @@ Artifacts have `format: "k-vm"` and `version: 1`:
 `lowerKIRRelationToKVM` lowers one portable relation.
 `lowerToKVM` supports the compiled relation interface.
 
-Functions record their name, input/output patterns, convergence flag, and
-instruction body. Calls use relation names/hashes in the artifact's function
+Functions record their name, input/output patterns, convergence flag and
+instruction body. For a polymorphic output, `boundaryPattern` keeps both
+roots in one graph so input and output occurrences can share a node.
+Calls use relation names/hashes in the artifact's function
 table. Function and branch bodies receive their input through `%in`;
 temporary registers use names such as `%v0`.
 
@@ -48,24 +50,33 @@ input. Registers use names such as `%v0`.
 
 ## Partiality and ordering
 
-Composition stops when a step is undefined. A product succeeds only when all
-field branches succeed. A union returns the first defined branch in source
-order; if none succeed, it is undefined.
+Composition stops when a step fails. A product succeeds only when all
+field branches succeed. A union implements [ordered choice](SEMANTICS.md#ordered-choice).
+It commits the first success in source order and advances only on
+ordinary failure. It fails ordinarily when all branches fail ordinarily.
 
 The current interpreter evaluates these branches sequentially. Purity alone
 does not permit committing a later branch while an earlier branch diverges.
 The representation does not require a parallel task scheduler.
 
-A contradiction between the supplied envelope and static constraints is a type
-error, not ordinary branch failure. Unsupported intrinsics must be diagnosed
-explicitly rather than inferred from identifier spelling.
+An incoming value fixes the fields of every product it visits. A
+contradiction between this [effective pattern](PRODUCT_ENVELOPES.md)
+and the contract gives a type error before choice. In particular, an
+open header cannot hide a missing required field. Unsupported intrinsics
+must be diagnosed explicitly.
 
 ## Specialization
 
-`specializeKVM(template, inputPattern)` checks the supplied input envelope
-against the principal contract, propagates pattern information through the
-instruction stream, derives output patterns, folds proven guards, and prunes
-unreachable branches.
+`specializeKVM(template, value)` first determines the effective pattern
+of an enveloped value. It checks the whole input against the contract and
+uses the joint signature to bind a polymorphic output.
+`specializeKVM(template, inputPattern)` takes a pattern alone. When the
+caller has a frame, `decodeWire(frame).pattern` supplies the effective
+pattern. The specializer propagates pattern information through the
+instruction stream, folds proven guards and prunes unreachable branches.
+An explicitly supplied closed tag set can restrict a compiled dispatch
+to a subset of its arms. An open union provides no such evidence.
+Testing an unselected tag can still fail and pass control to a later arm.
 
 The specialized artifact retains boundary patterns. An envelope-free evaluator
 can then avoid per-operation pattern propagation, while the caller validates
@@ -79,7 +90,9 @@ rerun source-level contract derivation.
 
 `executeKVM` supports envelope-aware evaluation and an envelope-free option.
 The latter requires compatible converged contracts and explicit execution
-context for referenced functions.
+context for referenced functions. For an enveloped input it binds the
+result pattern at entry and attaches it on success. For example, identity
+on the empty product under `{...}` returns the empty product under `{}`.
 
 - [Wasm](../backends/wasm/README.md) maps instructions to locals/blocks and an
   arena in linear memory.
@@ -93,6 +106,13 @@ specializing a kVM template for each input schema.
 
 [kTVM](KTVM_SPEC.md) and [uVM](../paper/uvm.pdf) take a separate
 lowering path from KIR-P. Neither uses kVM register instructions.
+
+The [factorization prototype](../factorization/README.md#choosing-an-engine)
+lowers one closed KIR-P graph directly to kVM for JavaScript and Wasm.
+The same graph supplies the kTVM and uVM runners. All three machines
+share host-side preparation and restoration, so the
+[benchmark](../harness/experiments/factorization/README.md) can time the
+closed computation independently of these transformations.
 
 ## Verification
 

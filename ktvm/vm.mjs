@@ -347,6 +347,9 @@ export class KTVMRuntime {
 
     if (src.prod) {
       this._rebindOutput(src.prod, src, dst);
+      // An after-token can still name src even after its spawn expanded.
+      // Its completion follows the producer, which now writes to dst.
+      src.forwardedTo = dst;
     }
 
     src.prod = null;
@@ -555,14 +558,14 @@ export class KTVMRuntime {
           for (const v of s.inputs) markC(v);
           for (const v of s.outputs) markP(v);
           const afterToken = s.after ? tokens.get(s.after) : null;
-          const node = this._allocNode(scopeId, "spawn", {
+          this._allocNode(scopeId, "spawn", {
             inputs: ins,
             outputs: outs,
             target: s.target,
             afterToken
           });
           if (s.token) {
-            tokens.set(s.token, { outputs: [...outs], settled: false, originNode: node });
+            tokens.set(s.token, { outputs: [...outs], settled: false });
           }
           break;
         }
@@ -1383,9 +1386,12 @@ export class KTVMRuntime {
   _stepSpawn(node) {
     // Pre-expansion sequential sibling settlement (`after %tok`)!
     if (node.afterToken && !node.afterToken.settled) {
-      const pendingOut = node.afterToken.outputs.find((ch) => ch.isOpen);
-      if (pendingOut) {
-        return { needPull: pendingOut };
+      const outputs = node.afterToken.outputs;
+      for (let i = 0; i < outputs.length; i++) {
+        let ch = outputs[i];
+        while (ch.forwardedTo) ch = ch.forwardedTo;
+        outputs[i] = ch;
+        if (ch.isOpen) return { needPull: ch };
       }
       node.afterToken.settled = true;
       this.telemetry.afterSettlements += 1;

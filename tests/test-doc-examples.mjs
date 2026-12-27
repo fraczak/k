@@ -5,11 +5,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseIntValue, print as printIntValue } from "../codecs/int.mjs";
-import { encodeToWire } from "../codecs/runtime/prefix-codec.mjs";
+import { choiceWidth, encodeToWire, readBitsAt } from "../codecs/runtime/prefix-codec.mjs";
 import { valueToK } from "../codecs/runtime/show-value.mjs";
 import k, { annotate } from "../index.mjs";
 import { executeKTVMWire, parseModule } from "../ktvm/index.mjs";
+import { splitWireHeaderOnly } from "../ktvm/wire.mjs";
 import { createState, evaluateInput } from "../repl.mjs";
+import { Value } from "../Value.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const scratch = mkdtempSync(join(tmpdir(), "k-doc-examples-"));
@@ -45,7 +47,49 @@ async function replLines(state, input) {
   for (const line of input.split("\n")) await evaluateInput(line, state);
 }
 
+function checkRelations() {
+  const file = "DOCS/RELATIONS.md";
+  const unit = Value.product({}, [["closed-product", []]]);
+  const run = source => k.compile(source)(unit);
+  const rel = example(file, "k", "rel = .x /y .z;");
+  const typed = example(file, "k", "rel = ?{");
+  const path = "{ { {} z } |y x } rel";
+  assert.equal(valueToK(run(rel + path)), "{}");
+  assert.equal(valueToK(run(typed + path)), "{}");
+  assert.throws(() => run(rel + "{ {} |other x } ?{<{} other> x} rel"), /Cannot unify/);
+
+  const fixed = example(file, "k", "fixed =");
+  const pair = example(file, "k", "pick =");
+  for (const x of ["0", "1"]) {
+    const row = `{ { {} |${x} z, {} w } |y x, {} a }`;
+    assert.equal(valueToK(run(fixed + row + " fixed")), `{}|${x}`);
+    for (const y of ["0", "1"]) {
+      const p = run(pair + `{ {} |${x} x, {} |${y} y } ?pair[]`);
+      assert.equal(valueToK(k.compile(pair + "pick")(p)), `{}|${x}`);
+      assert.equal(valueToK(k.compile(pair + "pick copy")(p)), `{{}|${x} x, {}|${x} y}`);
+    }
+  }
+  assert.equal(run(fixed + "{ {} |other x, {} a } fixed"), undefined);
+  assert.equal(valueToK(run("?{} { () x } .x")), "{}");
+  assert.equal(valueToK(run("?{} |x ?<{} x, {} y> /x")), "{}");
+  assert.equal(run("?{} |y ?<{} x, {} y> /x |x"), undefined);
+  assert.equal(valueToK(run("{} |1 ?<{} 0, {} 1> < (), {} |0 >")), "{}|1");
+  assert.equal(valueToK(run("< <>, () >")), "{}");
+
+  // Same tree, three closed documents. Check the payload after the header.
+  for (const [pattern, bits] of [["<{} ok>", ""], ["<{} error, {} ok>", "1"], ["<{} ok, {} retry>", "0"]]) {
+    const right = run("?{} |ok ?" + pattern);
+    assert.equal(valueToK(right), "{}|ok");
+    const wire = encodeToWire(right);
+    const { rawPlist, headerBitLen } = splitWireHeaderOnly(wire);
+    assert.equal(rawPlist[0][0], "closed-union");
+    assert.equal(choiceWidth(rawPlist[0][1].length), bits.length);
+    if (bits.length) assert.equal(readBitsAt(wire, headerBitLen, bits.length), Number(bits));
+  }
+}
+
 try {
+  checkRelations();
   const first = createState();
   const swap = example("README.md", "k", "swap =");
   await evaluateInput(swap, first);

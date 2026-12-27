@@ -7,6 +7,7 @@ or [try the browser REPL](https://fraczak.github.io/k/).
 
 | Guide | Contents |
 | --- | --- |
+| [Relations, documents and execution](RELATIONS.md) | Pairs of values, closed instances of a signature, converses and the direction of evaluation |
 | [Patterns and relations](PATTERNS.md) | Core syntax, filters, named patterns, scope, and canonical identity |
 | [REPL](REPL.md) | Session state, loading, codecs, engines, and exports |
 | [File formats and tools](FILE_FORMATS.md) | [Object commands](FILE_FORMATS.md#object-commands), source, libraries and kVM artifacts |
@@ -15,7 +16,8 @@ or [try the browser REPL](https://fraczak.github.io/k/).
 | [Textual values](TEXTUAL_VALUES.md) | Unicode strings, tags, singleton ambiguity, and the JavaScript parser and printer |
 | [Using and writing codecs](CODECS.md) | [Codec commands](CODECS.md#codec-commands), module contract and a complete example |
 | [Wire format](../codecs/WIRE_FORMAT.md) | Pattern framing, binary payload encoding, and safe vs. trusted ingress |
-| [Product envelopes](PRODUCT_ENVELOPES.md) | Which products a value determines, when unselected alternatives stay open and what a receiver may assume |
+| [Factorization prototype](../factorization/README.md) | Compiling polymorphic relations once and recoding input and output envelopes |
+| [Product envelopes](PRODUCT_ENVELOPES.md) | How a value closes visited products before unification and when unselected alternatives stay open |
 | [Glossary](DICTIONARY.md) | The vocabulary used in these guides |
 
 ## Foreign relations
@@ -47,11 +49,14 @@ distinguishes working mechanisms from proposed compiler and loader support.
 | [kTVM: A Packed-Wire Execution Model and Compiler for K](https://zenodo.org/records/24653605) | [PDF](../paper/k-transducer-compiler.pdf) · [Source](../paper/k-transducer-compiler.tex) | Transducers, specialization, splicing and optimization |
 | Integrating Transducers into a Procedural Virtual Machine for General-Purpose Processors | [PDF](../paper/uvm.pdf) · [Source](../paper/uvm.tex) | Structural execution, synchronous kernels and foreign calls |
 
-The first two papers describe their published revisions. For example,
-the language paper's “concurrent choice” selects the first defined
-alternative in source order. These guides use “ordered choice”. A
-product supplies the same input to each field. An implementation can
-evaluate those fields sequentially.
+The first two papers describe their published revisions. They use
+“document” for a tree interpreted under a schema and “partial function”
+for a pure relation read from left to right. These guides make the
+closed schema part of the [document](RELATIONS.md#values-and-documents)
+and treat single-valuedness as a property of that reading. The language
+paper's “concurrent choice” is called “ordered choice” here. A product
+supplies the same input to every field. An implementation can evaluate
+those fields sequentially.
 
 ## Implementation
 

@@ -323,7 +323,17 @@ In K, documents are abstract rooted trees whose structure and interpretation are
   \item $d$ is a document tree conforming to $S$.
 \end{itemize}
 
-The schema $S$ serves as the structural authority for the document $d$. During relation execution, elementary operations propagate and refine this envelope:
+The header $S$ specifies how to decode $d$. Either product marker
+encodes exactly the listed fields. At a product the reader visits all
+fields, and at a variant it follows only the selected edge. The
+\emph{effective pattern} $S_d$ closes precisely the product nodes reached
+by this walk. A shared node reached on one path is closed on every path.
+Unvisited nodes and union markers keep their constraints. This operation
+preserves the payload bits. A receiver unifies $S_d$ with the relation's
+input pattern before evaluation. A missing required field therefore
+causes a type error even under an open product header.
+
+During execution, elementary operations propagate and refine the envelope.
 \begin{itemize}
   \item \textbf{Product projection \texttt{.label}}: extracts the target sub-document and advances the schema to the corresponding field sub-schema.
   \item \textbf{Variant projection \texttt{/tag}}: matches the variant tag and advances the schema to the payload sub-schema.

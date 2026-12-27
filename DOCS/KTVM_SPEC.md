@@ -199,8 +199,14 @@ The [template specializer](../ktvm/specialize.mjs) accepts one closed
 input property list per entry port. For an already concrete module it
 checks the port count and structural equivalence of each input, then
 returns the declared output layouts. Where the incoming wire header
-has open markers, distinguish its listed layout from the pattern
-constraints it represents. See [wire framing](../ktvm/wire.mjs).
+has open markers, distinguish its listed wire layout from the
+[effective pattern](PRODUCT_ENVELOPES.md) used by the polymorphic
+adapter. The latter closes product nodes visited by the value and
+preserves open unions and unused constraints. At the K relation boundary,
+[`executeObjectWithKTVM`](../ktvm/lower-kir.mjs) computes the effective
+pattern for both frames and enveloped host values. If that pattern
+remains open, the adapter binds it before compiling the closed carrier.
+See [wire framing](../ktvm/wire.mjs).
 
 ### 4.2 Boundary compatibility and shape refinement
 
@@ -235,6 +241,14 @@ includes the entry, input key, and call-order option. It can retry
 derivation for an eligible object. Neither route promises an automatic
 switch to another engine. The caller chooses any fallback.
 
+The direct lowerer keeps a tag test inside a choice when its failure can
+select a local fallback. Product fields are laid out in wire order. Where
+an earlier recursive computation can prevent a later failure from being
+reached, or an earlier failure can prevent recursion, the lowerer uses
+completion barriers to preserve source order. This applies to composition
+as well. The [factorization prototype](../factorization/README.md) uses
+this route with a closed KIR-P factor and its fixed input layout.
+
 ---
 
 ## 5. Formal Abstract Machine and Operational Semantics
@@ -260,7 +274,7 @@ Execution is **demand-driven** from `root_out` (and from the active staging outp
 1. **Pull Step $\mathsf{pull}(c)$:** Given a channel $c$ whose consumer needs bits (or needs `c.status != OPEN`):
    - If `c.status != OPEN` or `c.prod == NONE`: return immediately (channel is settled or failed).
    - Otherwise, let $u = N[c.\text{prod}]$.
-   - **Pre-Expansion Settlement (`after` constraint):** If $u$ is an unexpanded `spawn_node` with an unresolved sequencing dependency `after(v)` where $v \in N$ is still `ACTIVE`, the scheduler first drives $v$ (pulling all of $v$'s output channels to completion/failure until $v$ retires) before expanding $u$.
+   - **Pre-expansion settlement.** Before expanding a spawn with `after %tok`, drive the outputs of the spawn marked `as %tok` until each closes or fails. Expanding the earlier spawn retires its stub, but its body may still be producing output. If a splice moves a live producer to another channel, the JavaScript scheduler follows the transfer when checking the token. This also applies to a chain of splices.
    - **Single input before expansion.** Settle any `after` dependency first. If the sole input has failed, fail all outputs and retire the call. If the sole input is open, empty and produced by a `match`, drive that node on the demand stack and retry the call. This lets `/a q` test the tag before expanding `q`. A mismatch fails the call and lets any enclosing choice handle the failure. A buffered prefix or several input channels leave the next read to the callee.
    - **Step $u$:** Execute one small-step transition of node $u$. If $u$ itself blocks waiting for bits on one of its input channels $c_{\text{in}}$, push $u$ onto the explicit iterative demand stack and call $\mathsf{pull}(c_{\text{in}})$.
    - **Cooperative Yield:** When a streaming `kernel` executes `yield out_q, threshold` (because `|out_q.buf| >= threshold` and `out_q.cons != NONE`), stepping $u$ returns control to `out_q.cons` immediately so downstream drains `out_q` before $u$ resumes.

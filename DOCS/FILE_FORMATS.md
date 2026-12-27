@@ -63,9 +63,11 @@ The [textual-value guide](TEXTUAL_VALUES.md) explains `k-parse` and `k-print`.
 
 `k` defaults to `uvm-wasm`. The other choices are `--engine=uvm-native`
 and `--engine=js-interpreter`. The latter runs the reference evaluator
-directly. Both uVM targets follow the same selection rules.
+directly. Both uVM targets use the [effective input pattern](PRODUCT_ENVELOPES.md)
+for engine selection. A header with open products can yield a closed input
+when the payload visits all of them and the remaining nodes are closed.
 
-1. If the input envelope or relation contract is open, try the
+1. If the effective input pattern or relation contract is open, try the
    [polymorphic adapter](STANDALONE.md#reuse-a-compiled-relation-across-input-schemas).
    An ordinary failure here ends evaluation.
 2. If that path is unsupported, a closed input can still use concrete

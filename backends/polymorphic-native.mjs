@@ -103,7 +103,7 @@ export async function loadPolymorphicNative(executablePath) {
   const path = resolve(executablePath);
   const { version, engine, executableHash: expectedHash, contract } =
     JSON.parse(await readFile(path + ".kpoly.json", "utf8"));
-  if ((version !== 1 && version !== 2) || !ENGINES.has(engine) || typeof expectedHash !== "string") {
+  if ((version !== 1 && version !== 3) || !ENGINES.has(engine) || typeof expectedHash !== "string") {
     throw new TypeError("Invalid native polymorphic contract file");
   }
   if (await executableHash(path) !== expectedHash) {

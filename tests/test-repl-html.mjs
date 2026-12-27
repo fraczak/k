@@ -897,15 +897,15 @@ if (chromiumBin) {
     const fixtures = presenceFixtures();
     const schema = (wire) => decodeWire(wire, { eager: true }).pattern;
     const engines = ["uvm-wasm", "kvm-wasm", "ktvm-wasm"];
-    const names = ["missing", "present", "missing"];
+    const names = ["openPresent", "present", "openPresent"];
     const presenceChecks = await evaluateAsync(`(async () => {
       const state = window.kRepl.getState();
       const unit = window.Value.product({});
       const inputs = {
-        missing: window.Value.product({ y: unit }, ${JSON.stringify(schema(fixtures.missing))}),
+        openPresent: window.Value.product({ x: unit }, [["open-product", [["x", 1]]], ["closed-product", []]]),
         present: window.Value.product({ x: window.Value.variant("red", unit) },
           ${JSON.stringify(schema(fixtures.present))}),
-        closedMissing: window.Value.product({ y: unit }, ${JSON.stringify(schema(fixtures.closedMissing))})
+        missing: window.Value.product({ y: unit }, [["open-product", [["y", 1]]], ["closed-product", []]])
       };
       window.kRepl.registerCodec(state, { parse: (name) => inputs[name] }, "presence.mjs");
       await window.kRepl.executeCommand(${JSON.stringify("lookupPresence = " + PRESENCE_RELATION + ";")});
@@ -922,7 +922,7 @@ if (chromiumBin) {
             tag: state.value.tag, pattern: state.value.pattern
           });
         }
-        await window.kRepl.executeCommand(":input presence.mjs closedMissing");
+        await window.kRepl.executeCommand(":input presence.mjs missing");
         const errorCount = errors().length;
         await window.kRepl.executeCommand("lookupPresence");
         checks.push({ results, errors: errors().slice(errorCount).map((line) => line.textContent) });
@@ -931,7 +931,7 @@ if (chromiumBin) {
     })()`);
     for (const [engineIndex, engine] of engines.entries()) {
       const { results, errors } = presenceChecks[engineIndex];
-      assert.deepEqual(results.map(({ tag }) => tag), ["missing", "found", "missing"]);
+      assert.deepEqual(results.map(({ tag }) => tag), ["found", "found", "found"]);
       for (const [index, name] of names.entries()) {
         const result = results[index];
         assert.equal(result.engine, engine);

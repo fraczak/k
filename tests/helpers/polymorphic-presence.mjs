@@ -24,6 +24,9 @@ export function presenceFixtures() {
     ["closed-product", [["x", 1]]],
     ["closed-union", [["blue", 2], ["green", 2], ["red", 2]]], unitNode
   ]);
+  const openPresent = encodeToWire(Value.product({ x: unit }), [
+    ["open-product", [["x", 1]]], unitNode
+  ], { preserveOpenProducts: true });
   const closedMissing = encodeToWire(Value.product({ y: unit }), [
     ["closed-product", [["y", 1]]], unitNode
   ]);
@@ -32,5 +35,5 @@ export function presenceFixtures() {
     const result = evaluate(decodeWire(wire, { eager: true }).value);
     return encodeToWire(result, result.pattern);
   };
-  return { missing, openEmpty, present, closedMissing, expected };
+  return { missing, openEmpty, present, openPresent, closedMissing, expected };
 }

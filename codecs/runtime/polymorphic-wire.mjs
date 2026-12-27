@@ -1,6 +1,6 @@
 import { Buffer } from "node:buffer";
-import { intersectPropertyListPatterns } from "./codec.mjs";
-import { choiceWidth, readBitsAt } from "./prefix-codec.mjs";
+import { bindEnvelopePattern } from "./codec.mjs";
+import { choiceWidth, effectiveWirePattern, readBitsAt } from "./prefix-codec.mjs";
 import { propertyListToPattern } from "./pattern-json.mjs";
 import { BitDeque } from "../../ktvm/bit-deque.mjs";
 import { compareLabels, schemasEquivalent, subPlist } from "../../ktvm/schema.mjs";
@@ -13,13 +13,10 @@ const HANDLE_LABELS = ["\u0000uvm0", "\u0000uvm1", "\u0000uvmEnd"];
 const OTHER_LABEL = "\u0000uvmOther";
 const ROW_LABEL = "\u0000uvmRow";
 const UNIT = ["closed-product", []];
-export const ABSENT_LABEL = "\u0000uvmAbsent";
-export const PRESENT_LABEL = "\u0000uvmPresent";
 export const POLYMORPHIC_SPAN_TYPE = "k.uvm/WireSpan@1";
 
 export function isPolymorphicAdapterLabel(label) {
-  return HANDLE_LABELS.includes(label) || label === OTHER_LABEL || label === ROW_LABEL ||
-    label === ABSENT_LABEL || label === PRESENT_LABEL;
+  return HANDLE_LABELS.includes(label) || label === OTHER_LABEL || label === ROW_LABEL;
 }
 
 export class UnsupportedPolymorphicRelationError extends TypeError {}
@@ -48,41 +45,21 @@ function insertRowField(fields, task) {
   fields.splice(index < 0 ? fields.length : index, 0, [ROW_LABEL, task]);
 }
 
-function jointInput(pattern) {
-  return [
-    ["closed-product", [["input", 1], ["output", pattern.length + 1]]],
-    ...pattern.map(([kind, edges]) => [kind, edges.map(([label, target]) => [label, target + 1])]),
-    ["any", []]
-  ];
-}
-
-export function buildPolymorphicPlan(contract, version = 2) {
+export function buildPolymorphicPlan(contract, version = 3) {
+  if (version !== 1 && version !== 3) throw new TypeError("Unsupported polymorphic carrier version");
   propertyListToPattern(contract);
   if (contract[0]?.[0] !== "closed-product" || contract[0][1].length !== 2 ||
       contract[0][1][0][0] !== "input" || contract[0][1][1][0] !== "output") {
     throw new TypeError("Invalid polymorphic input/output contract");
   }
   for (const [, edges] of contract) {
-    if (edges.some(([label]) => isPolymorphicAdapterLabel(label) &&
-      (version === 2 || (label !== ABSENT_LABEL && label !== PRESENT_LABEL)))) {
+    if (edges.some(([label]) => isPolymorphicAdapterLabel(label))) {
       throw new TypeError("The contract uses an internal handle carrier label");
     }
   }
   const [, [[, input], [, output]]] = contract[0];
   const inputNodes = reachable(contract, input);
   const outputNodes = reachable(contract, output);
-  // A field that can be absent keeps the same representation wherever
-  // that label occurs in a product, including constructed values and calls.
-  const presenceLabels = new Set();
-  if (version === 2) {
-    for (const id of inputNodes) {
-      const [kind, edges] = contract[id];
-      // Even a closed contract can intersect an open wire envelope that
-      // mentions only some of its fields.
-      if (closeKind(kind) !== "closed-product") continue;
-      for (const [label] of edges) presenceLabels.add(label);
-    }
-  }
   for (const id of outputNodes) {
     const [kind] = contract[id];
     if (kind === "any" && !inputNodes.has(id)) {
@@ -94,22 +71,13 @@ export function buildPolymorphicPlan(contract, version = 2) {
   const handle = contract.length;
   const unit = handle + 1;
   const handleNode = ["closed-union", HANDLE_LABELS.map((label, i) => [label, i === 2 ? unit : handle])];
-  const presenceNodes = new Map();
-  function presenceNode(child) {
-    if (!presenceNodes.has(child)) {
-      presenceNodes.set(child, unit + 1 + presenceNodes.size);
-    }
-    return presenceNodes.get(child);
-  }
   const carrier = contract.map(([kind, edges], id) => {
     if (kind === "any") return handleNode;
     if (kind === "open-union" && inputNodes.has(id)) {
       return ["closed-union", [...edges, [OTHER_LABEL, handle]].sort(([a], [b]) => compareLabels(a, b))];
     }
     if (closeKind(kind) === "closed-product") {
-      const fields = edges.map(([label, child]) => [
-        label, presenceLabels.has(label) ? presenceNode(child) : child
-      ]);
+      const fields = edges.slice();
       if (kind === "open-product" && inputNodes.has(id) && outputNodes.has(id)) {
         insertRowField(fields, handle);
       }
@@ -118,12 +86,9 @@ export function buildPolymorphicPlan(contract, version = 2) {
     return [closeKind(kind), edges];
   });
   carrier.push(handleNode, UNIT);
-  for (const child of presenceNodes.keys()) {
-    carrier.push(["closed-union", [[ABSENT_LABEL, unit], [PRESENT_LABEL, child]]]);
-  }
 
   return {
-    contract, carrier, input, output, version, presenceLabels,
+    contract, carrier, input, output, version,
     inputPattern: subPlist(carrier, input),
     outputPattern: subPlist(carrier, output)
   };
@@ -220,7 +185,7 @@ function scan(cursor, node) {
 function hasRemainingCursorTasks(tasks) {
   for (let i = tasks.length - 1; i >= 0; i--) {
     const t = tasks[i];
-    if (!t.leave && !t.writeRow && t.presence !== false) return true;
+    if (!t.leave && !t.writeRow) return true;
   }
   return false;
 }
@@ -288,9 +253,10 @@ function scanPolymorphicInput(plan, input, writer, options = {}) {
   if (!(input instanceof Uint8Array)) throw new TypeError("Expected k-wire bytes");
   if (input.byteLength >= 0x10000000) throw new RangeError("k-wire frame exceeds handle adapter input limit");
   const cursor = readFrame(Buffer.from(input), trusted);
+  const effective = effectiveWirePattern(cursor.wire, cursor.rawPlist, cursor.pos);
   let bound;
   try {
-    bound = intersectPropertyListPatterns(plan.contract, jointInput(cursor.rawPlist));
+    bound = bindEnvelopePattern(plan.contract, effective);
   } catch (cause) {
     throw new PolymorphicSchemaError(
       `Type Error: Input envelope contradicts the relation contract: ${cause.message}`, { cause }
@@ -312,10 +278,6 @@ function scanPolymorphicInput(plan, input, writer, options = {}) {
     if (task.writeRow) {
       save({ fields: task.writeRow });
       continue;
-    }
-    if (task.presence !== undefined) {
-      writer.ordinal(task.presence ? 1 : 0, 1);
-      if (!task.presence) continue;
     }
     if (task.leave) {
       if (task.previous === undefined) active.delete(source);
@@ -343,24 +305,11 @@ function scanPolymorphicInput(plan, input, writer, options = {}) {
     if (sourceKind !== closeKind(kind)) throw new TypeError("Input value has incompatible wire layout");
     if (sourceKind === "closed-product") {
       const required = new Map(edges);
-      const sourceLabels = new Set(sourceEdges.map(([label]) => label));
-      const missing = edges.filter(([label]) => !sourceLabels.has(label));
-      const openEnvelope = cursor.rawPlist[source][0] === "open-product";
-      if (missing.some(([label]) => !openEnvelope || !plan.presenceLabels.has(label))) {
-        throw new UnsupportedPolymorphicRelationError(
-          "The handle adapter cannot represent a missing input product field"
-        );
-      }
       const carriesRow = plan.carrier[task.contract][1].some(([label]) => label === ROW_LABEL);
       const row = carriesRow ? new Map() : null;
-      const fields = sourceEdges.map(([label, target]) => [
-        label, {
-          source: target, contract: required.get(label), row, label,
-          presence: required.has(label) && plan.presenceLabels.has(label) ? true : undefined
-        }
+      const fields = sourceEdges.map(([label, source]) => [
+        label, { source, contract: required.get(label), row, label }
       ]);
-      for (const [label] of missing) fields.push([label, { presence: false }]);
-      if (missing.length) fields.sort(([a], [b]) => compareLabels(a, b));
       if (row) insertRowField(fields, { writeRow: row });
       for (let i = fields.length - 1; i >= 0; i--) {
         tasks.push(fields[i][1]);
@@ -455,14 +404,7 @@ function restorePolymorphicWithReader(plan, state, reader) {
         reader.handle();
         continue;
       }
-      let sourceNode = task.source;
-      if (task.presence) {
-        const [tag, payload] = reader.tag(sourceNode);
-        if (tag !== PRESENT_LABEL) {
-          throw new TypeError(`Output layout requires absent field '${task.label}'`);
-        }
-        sourceNode = payload;
-      }
+      const sourceNode = task.source;
       const [kind, edges] = plan.contract[task.contract];
       const [, dstEdges] = dstLayout[task.output];
       if (kind === "any") {
@@ -478,10 +420,7 @@ function restorePolymorphicWithReader(plan, state, reader) {
           if (child) {
             const source = sourceEdges.find(([field]) => field === label)?.[1];
             if (source === undefined) throw new TypeError(`Output layout cannot restore field '${label}'`);
-            fields.push([label, {
-              output, contract: child[1], source, label,
-              presence: plan.presenceLabels.has(label)
-            }]);
+            fields.push([label, { output, contract: child[1], source }]);
           } else {
             const span = row?.get(label);
             if (!span) throw new TypeError(`Output layout cannot restore field '${label}'`);

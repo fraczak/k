@@ -35,7 +35,10 @@ Project a field with `.x`. Extract a variant payload with `/hello`:
 .x /hello
 ```
 
-The result is unit again.
+The result is unit again. The constructor `|hello` and the test
+`/hello` are [converses](RELATIONS.md#converse). The constructor
+relates a value to that value wrapped in `hello`. The test relates
+the wrapped value to the original one.
 
 ## Relations and ordered choice
 
@@ -49,8 +52,8 @@ swap = { .x y, .y x };
 Expressions composed left to right pass each result to the next expression.
 Parentheses group a composition; `()` is identity.
 
-Relations may be undefined. Choice tries branches in source order and uses
-the first defined result:
+Choice tries branches in source order. Each ordinary failure lets the
+next branch try the same input.
 
 ```k
 choose = < /left, /right >;

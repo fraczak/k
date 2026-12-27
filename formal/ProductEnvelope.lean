@@ -35,7 +35,44 @@ inductive Fits (g : Graph N) : N → Value → Prop where
   | variant {i l x} (union : (g.kind i).union) (edge : g.lists i l)
       (payload : Fits g (g.child i l) x) : Fits g i (.variant l x)
 
-/-- Laws required of the map from the incoming header into the unified graph. -/
+/-- A decoded frame uses every listed product field and one listed variant.
+    Either product marker is legal in the original graph. -/
+inductive WireFits (g : Graph N) : N → Value → Prop where
+  | product {i labels get} (kind : (g.kind i).product)
+      (exactFields : ∀ l, l ∈ labels ↔ g.lists i l)
+      (fields : ∀ l h, WireFits g (g.child i l) (get l h)) :
+      WireFits g i (.product labels get)
+  | variant {i l x} (union : (g.kind i).union) (edge : g.lists i l)
+      (payload : WireFits g (g.child i l) x) : WireFits g i (.variant l x)
+
+inductive Visits (g : Graph N) : N → Value → N → Prop where
+  | root {i x} : Visits g i x i
+  | field {i labels get l j} (h : l ∈ labels)
+      (below : Visits g (g.child i l) (get l h) j) : Visits g i (.product labels get) j
+  | tag {i l x j} (below : Visits g (g.child i l) x j) : Visits g i (.variant l x) j
+
+open scoped Classical in
+noncomputable def effective (g : Graph N) (root : N) (v : Value) : Graph N :=
+  { g with kind := fun i =>
+      if g.kind i = .openProduct ∧ Visits g root v i then .closedProduct else g.kind i }
+
+theorem fits_effective {i x} (w : WireFits G i x) :
+    Fits (effective G i x) i x := by
+  suffices ∀ j y, WireFits G j y → (∀ k, Visits G j y k → Visits G i x k) →
+      Fits (effective G i x) j y from this i x w (fun _ h => h)
+  intro j y h
+  induction h with
+  | @product j labels get kind exactFields _ ih =>
+    intro sub
+    refine .product ?_ exactFields (fun l hl => ih l hl (fun _ v => sub _ (.field hl v)))
+    have here := sub j .root
+    rcases kind with h|h <;> simp [effective, h, here]
+  | @variant j l x kind edge _ ih =>
+    intro sub
+    refine .variant ?_ edge (ih (fun _ v => sub _ (.tag v)))
+    rcases kind with h|h <;> simp [effective, Kind.union, h]
+
+/-- Laws required of the map from the effective pattern into the unified graph. -/
 structure Refinement (g : Graph N) (u : Graph M) where
   image : N → M
   product : ∀ i, g.kind i = .closedProduct →
@@ -108,6 +145,7 @@ theorem field_after_prefix {i x j y l} (r : Refinement G U) (h : Fits G i x)
     ∃ z, project l y = some z ∧ Fits U (U.child j l) z :=
   projection_total (output r h p) kind edge
 
+#print axioms fits_effective
 #print axioms field_after_prefix
 #print axioms output
 end ProductEnvelope

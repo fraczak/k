@@ -77,16 +77,17 @@ Import helpers from `codecs/runtime/codec-sdk.mjs`:
 
 For external buffers use `decodeWire(buffer, { trusted: false })`.
 The [low-level decoder](../codecs/WIRE_FORMAT.md#javascript-decoder)
-skips the full payload scan when called without options. The CLI runner
+can skip full validation when called without options. Open product
+markers still require a walk to determine which products occur. The CLI runner
 requests validation by default.
 
 Use `patternFromFilter` to derive fixed schemas from K source. Codecs whose structure depends on external input,
 such as JSON, can derive document-specific patterns.
 
-The REPL can use the pattern returned by `parse` directly. An open
-product marker can therefore reach a relation even when the default
-[wire encoder](../codecs/WIRE_FORMAT.md#witness-derived-patterns) would close it.
-The product itself always has a definite set of fields.
+A codec may return an open product pattern with a complete product
+value. In the REPL and on k-wire, [the value fixes its fields](PRODUCT_ENVELOPES.md)
+before relation binding. The [encoder](../codecs/WIRE_FORMAT.md#witness-derived-patterns)
+records every actual field in the header.
 
 ## Complete example
 

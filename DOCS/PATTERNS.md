@@ -6,8 +6,10 @@ The REPL also accepts definitions on their own.
 
 ## Core relations
 
-Every expression denotes a first-order partial function over product/variant
-values.
+An expression denotes a [binary relation](RELATIONS.md) on values.
+For example, `.x` relates a product to its field `x`. Its converse
+relates the field value to every compatible product containing it.
+The table describes how K evaluates expressions from left to right.
 
 | Syntax | Meaning |
 | --- | --- |
@@ -19,13 +21,13 @@ values.
 | `\|tag` | Wrap the input in a variant |
 | `(f g)` | Apply `f`, then `g` |
 | `{f a, g b}` | Apply both relations to the same input and construct fields `a` and `b` |
-| `<f, g>` | Try `f`, then `g` if `f` is undefined |
+| `<f, g>` | Try `f`, then `g` if `f` fails ordinarily |
 | `?P` | Constrain the schema to pattern `P` without changing the payload |
 | `name` or `@hash` | Reference a relation |
 
 Composition can omit parentheses when grouping is unambiguous.
-A product is undefined if a field computation is undefined. Choice preserves
-source priority; an earlier nonterminating branch does not fall through.
+A product succeeds only if every field succeeds. Choice preserves source
+priority. An earlier nonterminating branch prevents fallback.
 
 Definitions use `name = expression;`. Relation syntax has no built-in
 numeric or string literals. In K source, `5` names a relation and
@@ -64,8 +66,9 @@ A product value has a definite set of fields. For example, the result of
 `{ {} a, {} b } ?{{} a, ...}` has exactly `a` and `b`. The ellipsis
 allows other fields in the pattern. It introduces no field in the value.
 Similarly, a variant selects one tag even under an open union pattern.
-An [open product in a wire header](PRODUCT_ENVELOPES.md) can
-describe a complete map while allowing later schema refinement.
+An [open product in a wire header](PRODUCT_ENVELOPES.md) becomes closed
+for binding if a value reaches it. An unvisited product can be refined
+later, including under an unselected tag.
 
 Repeated variables express equality of schema constraints:
 

@@ -3,7 +3,7 @@ import { Value } from "../../../Value.mjs";
 import { INT_LIST_PATTERN, parse, print } from "../../../codecs/int.mjs";
 import {
   adaptPolymorphicInputWords, liveCarrierLayout, POLYMORPHIC_SPAN_TYPE,
-  PRESENT_LABEL, restorePolymorphicOutputWords
+  restorePolymorphicOutputWords
 } from "../../../codecs/runtime/polymorphic-wire.mjs";
 import { decodeWire, encodeToWire } from "../../../codecs/runtime/prefix-codec.mjs";
 import { add } from "../../../foreign/examples/functions.mjs";
@@ -33,10 +33,9 @@ function listLayout(type) {
 }
 
 function resourceList(handles) {
-  const present = value => Value.variant(PRESENT_LABEL, value);
   const nil = Value.variant("nil", {});
   return handles.reduceRight((cdr, car) =>
-    Value.variant("cons", { car: present(car), cdr: present(cdr) }), nil);
+    Value.variant("cons", { car, cdr }), nil);
 }
 
 // An explicit codec choice for this experiment only.

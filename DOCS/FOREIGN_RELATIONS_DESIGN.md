@@ -237,6 +237,11 @@ including on inputs where that definition differs from a machine multiply.
 
 ### Results, undefinedness and type errors
 
+A binding specifies an execution of a [binary relation](RELATIONS.md).
+The joint signature constrains both sides. The provider contract fixes
+which side the caller supplies and which side the provider returns.
+It gives no implementation of the converse.
+
 A foreign definition must supply a value for every input in its declared
 domain. Establish the preconditions of the underlying routine before calling
 it. If the signature admits an expected case the routine cannot process,
@@ -442,7 +447,7 @@ accepts a different compatible layout.
 | H2 | Pass a session-A token to session B. Close a token, reuse its table slot, then pass the old token. Pass a `Buffer` where an `Image` is required. | Session, generation, and type checks reject the inputs before any provider operation. The new entry in the reused slot remains valid. |
 | H3 | Instantiate the tree mirror with image leaves A, B, and C. Evaluate `fork(fork(A,B),C)` and return the tree as a live value. Repeat with a nominal-type mismatch at one leaf. | The result is `fork(C,fork(B,A))`. The mirror performs no pixel reads or exports. The mismatch is a contract error. Different image handles can satisfy the same `Image` parameter. |
 | H4 | Compile the same relation in framed and live carrier modes for a tree with ordinary K payloads. On native and Wasm, run the red/green/blue tree and pass `{}\|b` under `?<(...) a, {} b, ...>` to `?<{} b, (...) c, ...> /b`. | The two adapter paths agree with the reference and each other. The incoming ordinal for `b` is recoded to the carrier ordinal and `/b` succeeds. The original bytes stay alive until the spans are restored. The direct path emits and parses zero internal carrier frames. |
-| H5 | Call `< .x \|found, {} \|missing >` with a valid open input listing only `y`, then with an incompatible closed input listing only `y`. Try a malformed wire payload in an ignored field. | The open input returns `missing`. The closed input fails schema binding. The malformed payload is rejected before evaluation on either adapter path. |
+| H5 | Call `< .x \|found, {} \|missing >` with a valid open input listing only `y`, then with an incompatible closed input listing only `y`. Try a malformed wire payload in an ignored field. | Both inputs fail schema binding before ordered choice because the value lacks `x`. The malformed payload is rejected before evaluation on either adapter path. |
 | H6 | Return an image in a live result and retain it through a second call. Then try to serialize a result containing the image directly and with its explicit CPU export. | The live handle survives request arena reset through its host lease. Serialization of the live-only result is rejected before it emits a frame. Explicit export returns an ordinary portable K value. |
 | H7 | Bind a synchronous `dimensions` import to a mock `Image` of size 4 by 2. Route that image through a compiled product and call the import. Also instantiate with a missing or incompatible required binding. | Native and Wasm return `{width: 4, height: 2}` and release the routed reference. Unresolved required calls fail instantiation. The fixture needs only a typed token and a deterministic host callback. |
 | H8 | Retain a request-local image, stage a result for export, and separately keep an image exported by an earlier call. Inject a recoverable native runtime error. In Wasm, inject the corresponding recoverable error, then a raw guest trap in a fresh trial. | A recoverable error returns to the embedding and permits a later clean call. The embedding discards a trapped Wasm instance. Each request-local lease is released exactly once, the staged result is discarded, and the previously exported lease remains valid in the host session. |
@@ -566,9 +571,9 @@ identifies the parts already available.
    code works with tokens scoped to that table. Standalone byte entries and
    the native subprocess protocol can use ordinary k-wire framing. Explicit
    export of foreign data produces an ordinary portable k-wire result.
-5. **Direct polymorphic adaptation.** Bind the arriving envelope with the existing joint
-   contract. Safe ingress scans the whole frame. Trusted ingress may defer locating an
-   opaque span's end until the adapter needs it. Use the same presence masks, row data, and tag
+5. **Direct polymorphic adaptation.** Close visited product nodes in the
+   [incoming envelope](PRODUCT_ENVELOPES.md) before binding the joint contract. Safe ingress scans the whole frame. Trusted ingress may defer locating an
+   opaque span's end until the adapter needs it. Use the same direct fields, row data and tag
    recoding to assemble a live carrier. Fill opaque positions with managed wire-backed
    handles to the original spans. Compile the retained operations against this live
    layout, using the plan's checked opacity restrictions. The kernel returns live

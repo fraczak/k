@@ -85,37 +85,33 @@ async function assertWire(runner, input, expected) {
 }
 
 async function testBoundary(engine, target) {
-  const { missing, openEmpty, present, closedMissing } = presenceFixtures();
-  await withRunner(engine, target, PRESENCE_RELATION, async (runner, reference) => {
-    for (const input of [missing, present, missing]) {
-      const value = reference(decodeWire(input, { eager: true }).value);
-      await assertWire(runner, input, encodeToWire(value, value.pattern));
-    }
-    const result = await runner.execute(missing);
-    assert.deepEqual(decodeWire(result.wire, { eager: true }).pattern, [
-      ["open-union", [["found", 1], ["missing", 2]]], ["any", []], unitNode
-    ]);
-    assert.throws(() => reference(decodeWire(closedMissing).value), /does not intersect/);
-    await assert.rejects(async () => runner.execute(closedMissing), PolymorphicSchemaError);
-  }, { warmInput: missing });
-  await withRunner(engine, target, ".x", async (runner, reference) => {
-    assert.equal(reference(decodeWire(missing, { eager: true }).value), undefined);
-    const result = await runner.execute(missing);
-    assert.equal(result.status, "FAILED");
-    assert.equal(result.wire, null);
-  });
-  await withRunner(engine, target, "?{ X x } < .x |found, {} |missing >", async (runner, reference) => {
-    for (const input of [openEmpty, present]) {
-      const value = reference(decodeWire(input, { eager: true }).value);
-      await assertWire(runner, input, encodeToWire(value, value.pattern));
-    }
-    await assert.rejects(async () => runner.execute(encodeToWire(unit)), PolymorphicSchemaError);
-  });
-  await withRunner(engine, target, "pick = .x; < pick |found, {{} x} pick |missing >", async (runner, reference) => {
-    for (const input of [missing, present]) {
-      const value = reference(decodeWire(input, { eager: true }).value);
-      await assertWire(runner, input, encodeToWire(value, value.pattern));
-    }
+  const { missing, openEmpty, present, openPresent, closedMissing } = presenceFixtures();
+  for (const source of [
+    PRESENCE_RELATION, ".x", "?{ X x } < .x |found, {} |missing >",
+    "pick = .x; < pick |found, {{} x} pick |missing >"
+  ]) {
+    await withRunner(engine, target, source, async (runner, reference) => {
+      for (const input of [missing, openEmpty, closedMissing]) {
+        assert.throws(() => reference(decodeWire(input).value), /does not intersect/);
+        await assert.rejects(async () => runner.execute(input), PolymorphicSchemaError);
+        await assert.rejects(async () => runner.execute(input, { trusted: true }), PolymorphicSchemaError);
+      }
+      for (const input of [openPresent, present]) {
+        const value = reference(decodeWire(input, { eager: true }).value);
+        await assertWire(runner, input, encodeToWire(value, value.pattern));
+      }
+    }, { warmInput: openPresent });
+  }
+
+  // The same hidden product is fixed by b, even when the a/other arm is unused.
+  await withRunner(engine, target, "()", async runner => {
+    const value = Value.product({ a: variant("ok"), b: unit });
+    const pattern = [
+      ["closed-product", [["a", 1], ["b", 3]]],
+      ["open-union", [["ok", 2], ["other", 3]]], unitNode, ["open-product", []]
+    ];
+    const open = encodeToWire(value, pattern, { preserveOpenProducts: true });
+    await assertWire(runner, open, encodeToWire(value, pattern));
   });
 
   await withRunner(engine, target, "{.x x, .y y, .x copy}", async (runner) => {
@@ -229,7 +225,7 @@ async function testBoundary(engine, target) {
       const input = encodeToWire(contents, [
         [kind, [["", 1], ["z", 3]]],
         ["closed-union", [["blue", 2], ["red", 2]]], unitNode, color(2)
-      ]);
+      ], { preserveOpenProducts: true });
       const value = reference(decodeWire(input).value);
       await assertWire(runner, input, encodeToWire(value, value.pattern));
     }
@@ -260,6 +256,11 @@ try {
   const oldObject = normalizeKObject(".x");
   const oldPlan = buildPolymorphicPlan(relationBoundaryPropertyList(oldObject.rels[oldObject.main]), 1);
   const oldKernel = await compileUVMWasm(oldObject, oldPlan.inputPattern);
+  // Version 2 added a presence bit to each inspected field. A direct
+  // carrier must never interpret those bits as part of the field value.
+  assert.throws(() => buildPolymorphicPlan(oldPlan.contract, 2), /carrier version/);
+  const incompatible = linkPolymorphicWasm(oldKernel.wasmBytes, { ...oldPlan, version: 2 });
+  await assert.rejects(() => instantiateUVMWasm(incompatible), /Wasm contract version/);
   const oldRunner = await instantiateUVMWasm(linkPolymorphicWasm(oldKernel.wasmBytes, oldPlan));
   try {
     await assertWire(oldRunner, encodeToWire(Value.product({ x: unit })), encodeToWire(unit));
@@ -284,18 +285,23 @@ try {
   const fixtures = presenceFixtures();
   for (const flags of [[], ["--engine=uvm-wasm"], ["--engine=uvm-native"]]) {
     const args = [...flags, PRESENCE_RELATION];
-    for (const name of ["missing", "openEmpty", "present"]) {
+    for (const name of ["openPresent", "present"]) {
       const input = fixtures[name];
       assert.deepEqual(cli("k.mjs", args, input), fixtures.expected(input), `${flags[0] ?? "default"}: ${name}`);
     }
-    const rejected = spawnSync(process.execPath, ["k.mjs", ...args], { cwd: root, input: fixtures.closedMissing });
-    assert.equal(rejected.status, 1);
-    assert.equal(rejected.stdout.length, 0);
-    assert.match(rejected.stderr.toString(), /missing required field 'x'|contradicts the relation contract/);
+    for (const input of [fixtures.missing, fixtures.openEmpty, fixtures.closedMissing]) {
+      const rejected = spawnSync(process.execPath, ["k.mjs", ...args], { cwd: root, input });
+      assert.equal(rejected.status, 1);
+      assert.equal(rejected.stdout.length, 0);
+      assert.match(rejected.stderr.toString(), /does not intersect|missing required field 'x'|contradicts the relation contract/);
+    }
   }
 
   const native = join(scratch, "uvm");
   const contract = JSON.parse(await readFile(native + ".kpoly.json", "utf8"));
+  assert.equal(contract.version, 3);
+  await writeFile(native + ".kpoly.json", JSON.stringify({ ...contract, version: 2 }));
+  await assert.rejects(() => loadPolymorphicNative(native), /Invalid native polymorphic contract/);
   contract.executableHash = "mismatched";
   await writeFile(native + ".kpoly.json", JSON.stringify(contract));
   await assert.rejects(() => loadPolymorphicNative(native), /does not match/);

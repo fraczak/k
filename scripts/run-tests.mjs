@@ -68,6 +68,8 @@ const quickTests = [
   "tests/test-textual-values.mjs",
   "tests/test-deep-wire-value.mjs",
   "tests/test-kir.mjs",
+  "tests/test-factorization.mjs",
+  "tests/test-factorization-order.mjs",
   "tests/test-validate-object.mjs",
   "conformance/run.mjs",
   "tests/test-tree-view.mjs",
@@ -84,6 +86,7 @@ const tests = options.full ? [
   "tests/test-uvm-live.mjs",
   "tests/test-uvm-live-device.mjs",
   "tests/test-uvm-live-polymorphic.mjs",
+  "tests/test-factorization-recursive.mjs",
   "tests/test-uvm-cpu-images.mjs",
   "tests/test-polymorphic-boundary.mjs",
   "tests/test-integer.mjs",
@@ -101,6 +104,7 @@ const tests = options.full ? [
   "tests/test-lib.mjs",
   "tests/test-library-isolation.mjs",
   "tests/test-polymorphic-tdd.mjs",
+  "tests/test-factorization-library.mjs",
   ...quickTests
 ] : quickTests;
 

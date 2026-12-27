@@ -1,6 +1,6 @@
 import assert from "assert";
 import { Value, edgeSubpattern, composePattern, withPattern, isProduct, isVariant, setOwnField } from "./Value.mjs"
-import { exportPatternGraph, intersectPropertyListPatterns } from "./codecs/runtime/codec.mjs";
+import { bindEnvelopePattern, exportPatternGraph, intersectPropertyListPatterns, withEffectiveProducts } from "./codecs/runtime/codec.mjs";
 import { patternToPropertyList } from "./codecs/runtime/pattern-json.mjs";
 import { jsIntrinsicFunctions } from "./intrinsics.mjs";
 
@@ -456,18 +456,44 @@ function verify(findCode, code, value) {
 }
 
 function run(findCode, exp, value, typePatternGraph) {
-  return compiledExp(findCode, exp, typePatternGraph || null)(value);
+  const graph = typePatternGraph || null;
+  return evaluateEntry(compiledExp(findCode, exp, graph), exp, graph, value);
 }
 
 function run_rel(findCode, relDef, value, name) {
-  return compiledRel(findCode, relDef, name)(value);
+  return evaluateEntry(compiledRel(findCode, relDef, name), relDef.def, relDef.typePatternGraph, value);
+}
+
+export function boundOutputPattern(signature, input, exp) {
+  try {
+    return edgeSubpattern(bindEnvelopePattern(signature, input), "output");
+  } catch (cause) {
+    const where = exp ? ` in '${exp.op}'${expLocation(exp)}` : "";
+    throw new TypeError(`Type Error${where}: Value envelope does not intersect expression input pattern.`, { cause });
+  }
+}
+
+// A successful branch may never construct an occurrence of a variable
+// that is fixed by the input. Retain the joint binding even in that case.
+function evaluateEntry(evaluate, exp, graph, value, envelopeFree = false) {
+  value = withEffectiveProducts(value);
+  let output = outputPattern(graph, exp);
+  if (value?.pattern && output && !isSingletonPattern(output)) {
+    const signature = patternToPropertyList(exportPatternGraph(graph, exp.patterns[0], exp.patterns[1]));
+    output = boundOutputPattern(signature, value.pattern, exp);
+  } else if (envelopeFree && value?.pattern) {
+    value = constrainInput(value, graph, exp);
+  }
+  const result = evaluate(value);
+  if (result === undefined) return undefined;
+  if (envelopeFree) return withEffectiveProducts(withPattern(result, output));
+  if (!value?.pattern || !output || (result.pattern && isSingletonPattern(result.pattern))) return result;
+  return constrainWithPattern(result, output, exp);
 }
 
 function run_converged(findCode, exp, value, typePatternGraph, options = {}) {
   const graph = typePatternGraph || null;
-  const result = compiledConvergedExp(findCode, exp, graph, options)(value);
-  if (result === undefined) return undefined;
-  return withPattern(result, outputPattern(graph, exp));
+  return evaluateEntry(compiledConvergedExp(findCode, exp, graph, options), exp, graph, value, true);
 }
 
 run.builtin = builtin;
