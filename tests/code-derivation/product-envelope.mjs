@@ -135,6 +135,20 @@ for (const input of [mid, encodeToWire(mid)]) {
   for (const deque of result.outputDeques ?? []) deque.release();
 }
 
+// The input closes X even when its only output occurrence is unselected.
+const retain = "?{X x, ...} {} |ok ?<{} ok, X other>";
+const retainObject = hydrateObject(compileObject(retain));
+const retainIR = objectToKIRP(retainObject);
+const retainEntry = lowerKIRToKVM(retainIR)[retainIR.main];
+const observed = roundTrip(Value.product({ x: Value.product({ a: unit }) }),
+  patternFromFilter("?{{{} a, ...} x, ...}"), keep);
+for (const evaluate of [
+  k.compile(retain), objectToFunction(retainObject), objectToConvergedFunction(retainObject),
+  ...[true, false].map(envelopeFree => value => executeKVM(retainEntry, value, { options: { envelopeFree } }))
+]) {
+  assert.deepEqual(evaluate(observed).pattern, patternFromFilter("?<{} ok, {{} a} other>"));
+}
+
 // Changing just the product marker must never close its open union.
 // The missing tag z is an ordinary failed test, so choice can continue.
 const choice = hydrateObject(compileObject("< .x /z {} |yes, {} |no >"));

@@ -4,7 +4,6 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { Value } from "../Value.mjs";
 import { compileLibrary, loadLibrary, objectToFunction } from "../object.mjs";
-import { intersectPropertyListPatterns } from "../codecs/runtime/codec.mjs";
 import { patternFromFilter } from "../codecs/runtime/pattern-k.mjs";
 import { decodeWire, encodeToWire } from "../codecs/runtime/prefix-codec.mjs";
 import {
@@ -85,13 +84,7 @@ function example(label, schema, value) {
       assert.equal(closed.status, "OK");
       assert.deepEqual(Buffer.from(fast.wire), closed.wire, "optimized closed result");
       const wanted = encodeToWire(expected, target);
-      // When collect builds nil, the interpreter has no element witness.
-      // The signature still carries the element pattern from the input.
-      if (name === "collect" && expected.tag === "nil") {
-        assert.deepEqual(intersectPropertyListPatterns(y.pattern, target), target, "empty list pattern");
-      } else {
-        assert.deepEqual(y.pattern, target, "interpreter output pattern");
-      }
+      assert.deepEqual(y.pattern, target, "interpreter output pattern");
       assert.deepEqual(encodeToWire(y, target), wanted, "interpreter value under the expected pattern");
       assert.deepEqual(compiled.restore(prepared, result.wire), wanted, "restored envelope");
       entry.ok++;

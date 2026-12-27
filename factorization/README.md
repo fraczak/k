@@ -206,11 +206,12 @@ The generators specify the expected value and output pattern independently
 of `bind`. On each of 26,766 calls, the suite compares the status and
 closed frame of the direct interpreter with kVM (JavaScript and Wasm),
 uVM (Wasm) and JavaScript kTVM (before and after optimization). It then
-checks the common restoration against the expected encoding and the
-source K interpreter's value on success.
+checks the common restoration against the expected encoding and compares
+both the value and the output pattern with the source K interpreter.
 For example, `collect` on an empty chain constructs `nil`. Its value
 alone leaves the element pattern unknown. When the input determines
-`X`, the restored envelope must still carry `items[X]` with that binding.
+`X`, both the interpreter and the restored envelope must still carry
+`items[X]` with that binding.
 
 The suite distinguishes ordinary failure from a type contradiction. A failure report includes
 the entry, generated case and input frame in hexadecimal.

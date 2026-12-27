@@ -160,6 +160,12 @@ $(X,X)$. An empty product under `{...}` fixes both occurrences of $X$ to
 `{}`. Even an evaluator that omits intermediate envelopes can attach this
 pattern when it returns the result.
 
+The same rule applies to shared nodes under unselected output tags.
+For example, let `r = ?{X x, ...} {} |ok ?<{} ok, X other>;`.
+If the value at `x` fixes `X` to `{{} a}`, the result is `{} |ok`
+under `<{} ok, {{} a} other>`. The occurrence at `x` determines the
+pattern under `other` even though the result never visits it.
+
 A projection can use its field directly. A relation forwarding the whole
 product through `{{} x, ...}` must also return `y` if the value contained
 it. The carrier can retain the extra fields in a row handle.

@@ -328,6 +328,7 @@ const nth = `
     const output = pattern(`list[${type}]`);
     const y = objectToFunction(object)(decodeWire(input, { eager: true }).value);
     assert.equal(y.tag, "nil");
+    assert.deepEqual(y.pattern, output);
     assert.deepEqual(program.execute(input, { quota }).wire, frame(y, output));
   }
   console.log("Unvisited output alternatives preserve their unified patterns.");

@@ -894,17 +894,16 @@ export function executeKVM(kvmFunc, inputVal, context) {
   const options = context.options || {};
   inputVal = withEffectiveProducts(inputVal);
   let output;
-  if (options.envelopeFree && inputVal?.pattern) {
-    if (kvmFunc.boundaryPattern) {
-      output = boundOutputPattern(kvmFunc.boundaryPattern, inputVal.pattern);
-    } else {
-      const entry = kvmFunc.body[0]?.exp ?? { op: kvmFunc.name ?? "entry" };
-      constrainWithPattern(inputVal, kvmFunc.inputPattern, entry);
-    }
+  const entry = kvmFunc.body[0]?.exp ?? { op: kvmFunc.name ?? "entry" };
+  if (inputVal?.pattern && kvmFunc.boundaryPattern) {
+    output = boundOutputPattern(kvmFunc.boundaryPattern, inputVal.pattern, entry);
+  } else if (options.envelopeFree && inputVal?.pattern) {
+    constrainWithPattern(inputVal, kvmFunc.inputPattern, entry);
   }
   const result = executeKVMBody(kvmFunc, inputVal, context);
   if (result === undefined) return undefined;
-  return withEffectiveProducts(withPattern(result, output));
+  if (options.envelopeFree) return withEffectiveProducts(withPattern(result, output));
+  return withEffectiveProducts(output ? constrainWithPattern(result, output, entry) : result);
 }
 
 function executeKVMBody(kvmFunc, inputVal, context) {

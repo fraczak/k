@@ -24,8 +24,8 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Add an experimental [factorization API](factorization/README.md) for
   compiling a polymorphic relation once and adapting each incoming
   envelope. Compare kVM, kTVM and uVM against the reference interpreter.
-- Preserve the binding between input and output patterns during
-  envelope-free evaluation. Keep open unions refinable during specialization.
+- Preserve input bindings under unselected output tags in the interpreter
+  and compiled execution. Keep open unions refinable during specialization.
 - Fix kTVM handling of internal tags and pending guards on recursive calls.
 - Document [foreign binding contexts](DOCS/FOREIGN_RELATIONS_DESIGN.md)
   and [provider protocols](foreign/README.md).
