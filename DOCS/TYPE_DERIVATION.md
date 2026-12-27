@@ -39,7 +39,7 @@ For expression `e`, write `in(e)` and `out(e)` for its pattern roots.
 | `()` | Input and output are the same node |
 | `{}` | Output is unit; input is unconstrained |
 | `(f g)` | `out(f)` unifies with `in(g)` |
-| `{f a, g b}` | Both branches share the input; output is a product of branch outputs |
+| `{f a, g b}` | Both branches share the input. The output is the closed product `{out(f) a, out(g) b}`. |
 | `\|tag` | Output union has `tag` leading to the input |
 | `.field` | Input product requires `field` leading to the output |
 | `/tag` | Input union requires `tag` leading to the output |

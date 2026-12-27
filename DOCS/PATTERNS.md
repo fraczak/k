@@ -60,8 +60,12 @@ Patterns describe schema constraints rather than computations:
 | `P = X` | Bind the pattern node as `X`, allowing recursive references |
 | `name[P, Q]` | Instantiate a named pattern |
 
-The distinction between open and closed union schemas concerns the schema's
-available tags. A variant payload still selects one tag.
+A product value has a definite set of fields. For example, the result of
+`{ {} a, {} b } ?{{} a, ...}` has exactly `a` and `b`. The ellipsis
+allows other fields in the pattern. It introduces no field in the value.
+Similarly, a variant selects one tag even under an open union pattern.
+An [open product in a wire header](PRODUCT_ENVELOPES.md) can
+describe a complete map while allowing later schema refinement.
 
 Repeated variables express equality of schema constraints:
 

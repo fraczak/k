@@ -90,12 +90,14 @@ node backends/bin/k-native-run.mjs "$out/uvm-poly" "$out/unit.wire" > "$out/ok.w
 
 The adapter supports converged contracts with fixed inspected structure
 and opaque payloads. It preserves extra fields when the relation returns
-an open product. A projection of a missing field in an open product can
-fail inside the compiled relation, leaving an ordered alternative available.
-Schema checking still uses the original relation contract.
-A closed input schema that omits a required field
-is a schema error. If adding a presence bit would change a concrete code guard, the
-compiler selects a carrier that requires the listed fields to be present.
+a whole product through an open pattern. Schema checking uses the
+original relation contract. A closed input header that omits a required
+field causes a schema error. With an open header, unification can add
+the requirement while the field stays absent from the value. A presence
+bit in the carrier lets the projection fail inside the compiled relation,
+leaving an ordered alternative available. If adding a presence bit would
+change a concrete code guard, the compiler selects a carrier that
+requires the listed fields to be present.
 
 Native builds use Clang. uVM Wasm uses the bundled compiler.
 kVM and kTVM use WABT for their Wasm builds.

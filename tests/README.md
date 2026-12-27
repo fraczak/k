@@ -19,6 +19,8 @@ client. The source parser and runtime can run without a browser.
 | `node tests/test-foreign-context.mjs` | [Foreign binding context](../foreign/README.md) fixtures and semantic model, included in the quick checks |
 | `node tests/test-paper-examples.mjs` | Publication examples, including canonical hashes and the half adder |
 | `node tests/test-doc-examples.mjs` | Textual value pipelines and JavaScript example, selected README, REPL, compiler, live uVM, kTVM, wire and codec examples |
+| `node tests/code-derivation/product-envelope.mjs` | [Product envelopes](../DOCS/PRODUCT_ENVELOPES.md) across composition, shared nodes, recursive lists and explicit open headers. Included in the quick checks. |
+| `lean formal/ProductEnvelope.lean` | Conditional preservation of closed products at visited positions and availability of projected fields |
 | [Lean check](../DOCS/SEMANTICS.md#mechanically-checked-results) | Abstract control lowering and the fixed-width uVM value layout |
 | [Protocol checks](../harness/experiments/synchronization/README.md#provider-protocols) | Standalone Lean model, K and kTVM transition table, and finite scheduling examples |
 | `npm run test:package -- /path/to/installed/@fraczak/k` | Packed installation, API, command help, codec pipeline, objects, and all six standalone engine and target combinations |

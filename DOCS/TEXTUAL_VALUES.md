@@ -124,8 +124,10 @@ printf '%s\n' '{"item":{}}' |
   node codecs/k-print.mjs
 ```
 
-This prints `{item:{}}`. Use `node codecs/show.mjs` in the pipeline to
-inspect the envelope on stderr while passing the frame to `k-print`.
+This prints `{item:{}}`. The open input pattern selects the product
+interpretation. The emitted header contains the closed product `{{} item}`.
+Use `node codecs/show.mjs` in the pipeline to inspect the envelope on
+stderr while passing the frame to `k-print`.
 
 `--input-type` accepts a filter script or file.
 `--input-pattern` accepts a property-list pattern as JSON or a file.

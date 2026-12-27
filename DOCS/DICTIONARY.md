@@ -5,7 +5,7 @@ These terms are used throughout the [documentation](README.md).
 | Term | Meaning |
 | --- | --- |
 | **Relation** | A first-order partial function transforming one input value into one output value, or returning undefined. |
-| **Product** | A value with labeled fields. A product expression applies every field relation to the same input. |
+| **Product** | A finite map from labels to values. A product expression applies every field relation to the same input. Openness is a property of a product pattern. |
 | **Variant** | One tag and its payload. A union schema lists possible tags; `\|tag` constructs a variant. |
 | **Unit** | The empty product `{}`. |
 | **Ordered choice** | `<f, g, ...>` tries relations in source order, selecting the first defined result. |
