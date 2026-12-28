@@ -30,7 +30,7 @@
         "deps:graph": "node scripts/generate-dependency-graph.mjs",
         "compare": "node harness/cli.mjs",
         "build:repl-html": "node scripts/build-repl-html.mjs",
-        "prepublishOnly": "npm test",
+        "prepublishOnly": "npm run prepare && npm test",
         "test:package": "node scripts/test-package.mjs"
     },
     "repository": {

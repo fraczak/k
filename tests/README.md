@@ -31,10 +31,14 @@ client. The source parser and runtime can run without a browser.
 | [Protocol checks](../harness/experiments/synchronization/README.md#provider-protocols) | Standalone Lean model, K and kTVM transition table, and finite scheduling examples |
 | `npm run test:package -- /path/to/installed/@fraczak/k` | Packed installation, API, command help, codec pipeline, objects, and all six standalone engine and target combinations |
 
-`npm publish` runs `npm test` through `prepublishOnly`. The quick run fails
-after 55 seconds to leave time for npm startup and cleanup. The full run has
-no runner time limit. CI runs it on pushes and pull requests, followed by
-the separate backend, editor and installed-package checks. Run Lean separately.
+`npm publish` and `npm publish --dry-run` run `npm run prepare` before
+`npm test` in `prepublishOnly`. This regenerates both parsers even when a
+checkout still contains generated files from an earlier release.
+
+The quick run fails after 55 seconds to leave time for npm startup and
+cleanup. The full run has no runner time limit. CI runs it on pushes and
+pull requests, followed by the separate backend, editor and installed-package
+checks. Run Lean separately.
 
 The main runner starts the longest suites early and runs up to four suites in
 separate processes, limited by available CPU parallelism. It reports each suite's
