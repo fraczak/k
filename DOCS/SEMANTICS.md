@@ -98,9 +98,20 @@ marker in the header. Under the stated unification laws, the judgment
 survives refinement and successful typed structural paths. Every reached
 typed projection finds its field. Unvisited product nodes can remain open.
 
-Run `lean formal/ProductEnvelope.lean` and `node tests/code-derivation/product-envelope.mjs`.
-The latter compares examples with the K interpreter. The proof assumes
-the typing and refinement laws and does not verify their implementation.
+### Structural pattern operations
+
+The [pattern proofs](PATTERN_OPERATIONS.md#verification) establish the
+refinement laws above for the reference unifier and minimizer. The
+worklist computes the least forced equalities on a finite graph.
+The quotient preserves free and open identities. Canonical lists agree
+exactly for structurally equivalent solved roots. The proofs also show
+why the joint output variable adds no input constraint.
+
+Run `./formal/check-patterns.sh` for the whole chain including product
+envelopes. Run `node tests/code-derivation/product-envelope.mjs` for
+examples against the K interpreter. The typed-path hypothesis and the
+correspondence between Lean and the JavaScript implementation remain
+separate obligations.
 
 ### Provider protocols
 

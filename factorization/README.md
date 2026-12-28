@@ -139,8 +139,9 @@ contains a header `P` and bits encoding a value `v` under `P`.
    open products, [the wire reader](../codecs/runtime/prefix-codec.mjs)
    walks the payload and closes the visited products, giving `S = P_v`.
    Otherwise `S = P`. [patterns.mjs](patterns.mjs) uses the
-   [shared binding operation](../codecs/runtime/codec.mjs) to unify
-   `(S, Y)` with `Σ`, where `Y` is fresh. Rooting the unified graph
+   [shared binding operation](../DOCS/PATTERN_OPERATIONS.md#entry-binding)
+   to unify `(S, Y)` with `Σ`, where `Y` is fresh. Minimization and
+   canonical numbering apply to the joint solution. Rooting that graph
    at the output gives `T`. To inspect this step alone, use
    `program.bind(S).output`. This pattern-only operation expects the
    effective pattern. Use `program.prepare(input).binding` for a wire frame.

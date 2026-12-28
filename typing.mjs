@@ -1,8 +1,5 @@
 import { TypePatternGraph } from "./TypePatternGraph.mjs";
-
-function asSet(vector) { 
-  return Array.from(new Set(vector));
-}
+import { partition } from "./pattern-graph.mjs";
 
 function getCompressed(typePatternGraph) {
   const newTypePatternGraph = new TypePatternGraph(typePatternGraph.registerCodeDef, typePatternGraph.findCode);
@@ -48,111 +45,51 @@ function getCompressed(typePatternGraph) {
 
   newTypePatternGraph.turnSingletonPatternsIntoCodes();
 
-  for (const id in renamed) {
-    renamed[id] = newTypePatternGraph.find(renamed[id]);
-  }
-
-  const compressedRootPatternIds = newTypePatternGraph.patterns.nodes.map((x,i) => i)
-  .filter(x => newTypePatternGraph.find(x) == x);
-
-  const equivalence = compressedRootPatternIds.reduce( (equivalence,i) => {
-    const pattern = newTypePatternGraph.get_pattern(i);
-    switch (pattern.pattern) {
-      case 'type':
-      case '(...)':
-      case '{...}':
-      case '<...>':
-        equivalence.push([i]);
-        break; 
-      default:
-        equivalence[0].push(i);
-    };
-    return equivalence;
-  }, [[]]).filter(x => x.length > 0);
-
-  const reps = equivalence.reduce( (reps,eqClass) => {
-    eqClass.forEach( x => reps[x] = eqClass);
-    return reps;
-  }, {});
-  
-  let count = 0;
-  const areDifferent = (i1,i2) => {
-    count++;
-    const p1 = newTypePatternGraph.get_pattern(i1);
-    const p2 = newTypePatternGraph.get_pattern(i2);
-    if (p1.pattern != p2.pattern) return true;
-    const e1 = newTypePatternGraph.edges[i1];
-    const e2 = newTypePatternGraph.edges[i2];
-    if (Object.keys(e1).length != Object.keys(e2).length) return true;
-    for (const lab in e1) {
-      if (!Object.hasOwn(e2, lab)) return true;
-      const dests1 = Object.values(e1[lab])[0];
-      const dests2 = Object.values(e2[lab])[0];
-      if (reps[dests1] != reps[dests2]) return true;
-    }
-    return false;
-  }
-  let changed = true;
-  let count2 = 0;
-  while (changed) {
-    count2++;
-    changed = false;
-    const equivalenceSize = equivalence.length;
-    for (let eqClassPos = 0; eqClassPos < equivalenceSize; eqClassPos++) {
-      const eqClass = equivalence[eqClassPos];
-      const oldClass = [eqClass[0]];
-      const newClass = [];
-      for (let i = 1; i < eqClass.length; i++) {
-        if (areDifferent(oldClass[0],eqClass[i])) {
-          newClass.push(eqClass[i]);
-        } else {
-          oldClass.push(eqClass[i]);
-        }
+  // Registration redirects closed children to named representatives.
+  // Resolve *every edge* before partitioning, including those of parents
+  // with open descendants, which were not registered themselves.
+  const graph = newTypePatternGraph;
+  const roots = graph.patterns.nodes.map((_, i) => i).filter(i => graph.find(i) === i);
+  const index = new Map(roots.map((id, i) => [id, i]));
+  const position = id => index.get(graph.find(id));
+  const nodes = roots.map(id => {
+    const kind = graph.get_pattern(id).pattern;
+    if (kind === "type") return [kind, []];
+    const fields = graph.edges[id];
+    const edges = Object.keys(fields).sort().map(label => {
+      const targets = fields[label];
+      const target = position(targets[0]);
+      if (targets.some(t => position(t) !== target)) {
+        throw new Error(`Unresolved pattern edge '${label}' at node ${id}`);
       }
-      if (newClass.length > 0) {
-        changed = true;
-        equivalence.push(newClass);
-        equivalence[eqClassPos] = oldClass;
-        for (const i of newClass) {
-          reps[i] = newClass;
-        }
-        for (const i of oldClass) {
-          reps[i] = oldClass;
-        }
-      }
+      return [label, target];
+    });
+    return [kind, edges];
+  });
+  const classes = partition(nodes, kind => kind !== "{}" && kind !== "<>");
+  const result = new TypePatternGraph(graph.registerCodeDef, graph.findCode);
+  const ids = [];
+  const representatives = [];
+  roots.forEach((id, i) => {
+    const group = classes[i];
+    if (ids[group] != null) return;
+    const pattern = graph.get_pattern(id);
+    ids[group] = pattern.pattern === "type"
+      ? result.getTypeId(pattern.type)
+      : result.addNewNode(pattern);
+    representatives[group] = i;
+  });
+  representatives.forEach((i, group) => {
+    for (const [label, target] of nodes[i][1]) {
+      result.edges[ids[group]][label] = [ids[classes[target]]];
     }
-  }
-
-  const compressedTypePatternGraph = new TypePatternGraph(typePatternGraph.registerCodeDef, typePatternGraph.findCode);
-  const newIds = {};
-  for (const eqClass of equivalence) {
-    const oldId = eqClass[0];
-    const pattern = newTypePatternGraph.get_pattern(oldId);
-    const newId = (() => {
-      if (pattern.pattern == 'type') return compressedTypePatternGraph.getTypeId(pattern.type);
-      return compressedTypePatternGraph.patterns.addNewNode(pattern);
-    })();
-    newIds[oldId] = newId;
-  }
-  for (const oldId in newIds) {
-    const newId = newIds[oldId];
-    const pattern = newTypePatternGraph.get_pattern(oldId);
-    if (pattern.pattern == 'type') 
-      continue;
-    const edges = newTypePatternGraph.edges[oldId];
-    compressedTypePatternGraph.edges[newId] = Object.create(null);
-    for (const lab in edges) {
-      compressedTypePatternGraph.edges[newId][lab] = asSet(edges[lab].map(x => 
-        newIds[reps[newTypePatternGraph.find(x)][0]]));
-    }
-  }
+  });
 
   const remapping = {};
   for (const id in renamed) {
-    remapping[id] = newIds[ reps[renamed[id]][0] ];
+    remapping[id] = ids[classes[position(renamed[id])]];
   }
-  
-  return {typePatternGraph: compressedTypePatternGraph, remapping};
+  return { typePatternGraph: result, remapping };
 }
 
 export { TypePatternGraph, getCompressed };

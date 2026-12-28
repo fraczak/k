@@ -9,14 +9,17 @@
  * `k-wire` envelopes using K's `intersectPropertyListPatterns`.
  */
 
-import { Buffer } from "node:buffer";
+import { compareLabels } from "../codecs/runtime/pattern-json.mjs";
+import { orderGraph, quotientGraph } from "../pattern-graph.mjs";
 import { intersectPropertyListPatterns } from "../codecs/runtime/codec.mjs";
 import { choiceWidth } from "../codecs/runtime/prefix-codec.mjs";
 import { KTVMSchemaError, S } from "./ast.mjs";
 
-export function compareLabels(a, b) {
-  // Packed field and tag positions follow the wire codec's UTF-8 order.
-  return Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
+export { compareLabels };
+
+// kTVM also minimizes validated uVM live layouts with host type leaves.
+export function canonicalizePlistOrder(plist, rootId = 0) {
+  return orderGraph(plist, rootId, compareLabels);
 }
 
 export function isClosedSchemaKind(kind) {
@@ -176,30 +179,6 @@ export function compileSchemaExprToPlist(expr, schemaDecls, { paramBindings = ne
 }
 
 /**
- * Re-index a property-list graph in canonical DFS discovery order from `rootId`
- * with edges sorted in canonical label order.
- */
-export function canonicalizePlistOrder(plist, rootId = 0) {
-  const idMap = new Map();
-  const out = [];
-
-  function dfs(oldId) {
-    if (idMap.has(oldId)) return idMap.get(oldId);
-    const newId = out.length;
-    idMap.set(oldId, newId);
-    const [kind, edges] = plist[oldId];
-    const sortedEdges = [...edges].sort((a, b) => compareLabels(a[0], b[0]));
-    const slot = [kind, []];
-    out.push(slot);
-    slot[1] = sortedEdges.map(([label, target]) => [label, dfs(target)]);
-    return newId;
-  }
-
-  dfs(rootId);
-  return out;
-}
-
-/**
  * Extract the reachable subgraph rooted at `rootId` as a standalone property-list.
  */
 export function subPlist(plist, rootId = 0) {
@@ -213,54 +192,7 @@ export function subPlist(plist, rootId = 0) {
  */
 export function mooreMinimize(plist, rootId = 0) {
   const sub = canonicalizePlistOrder(plist, rootId);
-  const n = sub.length;
-
-  // Initial partition by (kind, ordered label list)
-  let cls = new Int32Array(n);
-  const initSigs = new Map();
-  let numClasses = 0;
-  for (let i = 0; i < n; i++) {
-    const [kind, edges] = sub[i];
-    const sig = `${kind}|${edges.map(([l]) => JSON.stringify(l)).join(",")}`;
-    let c = initSigs.get(sig);
-    if (c === undefined) {
-      c = numClasses++;
-      initSigs.set(sig, c);
-    }
-    cls[i] = c;
-  }
-
-  // Refine partition to fixed point
-  while (true) {
-    const nextCls = new Int32Array(n);
-    const sigMap = new Map();
-    let nextNum = 0;
-    for (let i = 0; i < n; i++) {
-      const edges = sub[i][1];
-      const sig = `${cls[i]}:${edges.map(([, t]) => cls[t]).join(",")}`;
-      let c = sigMap.get(sig);
-      if (c === undefined) {
-        c = nextNum++;
-        sigMap.set(sig, c);
-      }
-      nextCls[i] = c;
-    }
-    cls = nextCls;
-    if (nextNum === numClasses) break;
-    numClasses = nextNum;
-  }
-
-  // Build representative graph over classes and re-order canonically from root's class
-  const repOfClass = new Int32Array(numClasses).fill(-1);
-  for (let i = 0; i < n; i++) {
-    if (repOfClass[cls[i]] === -1) repOfClass[cls[i]] = i;
-  }
-  const quotient = [];
-  for (let c = 0; c < numClasses; c++) {
-    const [kind, edges] = sub[repOfClass[c]];
-    quotient.push([kind, edges.map(([l, t]) => [l, cls[t]])]);
-  }
-  const canonical = canonicalizePlistOrder(quotient, cls[0]);
+  const canonical = orderGraph(quotientGraph(sub), 0);
   return { plist: canonical, key: JSON.stringify(canonical) };
 }
 

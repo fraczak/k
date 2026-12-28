@@ -38,7 +38,9 @@ Unification refines constraints:
 - product and union kinds are incompatible;
 - a free variable can be constrained to a compatible structure.
 
-Schema variables and recursive knots must retain their shared-node meaning.
+The [three structural operations](PATTERN_OPERATIONS.md) separate forced
+equalities from minimization and deterministic numbering. Schema variables
+and recursive knots must retain their shared-node meaning.
 Canonicalizing a closed schema and linearizing a named-pattern skeleton have
 different purposes; see [patterns](PATTERNS.md).
 

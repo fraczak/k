@@ -33,24 +33,23 @@ function patternToPropertyList(pattern) {
   });
 }
 
-function propertyListToPattern(propertyList) {
+export function compareLabels(a, b) {
+  return Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
+}
+
+// Validate a structural graph without building runtime layout metadata.
+export function checkedPropertyList(propertyList) {
   if (!Array.isArray(propertyList)) {
     throw new Error("Pattern property list must be an array");
   }
 
-  const dictionary = [...new Set(propertyList.flatMap((entry) => {
-    if (!Array.isArray(entry) || entry.length !== 2 || !Array.isArray(entry[1])) return [];
-    return entry[1].map((edge) => edge[0]);
-  }))].sort((a, b) => Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8")));
-  const symbolIds = new Map(dictionary.map((label, index) => [label, index]));
-
-  const nodes = propertyList.map((entry, index) => {
+  return propertyList.map((entry, index) => {
     if (!Array.isArray(entry) || entry.length !== 2) {
       throw new Error(`Pattern node ${index} must be [kind, edges]`);
     }
     const [kindName, rawEdges] = entry;
     const kind = NAME_TO_NODE_KIND[kindName];
-    if (kind == null) {
+    if (typeof kindName !== "string" || !Object.hasOwn(NAME_TO_NODE_KIND, kindName)) {
       throw new Error(`Unknown pattern node kind '${kindName}' at node ${index}`);
     }
     if (!Array.isArray(rawEdges)) {
@@ -65,33 +64,46 @@ function propertyListToPattern(propertyList) {
       if (typeof label !== "string") {
         throw new Error(`Pattern node ${index} edge ${edgeIndex} label must be a string`);
       }
+      // UTF-8 would silently map an unpaired surrogate to U+FFFD.
+      if (/[\uD800-\uDFFF]/u.test(label)) {
+        throw new Error(`Pattern node ${index} edge ${edgeIndex} label must be valid Unicode`);
+      }
       if (!Number.isInteger(target) || target < 0 || target >= propertyList.length) {
         throw new Error(`Pattern node ${index} edge ${edgeIndex} has invalid target ${target}`);
       }
-      return { label, target };
-    }).sort((a, b) => Buffer.compare(Buffer.from(a.label, "utf8"), Buffer.from(b.label, "utf8")));
+      return [label, target];
+    }).sort((a, b) => compareLabels(a[0], b[0]));
 
     for (let i = 1; i < edges.length; i++) {
-      if (edges[i - 1].label === edges[i].label) {
-        throw new Error(`Pattern node ${index} has duplicate edge label '${edges[i].label}'`);
+      if (edges[i - 1][0] === edges[i][0]) {
+        throw new Error(`Pattern node ${index} has duplicate edge label '${edges[i][0]}'`);
       }
     }
     if (kind === NAME_TO_NODE_KIND.any && edges.length > 0) {
       throw new Error("Pattern node 'any' cannot have outgoing edges");
     }
 
+    return [kindName, edges];
+  });
+}
+
+function propertyListToPattern(propertyList) {
+  const checked = checkedPropertyList(propertyList);
+  const dictionary = [...new Set(checked.flatMap(([, edges]) => edges.map(([label]) => label)))].sort(compareLabels);
+  const symbolIds = new Map(dictionary.map((label, index) => [label, index]));
+  const nodes = checked.map(([kindName, edges]) => {
     const tagIndex = Object.create(null);
     for (let i = 0; i < edges.length; i++) {
-      tagIndex[edges[i].label] = i;
+      tagIndex[edges[i][0]] = i;
     }
     const choiceBits = edges.length <= 1
       ? 0
       : Math.ceil(Math.log2(edges.length));
     return {
-      kind,
-      edges: edges.map((edge) => ({
-        ...edge,
-        symbolId: symbolIds.get(edge.label)
+      kind: NAME_TO_NODE_KIND[kindName],
+      edges: edges.map(([label, target]) => ({
+        label, target,
+        symbolId: symbolIds.get(label)
       })),
       tagIndex,
       choiceBits

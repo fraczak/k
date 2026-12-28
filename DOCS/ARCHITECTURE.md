@@ -9,7 +9,9 @@ This guide maps the compiler and its execution targets. Start with the
 2. `index.mjs` parses source, validates/expands named patterns, and invokes
    `compiler.mjs`.
 3. `augmentation.mjs` creates local input/output constraints.
-4. `TypePatternGraph.mjs` and `typing.mjs` represent and unify constraints.
+4. `TypePatternGraph.mjs` unifies constraints. `typing.mjs` resolves
+   registered schema references and uses the partition refinement in
+   `pattern-graph.mjs` to compact the graph.
 5. `Graph.mjs` and `convergence.mjs` process dependency groups, iterating
    recursive groups until convergence or the configured budget.
 6. `codes.mjs` normalizes closed schema graphs; `export.mjs` assigns canonical
@@ -108,7 +110,9 @@ See the [KIR-P](KIR_V1.md), [kVM](KVM_EXECUTION_MODEL.md), and
   for [textual K values](TEXTUAL_VALUES.md).
 - `codecs/runtime/core-pattern.mjs` supplies the wire header's `pattern[]`
   and the `string[]` schema shared by labels, literals, and text codecs.
-- `codecs/runtime/codec.mjs` implements pattern operations.
+- `codecs/runtime/codec.mjs` refines envelopes against values and binds
+  joint signatures. `codecs/runtime/pattern-operations.mjs` implements
+  [structural unification, minimization and canonical order](PATTERN_OPERATIONS.md).
 - `codecs/runtime/prefix-codec.mjs` encodes and decodes the wire format,
   including lazy decoding.
 - `codecs/runtime/codec-sdk.mjs` provides codec helpers and the common CLI runner.

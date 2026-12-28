@@ -29,6 +29,36 @@ function isSingletonPattern(pattern) {
   return result;
 }
 
+// A label-preserving map into an already closed operand witnesses a solution.
+// Different node IDs can denote equal closed subgraphs. If this map cannot
+// be built, only the general solver can decide compatibility.
+function hasClosedWitness(pattern, closed) {
+  const image = new Map();
+  const pending = [[0, 0]];
+  while (pending.length) {
+    const [i, j] = pending.pop();
+    if (image.has(i)) {
+      if (image.get(i) !== j) return false;
+      continue;
+    }
+    image.set(i, j);
+    const [kind, edges] = pattern[i];
+    if (kind === "any") continue;
+    const [actual, fields] = closed[j];
+    if (kind === "open-product" || kind === "open-union") {
+      if ((kind === "open-product") !== (actual === "closed-product")) return false;
+    } else if (kind !== actual || edges.length !== fields.length) {
+      return false;
+    }
+    const children = new Map(fields);
+    for (const [label, target] of edges) {
+      if (!children.has(label)) return false;
+      pending.push([target, children.get(label)]);
+    }
+  }
+  return true;
+}
+
 function intersectPatterns(left, right) {
   if (!left || left.length === 0) return right;
   if (!right || right.length === 0) return left;
@@ -51,6 +81,10 @@ function intersectPatterns(left, right) {
 
   if (isSingletonPattern(left) || isSingletonPattern(right)) {
     try {
+      // A successful solve cannot further constrain a fully closed operand.
+      // Preserve its original presentation for in-memory projections.
+      if (isSingletonPattern(left) && hasClosedWitness(right, left)) return cache(left);
+      if (isSingletonPattern(right) && hasClosedWitness(left, right)) return cache(right);
       return cache(intersectPropertyListPatterns(left, right));
     } catch {
       return cache(null);

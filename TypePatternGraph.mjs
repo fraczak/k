@@ -163,52 +163,62 @@ class TypePatternGraph {
     return this.clone(this.patterns.nodes.map((x,i) => i), targetGraph);
   }
 
-  unify_patterns(...patterns) {  
-    const unifyFn = unify_two_patterns.bind(null, this.findCode);
-    return patterns.reduce(unifyFn, {pattern: '(...)', fields: []});
+  unify(rule, ...ids) {
+    // Schedule the same depth-first obligations as recursive descent. Read
+    // destinations when popped, since a preceding merge can change them.
+    const pending = [];
+    const root = this.#merge(rule, ids);
+    if (root == null) return false;
+
+    const schedule = (id, reason) => {
+      const labels = Object.keys(this.edges[id]);
+      for (let i = labels.length - 1; i >= 0; i--) {
+        pending.push({ id, label: labels[i], reason });
+      }
+    };
+    schedule(root, rule + ".");
+    while (pending.length) {
+      const { id, label, reason } = pending.pop();
+      const child = this.#merge(reason, this.edges[id][label]);
+      if (child != null) schedule(child, reason + ".");
+    }
+    return true;
   }
 
-  unify(rule, ...ids) {
-    const find = (x) => this.find(x);
-    const reps = Array.from(new Set(ids.map(find))); 
-    if (reps.length < 2) return false;
-    const rep_patters = reps.map(x => {
-      const pattern = this.get_pattern(x);
-      const fields = Object.keys(this.edges[x] || {});
-      return {...pattern, fields: fields};
-    });
+  #merge(rule, ids) {
+    const find = x => this.find(x);
+    const reps = asSet(ids.map(find));
+    if (reps.length < 2) return null;
 
-    const new_pattern = (() => { try {
-      return {...this.unify_patterns(...rep_patters), rule : rule}
-    } catch (e) {
-      e.message = `Unification rule "${rule}"\n - ${e.message}`;
-      throw e;
-    } })();
-    const new_id = (() => {
-      if (new_pattern.pattern == 'type') {
-        const id = this.getTypeId(new_pattern.type);
-        this.patterns.addChildren(id, reps);
-        return id;
-      };
-      return this.patterns.addNewNode(new_pattern, reps);
-    })();
-    // console.log("    * new ", JSON.stringify({new_id, new_pattern}));
-    // console.log("          ", JSON.stringify(rep_patters));
-    this.edges[new_id] ??= Object.create(null);
+    const patterns = reps.map(id => ({
+      ...this.get_pattern(id),
+      fields: Object.keys(this.edges[id] || {})
+    }));
+    let pattern;
+    try {
+      const combine = unify_two_patterns.bind(null, this.findCode);
+      pattern = patterns.reduce(combine, matchAllPattern);
+    } catch (error) {
+      error.message = `Unification rule "${rule}"\n - ${error.message}`;
+      throw error;
+    }
 
-    for (const i of reps) {
-      const edges = this.edges[i];
-      for (const lab in edges) {
-        const dests = asSet(edges[lab].map(find));
-        this.edges[new_id][lab] = asSet([...(this.edges[new_id][lab] || []), ...dests]);
+    let id;
+    if (pattern.pattern === "type") {
+      id = this.getTypeId(pattern.type);
+      this.patterns.addChildren(id, reps);
+    } else {
+      id = this.patterns.addNewNode({ ...pattern, rule }, reps);
+      this.edges[id] = Object.create(null);
+    }
+    const merged = this.edges[id];
+    for (const rep of reps) {
+      const edges = this.edges[rep];
+      for (const label in edges) {
+        merged[label] = asSet([...(merged[label] || []), ...edges[label].map(find)]);
       }
     }
-    
-    for ( const lab of Object.keys(this.edges[new_id]) ) {
-      this.unify(rule+'.', ...this.edges[new_id][lab]);      
-    }
-
-    return true;
+    return id;
   }
 
   addNewNode(pattern = matchAllPattern, fields = {}) {

@@ -64,6 +64,19 @@ function fixture(source) {
   return { plan, program, check };
 }
 
+// Shared X constrains the layout of both x fields. Their values can differ,
+// and the y fields have distinct closed layouts even after registration.
+{
+  const identity = fixture("?{{X x, {} y} a, {X x, <{} tag, {} z> y} b}");
+  const row = (x, y) => product({ x: bit(x), y });
+  const schema = pattern("{{bit[] x, {} y} a, {bit[] x, <{} tag, {} z> y} b}");
+  const input = frame(product({ a: row(0, unit), b: row(1, variant("z", unit)) }), schema);
+  identity.check(input, input);
+  const wrong = frame(product({ a: row(0, unit), b: row(1, unit) }),
+    pattern("{{bit[] x, {} y} a, {bit[] x, {} y} b}"));
+  assert.throws(() => identity.program.prepare(wrong), /Incompatible input pattern/);
+}
+
 // Close original header nodes only at products the payload reaches. This
 // includes a whole variable, an extra field and an unlisted alternative.
 {

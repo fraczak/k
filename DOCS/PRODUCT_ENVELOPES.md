@@ -153,7 +153,7 @@ before binding. The walk includes opaque subtrees, unlisted alternatives
 and extra fields. Trusted input still needs this information. The wire
 reader retains the original bytes for span lookup and recoding.
 
-The [binding operation](../codecs/runtime/codec.mjs) unifies the joint
+The [binding operation](PATTERN_OPERATIONS.md#entry-binding) unifies the joint
 signature with $(P_v,Y)$ for a fresh variable $Y$. The output root of the
 solved graph gives the result pattern. For example, identity has signature
 $(X,X)$. An empty product under `{...}` fixes both occurrences of $X$ to
@@ -189,8 +189,14 @@ it. The carrier can retain the extra fields in a row handle.
   decoded frame model and checks refinement,
   projection and preservation for successful typed paths after unfolding
   calls and selecting successful arms. Its `field_after_prefix` theorem
-  stops just before the projection. The typing and refinement laws are
-  hypotheses. The proof does not verify the compiler, unifier or codec.
+  stops just before the projection.
+- The [pattern proofs](PATTERN_OPERATIONS.md#verification) discharge the
+  refinement hypothesis for the structural model. In particular,
+  [`bound_input` and `bound_output`](../formal/PatternBinding.lean)
+  apply to the minimized solution of the equation between the effective
+  input and the signature's input port. Output preservation still
+  requires a successful typed path. The compiler and codec implementations
+  remain outside the proof.
 
 Run the interpreter and encoder [examples](../tests/code-derivation/product-envelope.mjs)
 with Node.js 22 and the proof with Lean 4.19. The final command exercises
@@ -198,6 +204,6 @@ the general adapter on kVM, kTVM and uVM for native and Wasm targets.
 
 ```sh
 node tests/code-derivation/product-envelope.mjs
-lean formal/ProductEnvelope.lean
+./formal/check-patterns.sh
 node tests/test-polymorphic-boundary.mjs
 ```

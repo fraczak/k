@@ -26,7 +26,10 @@ client. The source parser and runtime can run without a browser.
 | `node tests/test-paper-examples.mjs` | Publication examples, including canonical hashes and the half adder |
 | `node tests/test-doc-examples.mjs` | Textual value pipelines and JavaScript example, selected README, REPL, compiler, live uVM, kTVM, wire and codec examples |
 | `node tests/code-derivation/product-envelope.mjs` | [Product envelopes](../DOCS/PRODUCT_ENVELOPES.md) across composition, shared nodes, recursive lists and explicit open headers. Included in the quick checks. |
+| `node tests/code-derivation/pattern-operations.mjs` | [Structural patterns](../DOCS/PATTERN_OPERATIONS.md), sharing, cyclic graphs, contradictions and UTF-8 order in the quick checks |
+| `node tests/code-derivation/pattern-model.mjs --exhaustive` | Independent comparison of the three operations on all 573,049 pairs with at most two nodes per operand over two labels. The quick checks run the one-label case. |
 | `lean formal/ProductEnvelope.lean` | Conditional preservation of closed products at visited positions and availability of projected fields |
+| `./formal/check-patterns.sh` | [Lean proofs](../DOCS/PATTERN_OPERATIONS.md#verification) of structural unification, minimization, canonical order, joint binding and preservation of value membership. Includes the product envelope proof. |
 | [Lean check](../DOCS/SEMANTICS.md#mechanically-checked-results) | Abstract control lowering and the fixed-width uVM value layout |
 | [Protocol checks](../harness/experiments/synchronization/README.md#provider-protocols) | Standalone Lean model, K and kTVM transition table, and finite scheduling examples |
 | `npm run test:package -- /path/to/installed/@fraczak/k` | Packed installation, API, command help, codec pipeline, objects, and all six standalone engine and target combinations |

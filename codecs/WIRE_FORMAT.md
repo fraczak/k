@@ -39,7 +39,8 @@ is one of five tagged variants:
 Edges pair a Unicode `string[]` label with a target node index encoded as
 `bits[]`. Node zero is the root. Edge labels are unique within a node and use
 ascending UTF-8 byte order. Canonical encoders number graph nodes in
-discovery order. Some receivers also accept equivalent numberings.
+depth-first discovery order, visiting edges in that order. Some receivers
+also accept equivalent numberings.
 
 The complete closed schema of `pattern[]` is a fixed decoder context, shared
 by both ends of the stream. It admits many pattern values; it is not a schema
@@ -119,10 +120,11 @@ supplies the existing recursive `string[]` pattern, including at nested
 positions. Its length and characters affect the payload only. The empty
 literal and the bare tag `nil` have different inferred envelopes.
 
-Finite closed subgraphs are collapsed from the leaves upward when their kinds,
-labels, and children agree. Open nodes retain distinct positions and their
-constraints. This is graph normalization of the pattern, not compression of
-repeated payload subtrees.
+[Structural minimization](../DOCS/PATTERN_OPERATIONS.md) combines closed
+nodes with the same kind, labels and equivalent successors, including
+recursive structures. Each free variable and each open node retains its
+identity. Sharing in the pattern leaves the number of payload occurrences
+unchanged.
 
 When encoding an enveloped runtime `Value`, `encodeToWire` uses the carried
 pattern by default, or an explicitly supplied compatible pattern. It

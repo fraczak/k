@@ -63,6 +63,7 @@ those fields sequentially.
 - [Compiler and runtime](ARCHITECTURE.md)
 - [Semantics and compiler verification](SEMANTICS.md)
 - [Contract derivation](TYPE_DERIVATION.md)
+- [Pattern unification, minimization and canonical order](PATTERN_OPERATIONS.md)
 - [KIR-P export](KIR_V1.md)
 - [kVM execution](KVM_EXECUTION_MODEL.md)
 - [kTVM packed-wire transducer VM](KTVM_SPEC.md)
