@@ -55,6 +55,10 @@ try {
   assert.equal(k.compile("{} |ok")(k.fromObject({})).tag, "ok");
 
   const unit = run("k-unit", ["--parse"]);
+  const factors = path.join(scratch, "factors");
+  run("k-factorize", ["-o", factors, "--input-wire", "-", "()"], unit);
+  assert.deepEqual(fs.readdirSync(factors).sort(), ["factor.kir.json", "input.cfg", "output.cfg"]);
+  run("k-validate-object", ["--kir", path.join(factors, "factor.kir.json")]);
   const hello = run("k", ["{} |ok"], unit);
   assert.equal(run("k-print", [], hello).toString().trim(), "ok");
 

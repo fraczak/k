@@ -4,14 +4,117 @@ This prototype compiles the computation of a binary K relation once, before
 the actual input pattern or payload is available. It keeps the original
 joint signature for the two wire transformations. The same closed KIR-P
 factor can be interpreted directly or compiled for kTVM, kVM and uVM.
-These entry points are local to the prototype. The installed compilers
-continue to use their existing polymorphic adapters.
+The experimental `k-factorize` command exports this decomposition. The
+three engine compilers continue to use their existing polymorphic adapters.
 
 **Input envelopes.** Any product node in the wire header can be open.
 The value determines the fields at every visited product, even inside
 saved spans. [The effective pattern](../DOCS/PRODUCT_ENVELOPES.md)
 closes those nodes before unification. Unions and unvisited nodes
 retain their constraints.
+
+## Export three artifacts
+
+Give `k-factorize` a K program and the effective input pattern for which
+to build the two [simple functions](#simple-functions). For example,
+select the first element of a list of two-way variants.
+
+```sh
+out=$(mktemp -d)
+node factorization/cli.mjs -o "$out" \
+  --input-pattern '<{<{} a, {} b> car, L cdr} cons, {} nil> = L' \
+  'list[X] = <{X car, L cdr} cons, {} nil> = L; ?list[X] /cons .car'
+node objects/validate.mjs --kir "$out/factor.kir.json"
+cat "$out/input.cfg" "$out/output.cfg"
+```
+
+The command writes exactly three files and refuses to overwrite them.
+
+| File | Contents |
+| --- | --- |
+| `factor.kir.json` | The monomorphic [KIR-P](../DOCS/KIR_V1.md) program with all reachable instances. Changing the effective input pattern leaves this file unchanged. |
+| `input.cfg` | The context-free grammar for $p$, from source payload bits to allocation actions. |
+| `output.cfg` | The context-free grammar for $q$, from closed result bits to resolution actions. |
+
+Use inline source, a `.k` file, a `.ko` executable or a `.klib` library
+with `--relation name`. Use `-` for source on stdin. The pattern can be a
+K pattern, a self-contained K filter with definitions, or a JSON property
+list, supplied directly or in a file. It must use the effective graph,
+including its wire order. A closed input defaults to the declared pattern.
+
+Alternatively, `--input-wire file` or `--input-wire -` supplies one example
+frame. The exporter validates the payload and closes visited products
+before binding. The files contain no sample bits, handle indices or span
+table. Reuse the pair for any frame with that same effective graph.
+
+To [check the exported productions in Lean](#mechanized-checks), run
+`./formal/check-grammars.sh --artifacts "$out"` from the repository root.
+
+### Reading a CFG
+
+The start symbol is `S`. A `W` symbol names a shared finite word. An
+`R` symbol has at most one production per input bit. For instance, the
+following productions select a branch and emit its actions.
+
+```text
+R0 -> 0 @advance @emit(0) W1
+R0 -> 1 @advance @emit(1) W2
+```
+
+Read a leftmost derivation over two terminal alphabets. Projecting onto
+`0` and `1` gives the consumed payload. Projecting onto the `@` terminals
+gives the action word in execution order. `ε` is the empty word. A missing
+alternative rejects. A nonterminal with no alternatives has a diagnostic
+comment and no production. Its rejection consumes no bit.
+
+| Terminal | Parameters in order |
+| --- | --- |
+| `@emit`, `@copy` | bit |
+| `@begin` | signature role, source node |
+| `@open`, `@close`, `@pclose` | signature role |
+| `@fbegin` | field label, source node |
+| `@fend` | field label |
+| `@lookup`, `@popen` | signature role, destination node |
+| `@gap` | field label, destination node |
+| `@advance`, `@end`, `@end_lookup`, `@end_prod` | none |
+
+The two header comments give a common SHA-256 checksum of the export
+and a JSON contract. The contract identifies the direction, the two wire
+layouts and the joint signature. Node numbers are local to those graphs.
+Labels are JSON strings with spaces escaped as `\u0020`. The action routines
+interpret the terminals and share a fresh table for each invocation.
+
+### Reloading the export
+
+The loader checks that the files belong together and parses the saved
+productions. Use trusted compiler output. The checksum detects accidental
+edits or mixing. Save the following as `run-factor.mjs` at the repository
+root and run `node run-factor.mjs "$out" < input.wire > result.wire`
+with an envelope for the list pattern above.
+
+```js
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { loadFactorArtifacts } from "./factorization/index.mjs";
+
+const read = name => readFileSync(join(process.argv[2], name), "utf8");
+const program = loadFactorArtifacts({
+  factor: read("factor.kir.json"),
+  input: read("input.cfg"),
+  output: read("output.cfg")
+});
+const result = program.execute(readFileSync(0));
+if (result.status === "OK") process.stdout.write(result.wire);
+else process.exitCode = 1;
+```
+
+The default engine is kTVM. Pass `compileKVMFactor`, `compileKVMWasmFactor`
+or `compileUVMFactor` as the second argument to change it. Await the
+result for the Wasm engines. To work in memory, use
+`emitFactorArtifacts(plan, effectivePattern)` or
+`emitFactorArtifacts(plan, wire)` to obtain the three strings.
+`parseCFG(text)` reads a single CFG and returns its contract and the
+grammar accepted by `runSimple`.
 
 ## Try it
 
@@ -379,9 +482,15 @@ It checks the graph maps for the three shared ports. A partial grammar
 exercises failed reads. Negative examples change an advance, a gap's
 destination and the dead-word mask. The validator rejects all three.
 
-To check another pair, supply a K program and an effective input pattern
-as two arguments. This runs the input and output checks for the chosen
-binding. It requires no example value or recursion-depth limit.
+For a [three-file export](#export-three-artifacts), use
+`./formal/check-grammars.sh --artifacts "$out"`. The instance generator
+reconstructs the word keys and cycle mask from the binding and checks
+that the saved pair agrees with the generator. It submits the parsed
+productions and their numeric blocks to Lean.
+
+You can also supply a K program and an effective input pattern as two
+arguments. Both forms run the input and output checks for the chosen
+binding without an example value or recursion-depth limit.
 
 ```sh
 ./formal/check-grammars.sh \

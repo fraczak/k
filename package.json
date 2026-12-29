@@ -42,6 +42,7 @@
     "bin": {
         "k": "k.mjs",
         "k-compile": "objects/compile.mjs",
+        "k-factorize": "factorization/cli.mjs",
         "kvm-compile": "backends/bin/kvm-compile.mjs",
         "ktvm-compile": "ktvm/bin/ktvm-compile.mjs",
         "uvm-compile": "uvm/bin/uvm-compile.mjs",

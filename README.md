@@ -89,6 +89,10 @@ The [standalone guide](DOCS/STANDALONE.md) covers all six engine and
 target combinations, polymorphic entries, and hosting a relation.
 Native builds use Clang. uVM Wasm uses the bundled compiler.
 
+The experimental [`k-factorize` command](factorization/README.md#export-three-artifacts)
+exports a monomorphic KIR-P program and two context-free grammars for
+transforming the input and output.
+
 ## Learn more
 
 - [Language and wire format](DOCS/README.md)

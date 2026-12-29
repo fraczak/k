@@ -1,8 +1,11 @@
 // Feed both the source grammars and the actual numeric blocks to Lean.
 // The rank and address tables are witnesses. SimpleImage checks them.
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { compileObject, hydrateObject } from "../object.mjs";
 import { patternFromFilter } from "../codecs/runtime/pattern-k.mjs";
+import { readFactorArtifacts } from "../factorization/artifacts.mjs";
 import { compileTransformations, factorize } from "../factorization/index.mjs";
 import { bind, ports } from "../factorization/patterns.mjs";
 import { lowerGrammars } from "../factorization/simple-c.mjs";
@@ -79,13 +82,15 @@ def instance${i} := @validated _ _ _ _ (Tables.bound boundOK start${i}) checked$
 
 // Graphs and letters are exported separately. One label dictionary across
 // all three graphs preserves equality, and list order fixes each ordinal.
-function boundary(name, signature, actual, { mapping, extra = [] } = {}) {
+function boundary(name, signature, actual, { mapping, extra = [], saved } = {}) {
   const binding = bind(signature, actual);
   const witness = { input: [], output: [] };
-  const pair = compileTransformations(signature, binding, witness);
+  const generated = compileTransformations(signature, binding, witness);
   console.log("namespace " + name);
-  // The projection supplied to the checker must be the production grammar.
-  assert.deepEqual(pair, compileTransformations(signature, binding));
+  // Reconstruct the word keys and elimination mask, then check the
+  // productions read from disk when a saved pair was supplied.
+  const pair = saved ?? compileTransformations(signature, binding);
+  assert.deepEqual(pair, generated);
   const actions = certificate([pair.input, pair.output, ...extra]);
   const labels = new Map();
   function label(l) {
@@ -179,11 +184,17 @@ set_option maxHeartbeats 4000000`);
 
 const signature = source => factorize(hydrateObject(compileObject(source))).signature;
 const args = process.argv.slice(2);
-if (args.length === 2) {
+if (args[0] === "--artifacts" && args.length === 2) {
+  const read = name => readFileSync(join(args[1], name), "utf8");
+  const { plan, binding, grammars } = readFactorArtifacts({
+    factor: read("factor.kir.json"), input: read("input.cfg"), output: read("output.cfg")
+  });
+  boundary("SavedPair", plan.signature, binding.input, { saved: grammars });
+} else if (args.length === 2) {
   const [program, pattern] = args;
   boundary("UserPair", signature(program), patternFromFilter("?" + pattern));
 } else if (args.length) {
-  throw new Error("Expected the K source and the effective input pattern");
+  throw new Error("Expected K source and effective input pattern, or --artifacts directory");
 } else {
   const partial = simpleGrammar(({ choice, dead }) => choice([[], dead("dead"), [{ op: "advance" }]]));
   boundary("RecursiveRow", signature("?<{X item, R next, ...} node, {} stop, ...> = R ()"),

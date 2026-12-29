@@ -70,6 +70,7 @@ const quickTests = [
   "tests/test-kir.mjs",
   "tests/test-factorization.mjs",
   "tests/test-factorization-grammars.mjs",
+  "tests/test-factorization-artifacts.mjs",
   "tests/test-factorization-order.mjs",
   "tests/test-validate-object.mjs",
   "conformance/run.mjs",

@@ -12,6 +12,7 @@ Run the examples below from the repository root after `npm install`.
 | `.kv` | One [textual K value](TEXTUAL_VALUES.md) | `k-parse` reads it, `k-print` writes it to stdout |
 | `.ko` | Compiled executable object with a main relation | `k-compile`, `k`, backend tools |
 | `.klib` | Compiled definitions with no main relation | `k-compile`, `:klib`, `--lib`, `:load` |
+| `factor.kir.json`, `input.cfg`, `output.cfg` | [Monomorphic factor and two grammars with output](../factorization/README.md#export-three-artifacts) | `k-factorize`, `loadFactorArtifacts` |
 | `.kvm` | JSON kVM artifact: polymorphic `KVM-P` template or specialized `KVM` program | `k-compile`, specialization API, backends |
 | `.ktvm` / `.ktvmp` | Textual DSL or JSON kTVM module (`format: "k-tvm"`, version 1) | JavaScript API (`ktvm/`) |
 | `.wasm` | A kVM, kTVM, or uVM module with runner metadata | Engine compilers with `--target=wasm`, `k-wasm-compile`, `k-wasm-run` |
@@ -29,6 +30,7 @@ value is separate from these program artifacts.
 | Installed command | Module from the repository root | Purpose |
 | --- | --- | --- |
 | `k-compile` | `objects/compile.mjs` | Produce a `.ko`, `.klib` or `.kvm` file |
+| `k-factorize` | `factorization/cli.mjs` | Export a closed KIR-P factor and the two boundary grammars for an effective input pattern |
 | `k-inspect-object` | `objects/inspect.mjs` | Summarize an object or library, or export KIR-P with `--kir` |
 | `k-validate-object` | `objects/validate.mjs` | Validate an object or library. Use `--kir` to validate a KIR-P export |
 | `k-decompile` | `objects/decompile.mjs` | Render an object or library as K source |

@@ -6,7 +6,8 @@ import { Value } from "../Value.mjs";
 import { decodeWire, encodeToWire } from "../codecs/runtime/prefix-codec.mjs";
 import { patternFromFilter } from "../codecs/runtime/pattern-k.mjs";
 import {
-  compileFactor, compileKVMFactor, compileKVMWasmFactor, compileUVMFactor, factorize, interpretFactor
+  compileFactor, compileKVMFactor, compileKVMWasmFactor, compileUVMFactor, emitFactorArtifacts,
+  factorize, interpretFactor, loadFactorArtifacts
 } from "../factorization/index.mjs";
 import { useSpecsFor } from "./helpers/cli.mjs";
 
@@ -54,6 +55,11 @@ for (const [type, values] of [
   const y = interpret(decodeWire(input, { eager: true }).value);
   assert.deepEqual(encodeToWire(y, y.pattern), expected);
   assert.deepEqual(direct.execute(input), { status: "OK", wire: expected });
+  const artifacts = emitFactorArtifacts(plan, layout);
+  for (const engine of [compileKVMWasmFactor, compileUVMFactor]) {
+    const loaded = await loadFactorArtifacts(artifacts, engine);
+    assert.deepEqual(loaded.execute(input), { status: "OK", wire: expected });
+  }
   for (const target of targets) {
     assert.deepEqual(target.execute(input), { status: "OK", wire: expected });
     assert.throws(() => target.execute(encodeToWire(unit)), TypeError);

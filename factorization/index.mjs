@@ -3,6 +3,7 @@ import { executeKVM, lowerKIRToKVM } from "../kvm.mjs";
 import { compileKIRToKTVM } from "../ktvm/lower-kir.mjs";
 import { schemasEquivalent } from "../ktvm/schema.mjs";
 import { executeKTVMWire } from "../ktvm/vm.mjs";
+import { readFactorArtifacts } from "./artifacts.mjs";
 import { compileTransformations } from "./grammars.mjs";
 import { compileNativeGrammars } from "./native.mjs";
 import { interpretClosed } from "./interpret.mjs";
@@ -11,6 +12,8 @@ import { prepare, readClosedValue, restore, writeClosedValue } from "./wire.mjs"
 
 export { factorize } from "./factorize.mjs";
 export { compileTransformations };
+export { emitFactorArtifacts } from "./artifacts.mjs";
+export { parseCFG } from "./cfg.mjs";
 export { runSimple } from "./simple.mjs";
 
 // The boundary depends on the joint signature and effective input graph.
@@ -41,6 +44,14 @@ function freezeData(data) {
     for (const part of Object.values(data)) freezeData(part);
   }
   return data;
+}
+
+export function loadFactorArtifacts(files, compile = compileFactor) {
+  const { plan, binding, grammars } = readFactorArtifacts(files);
+  const fixed = freezeData({ binding, grammars });
+  const attach = program => withBoundary(program, program.run, fixed);
+  const program = compile(plan);
+  return program instanceof Promise ? program.then(attach) : attach(program);
 }
 
 // Compile once for a chosen effective graph. Never invoke a C compiler
