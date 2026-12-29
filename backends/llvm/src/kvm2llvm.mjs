@@ -991,12 +991,11 @@ function lowerIntrinsicCall(ctx, name, input, failTarget) {
   }
 
   if (name.startsWith("float64_")) {
-    const rawVal = loadPtrAt(ctx, input, K_VALUE_VARIANT_PAYLOAD_OFFSET, "f64_payload");
-    const fVal = ctx.tempName("f64");
-    ctx.lines.push(`  ${fVal} = load double, ptr ${rawVal}`);
-
     switch (name) {
       case "float64_neg": {
+        const rawVal = loadPtrAt(ctx, input, K_VALUE_VARIANT_PAYLOAD_OFFSET, "f64_payload");
+        const fVal = ctx.tempName("f64");
+        ctx.lines.push(`  ${fVal} = load double, ptr ${rawVal}`);
         const res = ctx.tempName("f64_neg");
         ctx.lines.push(`  ${res} = fneg double ${fVal}`);
         return lowerBoxFloat64(ctx, res);
@@ -1024,8 +1023,12 @@ function lowerIntrinsicCall(ctx, name, input, failTarget) {
   if (name.startsWith("int32_")) {
     const leftPtr = lowerProductGetAt(ctx, input, 0);
     const rightPtr = lowerProductGetAt(ctx, input, 1);
-    const lVal = loadI32At(ctx, leftPtr, K_VALUE_VARIANT_PAYLOAD_OFFSET, "i32_l");
-    const rVal = loadI32At(ctx, rightPtr, K_VALUE_VARIANT_PAYLOAD_OFFSET, "i32_r");
+    const lRaw = loadPtrAt(ctx, leftPtr, K_VALUE_VARIANT_PAYLOAD_OFFSET, "i32_lpayload");
+    const rRaw = loadPtrAt(ctx, rightPtr, K_VALUE_VARIANT_PAYLOAD_OFFSET, "i32_rpayload");
+    const lVal = ctx.tempName("i32_l");
+    const rVal = ctx.tempName("i32_r");
+    ctx.lines.push(`  ${lVal} = load i32, ptr ${lRaw}`);
+    ctx.lines.push(`  ${rVal} = load i32, ptr ${rRaw}`);
 
     switch (name) {
       case "int32_add":

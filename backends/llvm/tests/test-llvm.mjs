@@ -1,5 +1,7 @@
 import assert from "node:assert";
+import { spawnSync } from "node:child_process";
 import { compileObjectBuffer, decodeObject } from "@fraczak/k/object.mjs";
+import { intrinsicDefinitions } from "@fraczak/k/intrinsics.mjs";
 import {
   compileObjectToLLVM,
   compileLLVMArtifactFromKVM,
@@ -296,5 +298,113 @@ const kvmLLVM = compileLLVMArtifactFromKVM(kvmArtifact, {
 assert.match(kvmLLVM, /source_filename = "k-llvm:__main__"/);
 assert.match(kvmLLVM, /define %k_result @k_main/);
 assert.match(kvmLLVM, /store ptr %product_fields\d+, ptr %ptr_slot\d+/);
+
+// Tail self-product optimization must validate all field edge indices BEFORE lowering any child expressions,
+// so falling back to normal product lowering never duplicates IR from earlier fields.
+for (const secondLabel of ["unexpected", "a"]) {
+  const graph = {
+    nodes: [
+      { id: 0, kind: "closed-product", edges: [{ label: "a", target: 1 }, { label: "b", target: 1 }] },
+      { id: 1, kind: "open-union", edges: [{ label: "unique_first_field_tag", target: 0 }, { label: "second_field_tag", target: 0 }] }
+    ]
+  };
+  const fallbackKir = kirP({ op: "ref", ref: "loop", patterns: [0, 0] }, { patternGraph: graph });
+  fallbackKir.rels.loop = {
+    inputPattern: 0,
+    outputPattern: 0,
+    typeDerivation: { status: "converged" },
+    patternGraph: graph,
+    body: {
+      op: "comp",
+      items: [
+        {
+          op: "product",
+          patterns: [0, 0],
+          fields: [
+            { label: "a", expr: { op: "vid", tag: "unique_first_field_tag", patterns: [0, 1] } },
+            { label: secondLabel, expr: { op: "vid", tag: "second_field_tag", patterns: [0, 1] } }
+          ]
+        },
+        { op: "ref", ref: "loop", patterns: [0, 0] }
+      ],
+      patterns: [0, 0]
+    }
+  };
+  const fallbackLLVM = emitLLVMModule(fallbackKir);
+  const labelDef = fallbackLLVM.match(/(@k_label_\d+) = private unnamed_addr constant \[\d+ x i8\] c"unique_first_field_tag\\00"/);
+  assert.ok(labelDef, `expected label global for first field (${secondLabel})`);
+  const labelUses = fallbackLLVM.match(new RegExp(`ptr ${labelDef[1]}\\b`, "g")) || [];
+  assert.equal(
+    labelUses.length,
+    1,
+    `failed lowerTailSelfProduct (${secondLabel}) must not duplicate first field lowering (found ${labelUses.length} uses)`
+  );
+  const asCheck = spawnSync("llvm-as", ["-o", "/dev/null"], { input: fallbackLLVM, encoding: "utf8" });
+  if (!asCheck.error) assert.equal(asCheck.status, 0, asCheck.stderr);
+}
+
+// kVM LLVM intrinsic lowering:
+// - Binary float64_* intrinsics take a 2-field product and must not unbox %input as a unary Float64 variant.
+// - Binary int32_* intrinsics must dereference each Int32 variant's payload pointer before loading i32.
+{
+  const testIntrinsics = ["float64_neg", "float64_add", "float64_sub", "float64_mul", "float64_div", "int32_add", "int32_eq"];
+  const added = [];
+  for (const name of testIntrinsics) {
+    if (!intrinsicDefinitions.has(name)) {
+      intrinsicDefinitions.set(name, { type: "custom", targets: new Set(["llvm"]) });
+      added.push(name);
+    }
+  }
+  try {
+    const compileIntrinsic = (intrinsic) => compileLLVMArtifactFromKVM({
+      entry: "__main__",
+      functions: {
+        __main__: {
+          body: [
+            { op: "call_intrinsic", dest: "%out", src: "%in", intrinsic },
+            { op: "return", src: "%out" }
+          ]
+        }
+      }
+    });
+
+    const negLLVM = compileIntrinsic("float64_neg");
+    assert.match(negLLVM, /%f64_payload\d+ = load ptr, ptr %f64_payload_slot\d+/);
+    assert.match(negLLVM, /fneg double %f64\d+/);
+
+    for (const op of ["float64_add", "float64_sub", "float64_mul", "float64_div"]) {
+      const binLLVM = compileIntrinsic(op);
+      assert.doesNotMatch(
+        binLLVM,
+        /%f64_payload\d+ = load ptr/,
+        `${op} must not unbox product %input at K_VALUE_VARIANT_PAYLOAD_OFFSET`
+      );
+      assert.match(binLLVM, /%f64_lpayload\d+ = load ptr/);
+      assert.match(binLLVM, /%f64_rpayload\d+ = load ptr/);
+      const asCheck = spawnSync("llvm-as", ["-o", "/dev/null"], { input: binLLVM, encoding: "utf8" });
+      if (!asCheck.error) assert.equal(asCheck.status, 0, asCheck.stderr);
+    }
+
+    for (const op of ["int32_add", "int32_eq"]) {
+      const i32LLVM = compileIntrinsic(op);
+      assert.match(
+        i32LLVM,
+        /%i32_lpayload\d+ = load ptr/,
+        `${op} must load Int32 variant payload pointer before loading i32`
+      );
+      assert.match(
+        i32LLVM,
+        /%i32_rpayload\d+ = load ptr/,
+        `${op} must load Int32 variant payload pointer before loading i32`
+      );
+      assert.match(i32LLVM, /load i32, ptr %i32_lpayload\d+/);
+      assert.match(i32LLVM, /load i32, ptr %i32_rpayload\d+/);
+      const asCheck = spawnSync("llvm-as", ["-o", "/dev/null"], { input: i32LLVM, encoding: "utf8" });
+      if (!asCheck.error) assert.equal(asCheck.status, 0, asCheck.stderr);
+    }
+  } finally {
+    for (const name of added) intrinsicDefinitions.delete(name);
+  }
+}
 
 console.log("OK");
