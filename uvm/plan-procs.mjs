@@ -841,6 +841,8 @@ function classifyProcs(procs, chanSchemasMap, schemaNodes) {
     let sawSelfCall = false;
     let allTail = true;
     let allTmc = p.outputs.length === 1 && schemaNodes[chanSchemas.get(outNames[0])].reprClass === "STRUCT";
+    const pendingTail = [];
+    const pendingTmc = [];
 
     function hasSelfCallAnywhere(stmts) {
       for (const s of stmts || []) {
@@ -905,7 +907,7 @@ function classifyProcs(procs, chanSchemasMap, schemaNodes) {
           }
         }
         if (exactMatch) {
-          last._selfMode = "TAIL";
+          pendingTail.push(last);
         } else {
           allTail = false;
           allTmc = false;
@@ -933,19 +935,13 @@ function classifyProcs(procs, chanSchemasMap, schemaNodes) {
             if (holeIndices.length === 1 && schemaNodes[chanSchemas.get(last.dst)].reprClass === "STRUCT") {
               sawSelfCall = true;
               allTail = false;
-              sp._selfMode = "TMC";
-              sp._tmcCons = last;
-              sp._tmcHoleIdx = holeIndices[0];
-              last._elidedByTmc = true;
+              pendingTmc.push({ sp, cons: last, holeIdx: holeIndices[0] });
               return;
             }
           } else if (last.op === "wrap" && last.src === recCh && schemaNodes[chanSchemas.get(last.dst)].reprClass === "STRUCT") {
             sawSelfCall = true;
             allTail = false;
-            sp._selfMode = "TMC";
-            sp._tmcCons = last;
-            sp._tmcHoleIdx = 0;
-            last._elidedByTmc = true;
+            pendingTmc.push({ sp, cons: last, holeIdx: 0 });
             return;
           }
         }
@@ -957,8 +953,20 @@ function classifyProcs(procs, chanSchemasMap, schemaNodes) {
     }
 
     checkTailBlock(p.body);
-    if (allTail && sawSelfCall) return "SELF_TAIL";
-    if (allTmc && sawSelfCall) return "SELF_TMC";
+    if (allTail && sawSelfCall) {
+      for (const sp of pendingTail) sp._selfMode = "TAIL";
+      return "SELF_TAIL";
+    }
+    if (allTmc && sawSelfCall) {
+      for (const sp of pendingTail) sp._selfMode = "TAIL";
+      for (const { sp, cons, holeIdx } of pendingTmc) {
+        sp._selfMode = "TMC";
+        sp._tmcCons = cons;
+        sp._tmcHoleIdx = holeIdx;
+        cons._elidedByTmc = true;
+      }
+      return "SELF_TMC";
+    }
     return "CONT_STACK";
   }
 
@@ -1047,13 +1055,13 @@ export function getStmtOutputs(s) {
   }
 }
 
-function annotatePerceusBlock(stmts, liveAfter) {
+function annotatePerceusBlock(stmts, liveAfter, isTmc = false) {
   let live = new Set(liveAfter);
 
   for (let i = stmts.length - 1; i >= 0; i--) {
     const s = stmts[i];
 
-    if (s._elidedByTmc) {
+    if (isTmc && s._elidedByTmc) {
       // If `s` (`wrap_mux`/`mux`/`wrap`) was fused into the preceding TMC `spawn @self`:
       // its sibling inputs (all except the recursive hole!) are consumed BEFORE `spawn @self`!
       const sp = stmts[i - 1];
@@ -1090,7 +1098,7 @@ function annotatePerceusBlock(stmts, liveAfter) {
 
       // Channels defined inside an arm (as local `chan`s) cannot be live *before* the switch!
       const armLiveIns = armBodies.map(({ body }) => {
-        const rawLive = annotatePerceusBlock(body, live);
+        const rawLive = annotatePerceusBlock(body, live, isTmc);
         return rawLive;
       });
 
@@ -1232,7 +1240,7 @@ export function planProcs(mod, schemaInfo, { providerProcs = [], optimize = true
     const cs = chanSchemasMap.get(p.name);
     const mode = modeByProc.get(p.name);
     const outSet = new Set(p.outputs.map((x) => x.name));
-    const liveAtEntry = annotatePerceusBlock(p.body, outSet);
+    const liveAtEntry = annotatePerceusBlock(p.body, outSet, mode === "SELF_TMC");
     const entryDrops = [];
     const seenIn = new Set();
     for (const inp of p.inputs) {

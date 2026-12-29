@@ -27,6 +27,8 @@ import { parseValue } from "../valueIO.mjs";
 import { compileLibrary, loadLibrary, compileObjectBuffer, decodeObject } from "../object.mjs";
 import { relationPatternPropertyList } from "../kir.mjs";
 import { encodeToWire, decodeWire, readBitsAt } from "../codecs/runtime/prefix-codec.mjs";
+import { compileObjectToKTVM } from "../ktvm/lower-kir.mjs";
+import { optimizeKTVM } from "../ktvm/optimize/index.mjs";
 import { parseModule, compileSchemaExprToPlist, splitWireHeaderOnly } from "../ktvm/index.mjs";
 import { encodeHeaderBitsForPlist } from "../ktvm/wasm/lower-wasm.mjs";
 import { useSpecsFor } from "./helpers/cli.mjs";
@@ -615,6 +617,126 @@ async function testScopedChannelSchemas() {
   }
 }
 
+async function testMixedTmcAndNonTailSelfRecursion() {
+  console.log("  [5b/6] Testing CONT_STACK fallback when earlier arms are TMC- or TAIL-eligible...");
+  const hasStaleSelfAnnotation = (stmts) => {
+    for (const s of stmts || []) {
+      if (s._elidedByTmc || s._selfMode) return true;
+      if (s.op === "switch") {
+        for (const a of s.arms) if (hasStaleSelfAnnotation(a.body)) return true;
+        if (s.defaultBody && hasStaleSelfAnnotation(s.defaultBody)) return true;
+      } else if (s.op === "spec") {
+        for (const b of s.branches) if (hasStaleSelfAnnotation(b.body)) return true;
+      }
+    }
+    return false;
+  };
+
+  // Case 1: TMC-eligible `a` arm followed by non-tail two-call `b` arm -> must be CONT_STACK with no stale annotations.
+  const mixedTmcSource = [
+    "bits[] = < {} _, B 0, B 1 > = B;",
+    "t[] = < { bits[] car, T cdr } a, { T l, T r } b, {} nil > = T;",
+    "f = ?t[] < { /a .car car, /a .cdr f cdr } |a, { /b .r f l, /b .l f r } |b, /nil |nil > ?t[];",
+    "f"
+  ].join("\n");
+  const mixedSchemaMod = parseModule(`
+    ktvm 0.1 mono;
+    schema $bits = union { _: unit, 0: $bits, 1: $bits };
+    schema $t = union {
+      a: product { car: $bits, cdr: $t },
+      b: product { l: $t, r: $t },
+      nil: unit
+    };
+  `);
+  const tPlist = compileSchemaExprToPlist(mixedSchemaMod.schemas[1].expr, mixedSchemaMod.schemas);
+  const kObj = decodeObject(compileObjectBuffer(mixedTmcSource));
+  const lowered = compileObjectToKTVM(kObj, kObj.main || "__main__", tPlist);
+  const optimized = optimizeKTVM(lowered.module, { fuse: false }).module;
+  const plan = planProcs(optimized, analyzeSchemas(optimized));
+  const contProcs = plan.procs.filter((p) => p.mode === "CONT_STACK");
+  assert.ok(contProcs.length >= 1, "mixed TMC + non-tail recursion must classify as CONT_STACK");
+  for (const p of contProcs) {
+    assert.equal(
+      hasStaleSelfAnnotation(p.body),
+      false,
+      `CONT_STACK proc ${p.name} must not retain tentative _elidedByTmc or _selfMode annotations`
+    );
+  }
+
+  const nilVal = Value.variant("nil", UNIT);
+  const b0 = Value.variant("0", Value.variant("_", UNIT));
+  const b1 = Value.variant("1", Value.variant("_", UNIT));
+  const bEmpty = Value.variant("_", UNIT);
+  const sampleInputs = [
+    Value.variant("a", Value.product({
+      car: bEmpty,
+      cdr: Value.variant("a", Value.product({ car: b0, cdr: nilVal }))
+    })),
+    Value.variant("b", Value.product({
+      l: Value.variant("a", Value.product({ car: b1, cdr: nilVal })),
+      r: Value.variant("b", Value.product({
+        l: nilVal,
+        r: Value.variant("a", Value.product({ car: b0, cdr: nilVal }))
+      }))
+    })),
+    nilVal
+  ];
+  const refFn = k.compile(mixedTmcSource);
+
+  for (const target of ["wasm", "llvm"]) {
+    const runner = await compileUVMTarget(mixedTmcSource, tPlist, { target });
+    try {
+      for (let i = 0; i < sampleInputs.length; i++) {
+        const input = sampleInputs[i];
+        const res = await runner.execute(encodeToWire(input, tPlist));
+        assert.equal(res.status, "OK", `mixed TMC/CONT_STACK ${target} case ${i}`);
+        assertSameKValue(res.wire, refFn(input), `mixed TMC/CONT_STACK ${target} output ${i}`);
+        assert.equal(res.stats.liveRcObjects, 0, `mixed TMC/CONT_STACK ${target} RC leak ${i}`);
+      }
+    } finally {
+      await runner.close();
+    }
+  }
+
+  // Case 2: TAIL-eligible arm combined with non-tail arm in both arm orders -> must be CONT_STACK with no stale _selfMode.
+  for (const tailFirst of [true, false]) {
+    const tailArm = "/a .cdr f";
+    const nonTailArm = "{ /b .r f l, /b .l f r } |b";
+    const arms = tailFirst ? `${tailArm}, ${nonTailArm}` : `${nonTailArm}, ${tailArm}`;
+    const tailMixedSource = [
+      "bits[] = < {} _, B 0, B 1 > = B;",
+      "t[] = < { bits[] car, T cdr } a, { T l, T r } b, {} nil > = T;",
+      `f = ?t[] < ${arms}, /nil |nil > ?t[];`,
+      "f"
+    ].join("\n");
+    const tailObj = decodeObject(compileObjectBuffer(tailMixedSource));
+    const tailLowered = compileObjectToKTVM(tailObj, tailObj.main || "__main__", tPlist);
+    const tailOpt = optimizeKTVM(tailLowered.module, { fuse: false }).module;
+    const tailPlan = planProcs(tailOpt, analyzeSchemas(tailOpt));
+    const tailCont = tailPlan.procs.filter((p) => p.mode === "CONT_STACK");
+    assert.ok(tailCont.length >= 1, `mixed TAIL(${tailFirst}) + non-tail must classify as CONT_STACK`);
+    for (const p of tailCont) {
+      assert.equal(
+        hasStaleSelfAnnotation(p.body),
+        false,
+        `CONT_STACK proc ${p.name} (tailFirst=${tailFirst}) must not retain stale _selfMode`
+      );
+    }
+    const tailRefFn = k.compile(tailMixedSource);
+    const runner = await compileUVMTarget(tailMixedSource, tPlist, { target: "llvm" });
+    try {
+      for (let i = 0; i < sampleInputs.length; i++) {
+        const res = await runner.execute(encodeToWire(sampleInputs[i], tPlist));
+        assert.equal(res.status, "OK", `mixed TAIL(${tailFirst})/CONT_STACK case ${i}`);
+        assertSameKValue(res.wire, tailRefFn(sampleInputs[i]), `mixed TAIL(${tailFirst})/CONT_STACK output ${i}`);
+        assert.equal(res.stats.liveRcObjects, 0, `mixed TAIL(${tailFirst})/CONT_STACK RC leak ${i}`);
+      }
+    } finally {
+      await runner.close();
+    }
+  }
+}
+
 async function testStandaloneExecutableCli() {
   console.log("  [6/6] Testing standalone stdio executable exit codes (0=OK, 1=FAILED, 2=MALFORMED)...");
   const scratch = await mkdtemp(path.join(tmpdir(), "k-uvm-cli-"));
@@ -669,6 +791,7 @@ async function main() {
   await testBarrierReadiness();
   await testScopedChannelSchemas();
   await testExhaustiveOrderedChoice();
+  await testMixedTmcAndNonTailSelfRecursion();
   await testStandaloneExecutableCli();
   console.log("All UVM tests passed!");
 }
