@@ -903,7 +903,7 @@ export function compileMonoModuleToUVMC(
     };
 
     for (const s of stmts) {
-      if (s._elidedByTmc) continue;
+      if (!ctx.isCont && s._elidedByTmc) continue;
 
       switch (s.op) {
         case "const_unit":

@@ -915,21 +915,24 @@ export function compileKTVMToC(
       labelToId.set(blk.label, startId);
 
       // Split block around every suspend point so resume never re-executes prior side effects!
+      const SPLIT_AFTER_OPS = new Set(["drain_guard", "dpda_copy", "dpda_coerce", "yield"]);
       const chunks = [];
       let curStmts = [];
+      let needsTrailingState = false;
       for (const s of blk.stmts) {
         if (SUSPEND_OPS.has(s.op) && curStmts.length > 0) {
           chunks.push(curStmts);
-          curStmts = [s];
-        } else {
-          curStmts.push(s);
-          if (s.op === "drain_guard" || s.op === "dpda_copy" || s.op === "dpda_coerce" || s.op === "yield") {
-            chunks.push(curStmts);
-            curStmts = [];
-          }
+          curStmts = [];
+        }
+        curStmts.push(s);
+        needsTrailingState = false;
+        if (SPLIT_AFTER_OPS.has(s.op)) {
+          chunks.push(curStmts);
+          curStmts = [];
+          if (s.op === "yield") needsTrailingState = true;
         }
       }
-      if (curStmts.length > 0 || chunks.length === 0) chunks.push(curStmts);
+      if (curStmts.length > 0 || chunks.length === 0 || needsTrailingState) chunks.push(curStmts);
 
       for (let c = 0; c < chunks.length; c++) {
         const id = nextId++;

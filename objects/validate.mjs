@@ -2,6 +2,7 @@
 
 import fs from "node:fs";
 import { argv, exit, stdin, stdout } from "node:process";
+import { isMainEntrypoint } from "../codecs/runtime/cli-entry.mjs";
 import { decodeObject } from "../object.mjs";
 import { KIR_FORMAT, KIR_VERSION, objectToKIRP } from "../kir.mjs";
 import { isIntrinsic } from "../intrinsics.mjs";
@@ -425,7 +426,7 @@ async function main() {
   stdout.write(`OK ${object.main == null ? "library" : "object"}\n`);
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (isMainEntrypoint(import.meta.url, argv[1])) {
   main().catch((error) => {
     console.error(error.message || String(error));
     usage();

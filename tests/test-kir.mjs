@@ -1,4 +1,9 @@
 import assert from "node:assert";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { compileLibraryBuffer, compileObjectBuffer, decodeObject } from "../object.mjs";
 import { compileKIRToKTVM } from "../ktvm/lower-kir.mjs";
 import { objectToKIRP, resolveRelation, retypeObjectRelation, retypeObjectRelationForBackend } from "../kir.mjs";
@@ -107,6 +112,29 @@ assert(Object.values(libraryKir.rels).some((rel) => rel.body.op === "vid"));
   assert.equal(compileKIRToKTVM(source, canonical, input).entry,
     compileKIRToKTVM(source, "pick", input).entry);
   assert.throws(() => resolveRelation(helperObject, "toString"), /not found/);
+}
+
+{
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "k-kir-symlink-"));
+  try {
+    const kirPath = fileURLToPath(new URL("../kir.mjs", import.meta.url));
+    const linkPath = path.join(tmpDir, "k-kir");
+    const objectPath = path.join(tmpDir, "id.ko");
+    fs.symlinkSync(kirPath, linkPath);
+    fs.writeFileSync(objectPath, compileObjectBuffer("id = (); id", { source: "symlink-kir.k" }));
+
+    const helpRes = spawnSync(process.execPath, [linkPath, "--help"], { encoding: "utf8" });
+    assert.equal(helpRes.status, 0, helpRes.stderr);
+    assert.match(helpRes.stdout, /Usage:/);
+
+    const exportRes = spawnSync(process.execPath, [linkPath, objectPath], { encoding: "utf8" });
+    assert.equal(exportRes.status, 0, exportRes.stderr);
+    const exported = JSON.parse(exportRes.stdout);
+    assert.equal(exported.format, "k-ir");
+    assert.equal(exported.layer, "KIR-P");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 }
 
 console.log("OK");

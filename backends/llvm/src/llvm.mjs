@@ -574,16 +574,21 @@ function lowerTailSelfProduct(ctx, exp, input) {
   if (!Array.isArray(edges) || edges.length !== exp.fields.length) return null;
 
   const seen = new Set();
-  const fields = [];
+  const fieldPlans = [];
   for (const field of exp.fields) {
     const edgeIndex = patternEdgeIndex(ctx, exp.patterns?.[1], field.label);
     if (edgeIndex < 0 || seen.has(edgeIndex)) return null;
     seen.add(edgeIndex);
+    fieldPlans.push({ field, edgeIndex });
+  }
+  if (seen.size !== edges.length) return null;
+
+  const fields = [];
+  for (const { field, edgeIndex } of fieldPlans) {
     const child = lowerExpr(ctx, field.expr, input);
     if (child === false || child == null) return child;
     fields.push({ field, edgeIndex, child });
   }
-  if (seen.size !== edges.length) return null;
 
   for (const { field, edgeIndex, child } of fields) {
     const label = ctx.labelRef(field.label);
