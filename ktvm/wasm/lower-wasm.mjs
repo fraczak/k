@@ -821,23 +821,26 @@ export function compileKTVMToWat(mod, { entry = null } = {}) {
       const startPc = states.length;
       labelToPc.set(b.label, startPc);
 
+      const SPLIT_AFTER_OPS = new Set(["drain_guard", "dpda_copy", "dpda_coerce", "yield"]);
       const segs = [];
       let cur = [];
+      let needsTrailingState = false;
       for (const s of b.stmts) {
         if (SUSPEND_OPS.has(s.op) && cur.length > 0) {
           segs.push(cur);
-          cur = [s];
-        } else {
-          cur.push(s);
-          // After `drain_guard`/`dpda_copy`/`dpda_coerce`/`yield`, also split so the next
-          // statement has its own PC when resuming after completion or yield!
-          if (s.op === "drain_guard" || s.op === "dpda_copy" || s.op === "dpda_coerce" || s.op === "yield") {
-            segs.push(cur);
-            cur = [];
-          }
+          cur = [];
+        }
+        cur.push(s);
+        needsTrailingState = false;
+        // After `drain_guard`/`dpda_copy`/`dpda_coerce`/`yield`, also split so the next
+        // statement (or terminator after `yield`) has its own PC when resuming!
+        if (SPLIT_AFTER_OPS.has(s.op)) {
+          segs.push(cur);
+          cur = [];
+          if (s.op === "yield") needsTrailingState = true;
         }
       }
-      if (cur.length > 0 || segs.length === 0) segs.push(cur);
+      if (cur.length > 0 || segs.length === 0 || needsTrailingState) segs.push(cur);
 
       for (let i = 0; i < segs.length; i++) {
         const pc = states.length;

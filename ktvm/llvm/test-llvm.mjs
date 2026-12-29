@@ -37,6 +37,7 @@ import {
   isClangAvailable,
   parseModule
 } from "../index.mjs";
+import { compileKTVMToC } from "./lower-c.mjs";
 
 if (!isClangAvailable("clang")) {
   console.log("SKIP: clang not found in PATH; skipping kTVM C/LLVM native test suite.");
@@ -514,6 +515,118 @@ try {
       Buffer.compare(Buffer.from(res.wire), Buffer.from(expectedWire)),
       0,
       "Fixed-width DPDA skip/copy + demux/drain output wire mismatch"
+    );
+  });
+
+  await test("Native kernel state splitting preserves post-yield statements, block-ending yield, and post-dpda_copy splits", async () => {
+    const bitPat = [
+      ["closed-union", [["0", 1], ["1", 1]]],
+      ["closed-product", []]
+    ];
+    const inWire = encodeToWire(Value.variant("1", UNIT), bitPat);
+
+    // 1. Non-empty chunk before `yield` followed by `push_bits` and another suspending op (`shift_bits`):
+    //    yielding MUST resume at the statement immediately after `yield`, NOT skip it!
+    const midYieldMod = parseModule(`
+      ktvm 0.1 mono entry @main;
+      schema $bit = union { 0: unit, 1: unit };
+      schema $tri = product { a: $bit, b: $bit, c: $bit };
+      kernel @prod(%in: $bit) -> (%mid: $tri) {
+        entry:
+          push_bits %mid, 0b0, 1;
+          yield %mid, 1;
+          push_bits %mid, 0b1, 1;
+          shift_bits %in, 1;
+          push_bits %mid, 0b0, 1;
+          close %mid;
+          retire;
+      }
+      kernel @cons(%mid: $tri) -> (%out: $tri) {
+        entry:
+          %t = peek_bits %mid, @0, 3 else err;
+          dpda_copy %mid -> %out : $tri;
+          close %out;
+          retire;
+        err:
+          fail;
+      }
+      proc @main(%in: $bit) -> (%out: $tri) {
+        chan %mid : $tri;
+        exec @prod(%in) -> (%mid);
+        exec @cons(%mid) -> (%out);
+      }
+    `);
+    const midExpected = executeKTVMWire(midYieldMod, inWire, { validate: true });
+    assert.equal(midExpected.status, "OK");
+    const midExe = path.join(tmpDir, "kernel_mid_yield.exe");
+    compileKTVMToExecutable(midYieldMod, midExe, { optimize: false });
+    const midActual = executeKTVMExecutable(midExe, inWire);
+    assert.equal(midActual.status, "OK", "post-yield push_bits must not be skipped on yield");
+    assert.equal(Buffer.compare(Buffer.from(midActual.wire), Buffer.from(midExpected.wire)), 0);
+
+    // 2. `yield` as the final statement before `goto`:
+    //    consumer peeks 2 bits while producer has pushed only 1 bit -> resuming after yield
+    //    MUST advance to the terminator (`goto emit_rest`) instead of re-executing `yield` forever!
+    const tailYieldMod = parseModule(`
+      ktvm 0.1 mono entry @main;
+      schema $bit = union { 0: unit, 1: unit };
+      schema $pair = product { a: $bit, b: $bit };
+      kernel @prod(%in: $bit) -> (%mid: $pair) {
+        entry:
+          push_bits %mid, 0b1, 1;
+          yield %mid, 1;
+          goto emit_rest;
+        emit_rest:
+          shift_bits %in, 1;
+          push_bits %mid, 0b0, 1;
+          close %mid;
+          retire;
+      }
+      kernel @cons(%mid: $pair) -> (%out: $pair) {
+        entry:
+          %t = peek_bits %mid, @0, 2 else err;
+          dpda_copy %mid -> %out : $pair;
+          close %out;
+          retire;
+        err:
+          fail;
+      }
+      proc @main(%in: $bit) -> (%out: $pair) {
+        chan %mid : $pair;
+        exec @prod(%in) -> (%mid);
+        exec @cons(%mid) -> (%out);
+      }
+    `);
+    const tailExpected = executeKTVMWire(tailYieldMod, inWire, { validate: true });
+    assert.equal(tailExpected.status, "OK");
+    const tailExe = path.join(tmpDir, "kernel_tail_yield.exe");
+    compileKTVMToExecutable(tailYieldMod, tailExe, { optimize: false });
+    const tailActual = executeKTVMExecutable(tailExe, inWire, { quota: { maxSteps: 200 } });
+    assert.equal(tailActual.status, "OK", "block-ending yield must resume at terminator without livelock");
+    assert.equal(Buffer.compare(Buffer.from(tailActual.wire), Buffer.from(tailExpected.wire)), 0);
+
+    // 3. `dpda_copy` after a non-empty chunk MUST still split before the following statement in lowered C.
+    const dpdaSplitMod = parseModule(`
+      ktvm 0.1 mono entry @k;
+      schema $bit = union { 0: unit, 1: unit };
+      schema $tri = product { a: $bit, b: $bit, c: $bit };
+      kernel @k(%in: $bit) -> (%out: $tri) {
+        entry:
+          push_bits %out, 0b0, 1;
+          dpda_copy %in -> %out : $bit;
+          push_bits %out, 0b1, 1;
+          close %out;
+          retire;
+      }
+    `);
+    const { cSource } = compileKTVMToC(dpdaSplitMod);
+    const stateBlocks = cSource.match(/^L_\d+: \{[\s\S]*?^\}/gm) || [];
+    const dpdaState = stateBlocks.find((blk) => blk.includes("ktvm_k_dpda_copy"));
+    assert.ok(dpdaState, "lowered C must contain dpda_copy state");
+    assert.doesNotMatch(
+      dpdaState,
+      /ktvm_bd_push_bits/,
+      "dpda_copy after push_bits must be isolated from preceding and following push_bits statements"
     );
   });
 } finally {

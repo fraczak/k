@@ -40,6 +40,7 @@ import {
   parseModule,
   specializeKTVM
 } from "../index.mjs";
+import { compileKTVMToWat } from "./lower-wasm.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const readSrc = (rel) => fs.readFileSync(path.join(root, rel), "utf8");
@@ -431,6 +432,119 @@ await test("Wasm strict mux->demux fusion & spec commit release keep Karatsuba &
   const djRes = djRun.executeWire(encodeToWire(textToStringValue(`[${items}]`), djPat), { decodeValue: false });
   assert.equal(djRes.status, "OK");
   assert.ok(djRes.telemetry.peakBitDequeBytes <= 65536, `expected linear djson peakBitDequeBytes <= 64 KiB, got ${djRes.telemetry.peakBitDequeBytes}`);
+});
+
+await test("Wasm kernel state splitting preserves post-yield statements, block-ending yield, and post-dpda_copy splits", async () => {
+  const bitPat = [
+    ["closed-union", [["0", 1], ["1", 1]]],
+    ["closed-product", []]
+  ];
+  const inWire = encodeToWire(Value.variant("1", UNIT), bitPat);
+
+  // 1. Non-empty chunk before `yield` followed by `push_bits` and another suspending op (`shift_bits`):
+  const midYieldMod = parseModule(`
+    ktvm 0.1 mono entry @main;
+    schema $bit = union { 0: unit, 1: unit };
+    schema $tri = product { a: $bit, b: $bit, c: $bit };
+    kernel @prod(%in: $bit) -> (%mid: $tri) {
+      entry:
+        push_bits %mid, 0b0, 1;
+        yield %mid, 1;
+        push_bits %mid, 0b1, 1;
+        shift_bits %in, 1;
+        push_bits %mid, 0b0, 1;
+        close %mid;
+        retire;
+    }
+    kernel @cons(%mid: $tri) -> (%out: $tri) {
+      entry:
+        %t = peek_bits %mid, @0, 3 else err;
+        dpda_copy %mid -> %out : $tri;
+        close %out;
+        retire;
+      err:
+        fail;
+    }
+    proc @main(%in: $bit) -> (%out: $tri) {
+      chan %mid : $tri;
+      exec @prod(%in) -> (%mid);
+      exec @cons(%mid) -> (%out);
+    }
+  `);
+  const midExpected = executeKTVMWire(midYieldMod, inWire, { validate: true });
+  assert.equal(midExpected.status, "OK");
+  const midRunner = await instantiateKTVMWasm(await compileKTVMToWasm(midYieldMod));
+  const midActual = midRunner.executeWire(inWire);
+  assert.equal(midActual.status, "OK", "post-yield push_bits must not be skipped on yield in Wasm");
+  assert.equal(Buffer.compare(Buffer.from(midActual.wire), Buffer.from(midExpected.wire)), 0);
+
+  // 2. Block-ending `yield` before `goto`: Wasm must actually emit the yield return (`return (i32.const 2)`)
+  //    AND resume cleanly at the terminator without livelock.
+  const tailYieldMod = parseModule(`
+    ktvm 0.1 mono entry @main;
+    schema $bit = union { 0: unit, 1: unit };
+    schema $pair = product { a: $bit, b: $bit };
+    kernel @prod(%in: $bit) -> (%mid: $pair) {
+      entry:
+        push_bits %mid, 0b1, 1;
+        yield %mid, 1;
+        goto emit_rest;
+      emit_rest:
+        shift_bits %in, 1;
+        push_bits %mid, 0b0, 1;
+        close %mid;
+        retire;
+    }
+    kernel @cons(%mid: $pair) -> (%out: $pair) {
+      entry:
+        %t = peek_bits %mid, @0, 2 else err;
+        dpda_copy %mid -> %out : $pair;
+        close %out;
+        retire;
+      err:
+        fail;
+    }
+    proc @main(%in: $bit) -> (%out: $pair) {
+      chan %mid : $pair;
+      exec @prod(%in) -> (%mid);
+      exec @cons(%mid) -> (%out);
+    }
+  `);
+  const { wat: tailWat } = compileKTVMToWat(tailYieldMod);
+  assert.match(tailWat, /\(return \(i32\.const 2\)\)/, "block-ending yield must emit cooperative STEP_YIELDED return in Wasm");
+  const tailExpected = executeKTVMWire(tailYieldMod, inWire, { validate: true });
+  assert.equal(tailExpected.status, "OK");
+  const tailRunner = await instantiateKTVMWasm(await compileKTVMToWasm(tailYieldMod));
+  const tailActual = tailRunner.executeWire(inWire, { quota: { maxSteps: 200 } });
+  assert.equal(tailActual.status, "OK", "block-ending yield must resume at terminator without livelock in Wasm");
+  assert.equal(Buffer.compare(Buffer.from(tailActual.wire), Buffer.from(tailExpected.wire)), 0);
+
+  // 3. `dpda_copy` after a non-empty chunk MUST be isolated in its own state before the following statement.
+  const dpdaSplitMod = parseModule(`
+    ktvm 0.1 mono entry @k;
+    schema $bit = union { 0: unit, 1: unit };
+    schema $tri = product { a: $bit, b: $bit, c: $bit };
+    kernel @k(%in: $bit) -> (%out: $tri) {
+      entry:
+        push_bits %out, 0b0, 1;
+        dpda_copy %in -> %out : $bit;
+        push_bits %out, 0b1, 1;
+        close %out;
+        retire;
+    }
+  `);
+  const { wat: dpdaWat } = compileKTVMToWat(dpdaSplitMod);
+  const dpdaFn = dpdaWat.slice(dpdaWat.indexOf("(func $k_"));
+  const dpdaIdx = dpdaFn.indexOf("call $k_dpda_copy");
+  assert.ok(dpdaIdx >= 0, "lowered WAT must contain call $k_dpda_copy");
+  const stateStart = dpdaFn.lastIndexOf("(br $dispatch)", dpdaIdx);
+  const stateEnd = dpdaFn.indexOf("(br $dispatch)", dpdaIdx);
+  const dpdaStateBody = dpdaFn.slice(stateStart >= 0 ? stateStart : 0, stateEnd >= 0 ? stateEnd : dpdaFn.length);
+  assert.doesNotMatch(
+    dpdaStateBody,
+    /call \$bd_push_bits/,
+    "dpda_copy after push_bits must be isolated from preceding and following push_bits statements in Wasm"
+  );
 });
 
 console.log(`\nMilestone 4 WebAssembly Results: ${passed} passed, ${failed} failed.`);
