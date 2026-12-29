@@ -1,9 +1,8 @@
 #!/usr/bin/env node
 
 import fs from "node:fs";
-import path from "node:path";
 import { argv, exit, stdin, stdout } from "node:process";
-import { fileURLToPath } from "node:url";
+import { isMainEntrypoint } from "./codecs/runtime/cli-entry.mjs";
 import { compileObject, decodeObject, hydrateObject } from "./object.mjs";
 import { exportPatternGraph } from "./codecs/runtime/codec.mjs";
 import { patternToPropertyList } from "./codecs/runtime/pattern-json.mjs";
@@ -659,7 +658,7 @@ async function readStdinBytes() {
 }
 
 function isMainModule() {
-  return argv[1] != null && path.resolve(argv[1]) === fileURLToPath(import.meta.url);
+  return isMainEntrypoint(import.meta.url, argv[1]);
 }
 
 async function main() {

@@ -42,8 +42,13 @@ function run(name, args = [], input) {
 }
 
 try {
+  const binDir = path.join(scratch, "bin");
+  fs.mkdirSync(binDir, { recursive: true });
   for (const name of Object.keys(manifest.bin)) {
     assert.ok(run(name, ["--help"]).length > 0, `${name} help`);
+    const link = path.join(binDir, name);
+    fs.symlinkSync(path.join(packageDir, manifest.bin[name]), link);
+    assert.ok(runProgram(process.execPath, [link, "--help"]).length > 0, `${name} symlink help`);
   }
 
   const { default: k } = await import(pathToFileURL(path.join(packageDir, "index.mjs")));
