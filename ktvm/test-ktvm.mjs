@@ -1922,6 +1922,68 @@ test("Unified SchemaCursor, BitDeque node-list getters, and scanBufferAlignedOff
     scanBufferAlignedOffset(new Uint8Array([0]), 0, zeroUnionCycle, [0], { mode: "value" }).ok,
     false
   );
+  // A completed sibling is no longer an ancestor, even at the same bit.
+  const siblings = [
+    ["closed-product", [["a", 1], ["b", 1]]],
+    ["closed-union", [["only", 2]]],
+    ["closed-product", []]
+  ];
+  const atEnd = scanBufferAlignedOffset(new Uint8Array([0]), 8, siblings);
+  assert.equal(atEnd.ok, true);
+  assert.equal(atEnd.bitOffset, 8);
+  const mixedCycle = [siblings[0], ["closed-union", [["again", 0]]]];
+  assert.equal(scanBufferAlignedOffset(new Uint8Array(0), 0, mixedCycle).ok, false);
+});
+
+// Compute the least payload languages by set union and concatenation.
+// Truncating after four bits is exact for these queries since neither
+// operation can shorten a word. No traversal or cycle check is involved.
+test("Packed value ends agree with the finite languages of 900 two-node layouts", () => {
+  const words = n => Array.from({ length: 2 ** n }, (_, i) => (2 ** n + i).toString(2).slice(1));
+  const labels = ["a", "b", "c"];
+  const nodes = [];
+  for (let n = 0; n <= labels.length; n++) {
+    for (const targets of words(n)) {
+      const edges = labels.slice(0, n).map((label, i) => [label, Number(targets[i])]);
+      nodes.push(["closed-product", edges], ["closed-union", edges]);
+    }
+  }
+  const tags = [[], [""], ["0", "1"], ["00", "01", "10"]];
+  const inputs = [0, 1, 2, 3, 4].flatMap(words);
+  function language(layout) {
+    const sets = [new Set(), new Set()];
+    let changed;
+    do {
+      changed = false;
+      layout.forEach(([kind, edges], id) => {
+        let values = [""];
+        if (kind === "closed-product") {
+          for (const [, child] of edges) {
+            values = values.flatMap(x => [...sets[child]].map(y => x + y)).filter(x => x.length <= 4);
+          }
+        } else {
+          values = edges.flatMap(([, child], i) => [...sets[child]].map(y => tags[edges.length][i] + y));
+        }
+        for (const value of values) {
+          if (value.length <= 4 && !sets[id].has(value)) {
+            sets[id].add(value);
+            changed = true;
+          }
+        }
+      });
+    } while (changed);
+    return [...sets[0]];
+  }
+  for (const a of nodes) for (const b of nodes) {
+    const layout = [a, b];
+    const values = language(layout);
+    for (const input of inputs) {
+      const word = values.find(x => input.startsWith(x));
+      const bytes = Uint8Array.of(parseInt(("101" + input).padEnd(8, "1"), 2));
+      const scan = scanBufferAlignedOffset(bytes, 3, layout, 0, { totalBits: 3 + input.length });
+      assert.equal(scan.ok ? scan.bitOffset : null, word === undefined ? null : 3 + word.length);
+    }
+  }
 });
 
 // --- Summary ---

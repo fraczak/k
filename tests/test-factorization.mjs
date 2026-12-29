@@ -437,6 +437,10 @@ const nth = `
     assert.throws(() => read([["closed-union", [["loop", 0]]]]), /Zero-bit cycle/);
     assert.throws(() => read([["closed-product", [["loop", 0]]]]), /Zero-bit cycle/);
     assert.throws(() => read([["any", []]]), /unresolved/);
+    // Binding can solve a free node in the header, but the transmitted
+    // payload still has no encoding at that node.
+    const expectUnit = fixture("?{} ()").program;
+    assert.throws(() => expectUnit.prepare(frameEnvelopedWire([["any", []]], bits)), /unresolved/);
     assert.throws(() => read([["closed-union", []]]), /Invalid input tag/);
     assert.throws(() => read([["closed-product", [["b", 1], ["a", 1]]], ["closed-product", []]]),
       /wire order/);
@@ -467,4 +471,88 @@ const nth = `
   }
   assert.equal(count, 512);
   console.log("All 512 open union cases on four tags agree with the interpreter and set union.");
+}
+
+// Check each wire transformation in isolation. In particular a failure of
+// preparation must not be mistaken for a depth limit in a compiled engine.
+{
+  const { program } = fixture("?<{} end, L next> = L ()");
+  const end = variant("end", unit);
+  let chain = end;
+  for (let i = 0; i < 20000; i++) chain = variant("next", chain);
+  const deep = frame(chain, program.inputPattern);
+  const shallow = program.prepare(frame(end, program.inputPattern));
+  assert.deepEqual(program.restore(shallow, deep), deep);
+  assert.deepEqual(program.prepare(deep).wire, deep);
+
+  // The same chain can instead be carried as one saved span.
+  const identity = fixture("()").program;
+  const hidden = identity.prepare(deep);
+  assert.equal(hidden.entries.length, 1);
+  assert.equal(hidden.entries[0].end - hidden.entries[0].start, 20001);
+  assert.deepEqual(identity.restore(hidden, hidden.wire), deep);
+  console.log("Deep listed and hidden values pass through both wire transformations.");
+}
+
+// The closed result is an internal wire contract. A header with different
+// wire order would change the meaning of an ordinal even with the same labels.
+{
+  const { program } = fixture("?bit[] ()");
+  const input = frame(bit(0), program.inputPattern);
+  const prepared = program.prepare(input);
+  // The payload shares a byte with the end of this header.
+  const one = frame(bit(1), program.inputPattern);
+  assert.notEqual(splitWireHeaderOnly(input).headerBitLen % 8, 0);
+  assert.deepEqual(program.restore(prepared, input), input);
+  assert.deepEqual(program.restore(prepared, one), one);
+  // Splitting the shared unit node changes the header, preserving the layout.
+  const split = [["closed-union", [["0", 1], ["1", 2]]], ["closed-product", []], ["closed-product", []]];
+  assert.deepEqual(program.restore(prepared, frame(bit(1), split)), one);
+  const reversed = [["closed-union", [["1", 1], ["0", 1]]], ["closed-product", []]];
+  assert.throws(() => program.restore(prepared, frame(bit(0), reversed)), /wire order/);
+  const open = pattern("<{} 0, {} 1, ...>");
+  assert.throws(() => program.restore(prepared, frame(bit(0), open)), /closed pattern/);
+  assert.throws(() => program.restore(prepared, Buffer.concat([input, Buffer.of(0)])), /padding/);
+  const badPadding = Buffer.from(input);
+  badPadding[badPadding.length - 1] |= 1;
+  assert.throws(() => program.restore(prepared, badPadding), /padding/);
+  assert.throws(() => program.restore(prepared, input.subarray(0, -1)), /Truncated/);
+}
+
+// Round-trip law at a shared port. Derive the expected header and payload
+// independently. Every saved item and extra field takes zero bits at its
+// source, but one bit after the two occurrences of R have been unified.
+{
+  const { program } = fixture("?{<{X item, R next, ...} node, {} stop, ...> = R left, R right} ()");
+  const source = pattern(`{
+    <{{<{} a, ...> bit} a, <{} a, ...> item, L next, {} next_, ...} node, {} end, ...> = L left,
+    <{{<{} z, ...> bit} a, <{} z, ...> item, M next, {} next_, ...} node, {} stop_, ...> = M right
+  }`);
+  const chain = (length, label, end) => {
+    const item = variant(label, unit);
+    let next = variant(end, unit);
+    for (let i = 0; i < length; i++) {
+      next = variant("node", product({ a: product({ bit: item }), item, next, next_: unit }));
+    }
+    return next;
+  };
+  for (let n = 0; n <= 3; n++) {
+    for (let m = 0; m <= 3; m++) {
+      // Either visited row suffices to close their common image.
+      const open = n + m === 0 ? ", ..." : "";
+      const target = pattern(`{
+        <{} end, {{<{} a, {} z, ...> bit} a, <{} a, {} z, ...> item,
+          R next, {} next_${open}} node, {} stop, {} stop_, ...> = R left, R right
+      }`);
+      const value = product({ left: chain(n, "a", "end"), right: chain(m, "z", "stop_") });
+      const input = frame(value, source);
+      payload(input, "1".repeat(n) + "0" + "0".repeat(m) + "1");
+      const prepared = program.prepare(input);
+      assert.equal(prepared.entries.length, 2 * (n + m) + 2);
+      const result = program.restore(prepared, prepared.wire);
+      assert.deepEqual(result, frame(value, target));
+      payload(result, "0100".repeat(n) + "00" + "0111".repeat(m) + "11");
+    }
+  }
+  console.log("16 recursive round trips with variables, remainders and unlisted variants.");
 }

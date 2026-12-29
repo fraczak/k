@@ -56,7 +56,8 @@ if (result.status === "OK") {
 `program.execute(input)` combines these steps. Keep the preparation for
 each invocation with its own result. It owns a snapshot of the input frame.
 The closed program receives only the prepared frame. The plan contains
-plain data and can be saved as JSON. All engines provide the same
+plain data and can be saved as JSON. Treat a compiled plan and its
+patterns as immutable. All engines provide the same
 `bind`, `prepare`, `run`, `restore` and `execute` operations.
 
 ## Choosing an engine
@@ -145,17 +146,19 @@ contains a header `P` and bits encoding a value `v` under `P`.
    at the output gives `T`. To inspect this step alone, use
    `program.bind(S).output`. This pattern-only operation expects the
    effective pattern. Use `program.prepare(input).binding` for a wire frame.
-3. **Prepare the input.** [prepare](wire.mjs) reads the original bits
-   under `S` and writes the closed input under the closure of `A`.
+   A successful binding determines the [two simple grammars](#simple-functions).
+3. **Prepare the input.** [prepare](wire.mjs) runs the input grammar
+   on the original bits under `S`. The allocator writes the prepared
+   bits under the closure of `A`.
    It assigns a handle to each occurrence of
    a variable, each unlisted variant and each open product pattern's
    remaining fields. Every saved span records
    a source node and a half-open interval of bit offsets from the beginning
    of the frame. A variant span includes its tag. A product remainder maps
    field labels to spans, which can be separated on the wire.
-4. **Restore and recode.** [restore](wire.mjs) reads the closed result
-   under the closure of `B`. It resolves handles and merges fields in
-   destination order. For every saved span the existing kTVM coercion
+4. **Restore and recode.** [restore](wire.mjs) runs the output grammar
+   on the closed result under the closure of `B`. The resolver looks up
+   handles and merges fields in destination order. For every saved span the existing kTVM coercion
    reads the source layout and writes the destination layout. The final
    envelope contains exactly `T`, including unvisited alternatives.
 
@@ -165,6 +168,290 @@ is unlisted in the signature. The input transducer saves the whole variant
 and emits the private alternative with its handle. Unification gives
 `T` with tags `a,b,y,z`. Restoration emits `11` for `z` where its source
 ordinal occupied just `1`. The same rule applies inside a saved subtree.
+
+## Simple functions
+
+Fix the joint signature, the effective input graph `S` and its binding.
+The [grammar generator](grammars.mjs) constructs two simple functions
+$p$ and $q$. Their outputs are words over finite instruction alphabets.
+For source payload $b$, closed result payload $c$ and retained record $E$,
+
+$$
+  (\widehat b,E)=\operatorname{allocate}(b,p(b)),\qquad
+  b_{\rm out}=\operatorname{resolve}(q(c),E).
+$$
+
+Here $E$ includes the original frame, the binding and the table. The
+[interpreter](simple.mjs) sends each output letter to the corresponding
+[action routine](actions.mjs) as soon as it becomes the leftmost letter.
+The allocator and resolver never influence rule selection. In particular
+the number and contents of the saved spans are absent from both grammars.
+Header decoding, determining the visited products and unification precede
+this construction. Framing and padding checks belong to the wire driver.
+
+**Representation.** A mixed word is an array. An object `{ read: i }`
+denotes a nonterminal with at most one rule for each input bit in
+`rules[i]`. Reading one bit replaces the leftmost nonterminal by the
+selected mixed word. A missing rule rejects the payload. Objects with
+an `op` are output letters. The fixed `start` word may yield letters even
+on empty input. An object `{ word: j }` abbreviates the finite word
+`words[j]`. Products concatenate words in field order and singleton
+choices require no input. The generator replaces cycles of compulsory
+references by nonterminals with no rules. The remaining abbreviations
+form a DAG. Recursion through a production always consumes a bit.
+
+**Input.** Each input word is indexed by a source node and a signature
+node, or by a source node alone for a hidden subtree. For example, take
+`?list[X] ()` with `X` instantiated by a bit. With `cons` encoded as
+`0` and `nil` as `1`, the input rules expand to
+
+```text
+L --0--> advance emit0 begin X end L
+L --1--> advance emit1
+X --0--> advance
+X --1--> advance
+```
+
+Here `begin` carries the role and source node. The allocator counts
+`advance` letters to recover the cursor, reserves a fresh handle at
+`begin` and records its end at `end`. For an unlisted variant, the
+grammar emits `begin` before the advances for the source ordinal, so
+the span includes that ordinal. At an open product, `open` starts a map,
+`fbegin` and `fend` delimit each extra field and `close` allocates one
+handle for the map, even if empty.
+
+**Output.** Each output word is indexed by a signature node and its
+destination node. Both grammars use `emit` to write a literal bit.
+Between `lookup` and `end_lookup` the grammar copies a handle code one
+bit at a time. The resolver checks its spelling and role, then recodes
+the referenced span. For an open product the grammar emits `popen`,
+then lists the fields in destination order, inserting a `gap` for each
+extra field. A gap consumes no input. After `pclose` the grammar copies
+the trailing remainder handle. At `end_prod` the resolver fills that
+row's gaps. Nested rows share a sequence of pending writes, flushed
+when the outermost row is complete.
+
+**Inspection.** With the `program`, `input` and `prepared` from the
+[example](#try-it), the following collects the input instruction word.
+
+```js
+import { runSimple } from "./factorization/index.mjs";
+import { splitWireHeaderOnly } from "./ktvm/wire.mjs";
+
+const actions = [];
+const start = splitWireHeaderOnly(input).headerBitLen;
+const end = runSimple(prepared.grammars.input, input, start, a => actions.push(a));
+console.log(end - start, actions);
+```
+
+`runSimple` returns the first bit offset after one complete payload.
+For the output word use `prepared.grammars.output` and the closed
+result frame with its own header length. Both grammars are plain data.
+With a known effective graph one can generate them before supplying
+the payload using `compileTransformations(program.signature, program.bind(S))`.
+The default interpreter regenerates them at each preparation. The
+[grammar tests](../tests/test-factorization-grammars.mjs) run the serialized
+rules independently of the action routines.
+
+## Native grammars
+
+The closed factor depends on the signature alone. The two grammars also
+depend on the effective graph `S`. To compile both for one known `S`,
+continue the [example](#try-it) with the following code.
+
+```js
+import { compileNativeBoundary } from "./factorization/index.mjs";
+
+const native = compileNativeBoundary(program, prepared.binding.input);
+const answer = native.execute(input);
+console.log(answer.wire.equals(reference.wire)); // true
+```
+
+One can also supply `S` directly before any payload is available.
+Each call to `compileNativeBoundary` builds one native module. Reuse the
+returned program across calls. At each preparation the driver checks the
+wire order, closes visited products and requires the same effective graph,
+including node numbers and edge order. Two payloads with the same raw
+header can require different grammars. A mismatch raises a type error
+before entering native code. The driver never starts a compiler on receipt
+of a frame. Use explicit compilation for a bounded set of trusted layouts
+because loaded modules can remain resident for the life of the process.
+
+The [lowering](simple-c.mjs) gives each symbol an instruction address.
+A block is the list of addresses of a mixed word in reverse order.
+The [C11 loop](simple.c) pops the last address and executes one generated
+case. An abbreviation pushes its block. A read consumes one bit, most
+significant bit first, and pushes the selected block. A letter emits an
+action number. A dead rule rejects before reading. The C code contains
+only internal numbers, so arbitrary labels stay in the host action table.
+`emitSimpleC([p, q])` returns the standalone C source and its action and
+error tables. Entry 0 runs `p` and entry 1 runs `q`.
+
+The [Node bridge](simple-node.c) snapshots the bytes for a run and forwards
+up to 1,024 action numbers per callback, including the final prefix before
+a grammar error. Each run owns its stack. The [host](actions.mjs) still
+allocates handles, fills gaps and recodes spans. The closed computation
+uses the original engine. For the [native test](../tests/test-factorization-native.mjs)
+use a POSIX host, a C11 compiler (`CC`, default `clang`) and Node-API headers
+(`NODE_INCLUDE_DIR` can point to the directory containing `node_api.h`).
+The optional third argument accepts `{ compiler, nodeInclude }`.
+
+## Mechanized checks
+
+With the K parsers generated and Lean 4.19 installed, run
+`./formal/check-grammars.sh` from the repository root.
+
+**What is proved.** Fix the joint signature, effective source graph and
+bound output graph, with each list of edges in wire order. The proof
+starts with the payload bits. It allows arbitrary bit offsets and untouched
+suffixes. The following statements hold for every pair of rule and
+instruction tables passing the corresponding checks.
+
+* [`checked_input`](../formal/BoundaryInstance.lean) applies to every
+  finite payload fitting its effective input node. The machine stops at
+  the first unread bit with precisely the closed bits and span table of
+  [`Pre`](../formal/BoundaryInput.lean). The
+  [domain proof](../formal/BoundaryDomain.lean) constructs a preprocessing
+  result from the payload and local compatibility of paired nodes.
+* [`Pre.closed` and `Post.closed`](../formal/BoundaryClosed.lean) use one
+  definition of the closed encoding. Removing extra fields must leave
+  exactly the listed labels and roles in wire order. The closed payload
+  of an open product then ends with one remainder handle, even when
+  there are no extra fields.
+* [`Rules.output_correct`](../formal/BoundaryCheck.lean) applies to every
+  closed result admitting [`Post`](../formal/BoundaryOutput.lean).
+  This requires the selected tags, handle roles, row fields and recodings
+  to be valid. The machine produces the specified destination bits with
+  no outstanding row or lookup. The closed factor may drop, reorder or
+  reuse handles.
+  The output proof is independent of how the closed result was computed.
+* [`checked_roundtrip`](../formal/BoundaryInstance.lean) composes the two
+  machines at a shared port. For a closed factor that returns the prepared
+  payload unchanged, the restored payload encodes the same value in the
+  image of the source graph. [`Same`](../formal/BoundaryRoundtrip.lean)
+  relates the two encodings by equal product fields and selected labels.
+  The graph map must preserve closed products and listed union edges.
+  The supplied span recoder must satisfy `Faithful`, meaning that on a
+  bounded, well-typed slice it returns the encoding of that same value
+  at the mapped node.
+
+**From patterns to rules.** [BoundaryGrammar](../formal/BoundaryGrammar.lean)
+generates the mixed words associated with each ordinal from the graphs.
+The width is the least $k$ for which the number of alternatives is at
+most $2^k$. The input proof counts advances, including the delayed ones
+inside an unlisted tag's span. The output proof interprets pending writes
+as a function of the fields supplied by the trailing handle. This keeps
+each gap at its destination position through nested products.
+
+The [rule checker](../formal/BoundaryCheck.lean) follows each required
+ordinal through the actual binary rules and checks the letters, their
+parameters and the recursive calls at its leaf. A call may be omitted
+only for an empty definition. A claimed dead word must depend on another
+dead call in every alternative, which excludes it from every finite
+derivation. The generator supplies the word names and elimination mask
+as optional witnesses. They are absent from the runtime grammar.
+
+**From rules to execution.**
+
+* [SimpleGrammar](../formal/SimpleGrammar.lean) specifies leftmost
+  derivations, including truncation, missing alternatives and dead rules.
+  Give each abbreviation the cost of its body in topological order.
+  An abbreviation costs one plus that rank. Other symbols cost one.
+  If the largest arm costs at most $M$, a pending word of cost $c$ on
+  $n$ unread bits finishes within $c+nM+1$ steps. The final step observes
+  the empty stack. The theorem `correct` preserves the exact cursor,
+  rejection reason and ordered action word, folded by any handler.
+* [SimpleImage](../formal/SimpleImage.lean) checks entry blocks, all
+  instructions, successor bounds and rank certificates. The theorem
+  `validated` connects a checked finite table to derivations on every
+  input suffix. `batches` permits any partition preserving action order.
+* [FactorHandles](../formal/FactorHandles.lean) proves unique spelling and
+  decoding with any suffix, role-checked lookup after later allocations,
+  and recovery of the saved bits given the correct advance count. The
+  model uses natural numbers. The resolver also enforces its finite
+  implementation limit.
+
+**Concrete checks.** The [instance generator](../formal/grammar-instances.mjs)
+exports a recursive open row, a pair of widening unions, a projection
+with different ports, and an alternative with a compulsory cycle. The
+kernel checks both grammars and their numeric blocks for each example.
+It checks the graph maps for the three shared ports. A partial grammar
+exercises failed reads. Negative examples change an advance, a gap's
+destination and the dead-word mask. The validator rejects all three.
+
+To check another pair, supply a K program and an effective input pattern
+as two arguments. This runs the input and output checks for the chosen
+binding. It requires no example value or recursion-depth limit.
+
+```sh
+./formal/check-grammars.sh \
+  'list[X] = <{X car, L cdr} cons, {} nil> = L; ?list[X] /cons .car' \
+  '<{<{} a, {} b> car, L cdr} cons, {} nil> = L'
+```
+
+**Scope.** The theorems concern fitting payloads and successful closed
+results. They validate the exported tables for a given binding. The
+JavaScript exporter, byte packing, padding checks, concrete span recoder,
+mutable action routines, C emitter, Node bridge and binary are tested
+separately. The proof assumes sufficient memory. It does not establish
+that an arbitrary closed factor preserves handle roles or classify all
+malformed frames. The native executable has no Lean dependency.
+
+## What the two transformations preserve
+
+Write $W_P(v)$ for a complete frame and $e_P(v)$ for its payload.
+Suppose binding succeeds, giving the joint graph $J$ with output $T$.
+The input layout is still $P$. Closing the visited products to obtain
+$S=P_v$ preserves every edge and ordinal, so $e_P(v)=e_S(v)$.
+Unification can add tags to a union in $J$ and change their ordinals.
+
+**Round trip at a shared port.** Suppose both ports refer to the same
+signature node. For `p = program.prepare(input)` the following holds
+independently of the body of the relation.
+
+$$
+\mathrm{restore}(p,p.\mathrm{wire}) = W_T(v)
+\qquad\text{when}\qquad \mathrm{input}=W_P(v).
+$$
+
+This checks the two transformations by feeding the prepared frame
+directly to restoration. It recovers the value under the unified pattern.
+The resulting bytes can differ from the input even for the identity.
+
+**Argument.** The source node determines which bits to read. The
+signature node determines which parts to represent by handles and
+serves as the role checked at lookup. Its image in $J$ determines
+which bits to emit.
+
+1. In the input grammar, a product concatenates the words for its
+   fields in wire order. A union consumes its ordinal and just the
+   selected child. The decision tree emits one advance for each bit
+   of the ordinal. Induction on the finite value gives the exact
+   endpoints of the saved spans, including spans of length zero.
+2. For a saved span, [binding](../DOCS/PATTERN_OPERATIONS.md#entry-binding)
+   preserves every visited product's field set and every selected
+   union label. Induction on the saved value gives the recoding rule.
+   Concatenate recoded product fields in order. For a variant, emit the
+   destination ordinal of its label and recode its child. Each lookup
+   starts a fresh reader bounded by the span and must exhaust it.
+3. Induct on the part exposed to the factor. A variable and an unlisted
+   variant use step 2 on the whole occurrence, including the source tag
+   for the latter. A listed variant keeps its label and uses the induction
+   hypothesis for its payload. For a product, apply the hypothesis to
+   listed fields and step 2 to each field in the remainder. These disjoint
+   sets exhaust the destination fields. Merging them in destination order
+   gives exactly the required encoding. The private remainder handle
+   follows the listed fields. Filling gaps when that handle arrives
+   preserves the positions of earlier extra fields.
+
+For different ports the same argument applies to each handle returned
+at its original role. A handle may occur zero or more times. The closed
+factor still has to implement the intended relation and preserve those
+roles. This argument concerns the wire transformations. The
+[Lean binding proof](../DOCS/PATTERN_OPERATIONS.md#verification) ends at
+value membership. The [wire tests](../tests/test-factorization.mjs)
+also check the expected header and bits directly, including recursive
+rows whose saved fields grow from zero bits to one bit after binding.
 
 ## Closed representation
 
@@ -224,8 +511,15 @@ definitions and a finite set of typed call instances. Filters must have
 been discharged during type derivation. In
 `factorize(object, entry, { maxInstances })`, the entry can be a local
 name or a canonical hash. It defaults to the main relation. The default
-limit is 256 instances. The wire walks and the direct interpreter use
-the JavaScript call stack. Very deep values or calls can exceed it.
+limit is 256 instances. Preparation and restoration use explicit stacks.
+The closed frame reader compares the [exact header bits](../codecs/runtime/prefix-codec.mjs)
+with the fixed layout, excluding payload bits in the same byte.
+A different header must have canonical label order and describe an
+equivalent closed graph. Both paths validate the payload and padding.
+Restoration reads closed result bits and saved spans directly. An open
+product can require buffering writes for its entire subtree until the
+remainder handle arrives. The direct interpreter uses the JavaScript
+call stack and very deep calls can exceed it.
 
 The [direct interpreter](interpret.mjs) spends one unit of unfolding
 depth on entry and one per nested call. Sibling expressions get the same

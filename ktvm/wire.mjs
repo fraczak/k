@@ -491,10 +491,64 @@ function readBitsFromBuffer(bytes, bitOffset, width, limitBits) {
   let val = 0;
   for (let i = 0; i < width; i++) {
     const pos = bitOffset + i;
-    const bit = (bytes[pos >>> 3] >>> (7 - (pos & 7))) & 1;
+    const bit = (bytes[Math.floor(pos / 8)] >>> (7 - (pos & 7))) & 1;
     val = ((val << 1) | bit) >>> 0;
   }
   return val;
+}
+
+// Consume one complete value. The stack contains just the pending product
+// fields and singleton alternatives. A multiway choice consumes input, so
+// returning to it can never constitute a zero-bit cycle.
+export function skipPackedValue(bytes, start, plist, root, limit = bytes.length * 8) {
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(limit) ||
+      start < 0 || start > limit || limit > bytes.length * 8) {
+    throw new RangeError("Invalid packed value bounds");
+  }
+  let pos = start;
+  let id = root;
+  const stack = [];
+  const active = new Map();
+  const empty = new Set();
+  for (;;) {
+    const node = plist[id];
+    if (!node) throw new TypeError(`Invalid schema node ${id}`);
+    const [kind, edges] = node;
+    if (kind === "closed-union" && edges.length > 1) {
+      const width = choiceWidth(edges.length);
+      const ord = readBitsFromBuffer(bytes, pos, width, limit);
+      if (ord < 0) throw new TypeError(`Truncated k-wire buffer at bit offset ${pos}`);
+      if (ord >= edges.length) throw new TypeError(`Invalid union ordinal ${ord} at node ${id}`);
+      pos += width;
+      id = edges[ord][1];
+      continue;
+    }
+    if (kind === "closed-union" && !edges.length) throw new TypeError("Invalid input tag in empty union");
+    if (kind !== "closed-product" && kind !== "closed-union") {
+      throw new TypeError(`Cannot scan unresolved or open node ${id}`);
+    }
+    if (edges.length && !empty.has(id)) {
+      if (active.get(id) === pos) throw new TypeError(`Zero-bit cycle at node ${id}`);
+      active.set(id, pos);
+      stack.push({ id, start: pos, next: 1 });
+      id = edges[0][1];
+      continue;
+    }
+    while (stack.length) {
+      const top = stack.at(-1);
+      const children = plist[top.id][1];
+      if (top.next < children.length) {
+        id = children[top.next++][1];
+        break;
+      }
+      // A completed zero-bit subtree always has the same empty encoding.
+      // Its siblings are legal even when they start at the same position.
+      if (top.start === pos) empty.add(top.id);
+      active.delete(top.id);
+      stack.pop();
+    }
+    if (!stack.length) return pos;
+  }
 }
 
 /**
@@ -579,67 +633,11 @@ export function scanBufferAlignedOffset(
     }
     const headNodeId = list[0];
     const rest = list.slice(1);
-    const stack = [headNodeId];
-    let bitOffset = startBitOffset;
-    const zeroBitUnionSeen = new Set();
-
-    while (stack.length > 0) {
-      const nodeId = stack[stack.length - 1];
-      const node = plist[nodeId];
-      if (!node) {
-        return { ok: false, reason: `invalid schema node ${nodeId}` };
-      }
-      const [kind, edges] = node;
-      if (kind === "closed-product") {
-        // Normalize leading products with cycle protection
-        let normHead;
-        try {
-          normHead = normalizeNodeList(plist, [nodeId]);
-        } catch (err) {
-          return { ok: false, reason: err.message };
-        }
-        stack.pop();
-        for (let i = normHead.length - 1; i >= 0; i--) {
-          stack.push(normHead[i]);
-        }
-      } else if (kind === "closed-union") {
-        if (edges.length === 0) {
-          return { ok: false, reason: `empty closed-union at node ${nodeId}` };
-        }
-        const w = choiceWidth(edges.length);
-        let ord = 0;
-        if (w > 0) {
-          ord = readBitsFromBuffer(buf, bitOffset, w, limitBits);
-          if (ord < 0) {
-            return {
-              ok: false,
-              reason: `truncated k-wire buffer: needed ${w} bits at bit offset ${bitOffset}`
-            };
-          }
-          bitOffset += w;
-          zeroBitUnionSeen.clear();
-        } else {
-          if (zeroBitUnionSeen.has(nodeId)) {
-            return { ok: false, reason: `unguarded 0-bit union cycle at node ${nodeId}` };
-          }
-          zeroBitUnionSeen.add(nodeId);
-        }
-        if (ord >= edges.length) {
-          return {
-            ok: false,
-            reason: `invalid union ordinal ${ord} (expected < ${edges.length}) at node ${nodeId}`
-          };
-        }
-        stack.pop();
-        stack.push(edges[ord][1]);
-      } else {
-        return { ok: false, reason: `cannot scan non-closed schema kind '${kind}'` };
-      }
-    }
-
+    let bitOffset;
     let outNodes;
     let complete;
     try {
+      bitOffset = skipPackedValue(buf, startBitOffset, plist, headNodeId, limitBits);
       outNodes = normalize ? normalizeNodeList(plist, rest) : rest;
       complete = nodeListComplete(plist, outNodes);
     } catch (err) {

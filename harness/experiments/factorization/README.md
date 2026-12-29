@@ -33,6 +33,27 @@ the environment and compiler settings before interpreting differences.
 For a change under study, measure the baseline and candidate on the same
 host, repeat in reverse order and keep both comparisons.
 
+## Native grammar comparison
+
+To measure only the two [grammar runners](../../../factorization/README.md#native-grammars)
+on these workloads, use the following commands with a C11 compiler and
+Node-API headers installed.
+
+```sh
+node harness/experiments/factorization/grammars.mjs > forward.tsv
+node harness/experiments/factorization/grammars.mjs --reverse > reverse.tsv
+```
+
+The script compiles all entries into one module, reports its build and
+load time separately, then checks exact action words and final bit offsets.
+Each case uses the same grammar and packed frame on both runners. Timings
+include the native input snapshot and callback batches. A counter consumes
+the actions on both sides. Binding, handle allocation, resolution, recoding
+and the closed factor are outside this measurement. The table gives median
+microseconds per run over 21 batches after eight warm-ups. The runners
+alternate first position. `--reverse` reverses case order and the initial
+runner. A ratio below one favors native execution for that grammar.
+
 ## What is timed
 
 [run.mjs](run.mjs) builds a plan once per relation, then compiles each
@@ -46,9 +67,9 @@ from the repeated calls.
 | --- | --- |
 | `source` | Eagerly decode the actual input, run the K interpreter and encode success under the interpreter's result pattern |
 | `bind` | Unify the effective input pattern with the signature and derive the output pattern |
-| `prepare` | Read the frame, close visited products, bind, walk the payload, record spans and produce the closed frame |
+| `prepare` | Read the frame, close visited products, bind, generate both [simple grammars](../../../factorization/README.md#simple-functions), run the input grammar and allocate handles |
 | `*.run` | Consume a prepared frame and return a closed frame or ordinary failure, including the engine's wire interface |
-| `restore` | Resolve the returned handles, recode their spans under the unified output pattern and frame the result. Omitted on failure |
+| `restore` | Run the output grammar, resolve the returned handles, recode their spans under the unified output pattern and frame the result. Omitted on failure |
 | `*.execute` | Start from the original frame and time preparation, execution and any restoration together |
 
 The `bind` measurement is a diagnostic within `prepare`. Use `execute` for

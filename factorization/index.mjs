@@ -3,30 +3,53 @@ import { executeKVM, lowerKIRToKVM } from "../kvm.mjs";
 import { compileKIRToKTVM } from "../ktvm/lower-kir.mjs";
 import { schemasEquivalent } from "../ktvm/schema.mjs";
 import { executeKTVMWire } from "../ktvm/vm.mjs";
+import { compileTransformations } from "./grammars.mjs";
+import { compileNativeGrammars } from "./native.mjs";
 import { interpretClosed } from "./interpret.mjs";
 import { bind } from "./patterns.mjs";
 import { prepare, readClosedValue, restore, writeClosedValue } from "./wire.mjs";
 
 export { factorize } from "./factorize.mjs";
+export { compileTransformations };
+export { runSimple } from "./simple.mjs";
 
-// The two boundary transformations depend only on the original signature
-// and its closure. All engines use precisely the same wire interface.
-function withBoundary(plan, run) {
+// The boundary depends on the joint signature and effective input graph.
+// All engines use the same wire interface.
+function withBoundary(plan, run, fixed) {
   function execute(input, options) {
-    const prepared = prepare(plan, input);
+    const prepared = prepare(plan, input, fixed);
     const result = run(prepared.wire, options);
     if (result.status !== "OK") return result;
-    return { status: "OK", wire: restore(plan, prepared, result.wire) };
+    return { status: "OK", wire: restore(plan, prepared, result.wire, fixed) };
   }
 
   return {
     ...plan,
     bind: input => bind(plan.signature, input),
-    prepare: input => prepare(plan, input),
+    prepare: input => prepare(plan, input, fixed),
     run,
-    restore: (prepared, wire) => restore(plan, prepared, wire),
+    restore: (prepared, wire) => restore(plan, prepared, wire, fixed),
     execute
   };
+}
+
+// Preparations expose the shared binding and the action objects. A caller
+// must not be able to change the input guard or a later run's instructions.
+function freezeData(data) {
+  if (data && typeof data === "object" && !Object.isFrozen(data)) {
+    Object.freeze(data);
+    for (const part of Object.values(data)) freezeData(part);
+  }
+  return data;
+}
+
+// Compile once for a chosen effective graph. Never invoke a C compiler
+// automatically in response to a header supplied by the wire peer.
+export function compileNativeBoundary(program, effectiveInput, options) {
+  const binding = freezeData(program.bind(structuredClone(effectiveInput)));
+  const grammars = freezeData(compileTransformations(program.signature, binding));
+  const run = compileNativeGrammars([grammars.input, grammars.output], options);
+  return withBoundary(program, program.run, { binding, grammars, run });
 }
 
 export function interpretFactor(plan, { depth }) {

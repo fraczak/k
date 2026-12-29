@@ -112,6 +112,14 @@ async function testBoundary(engine, target) {
     ];
     const open = encodeToWire(value, pattern, { preserveOpenProducts: true });
     await assertWire(runner, open, encodeToWire(value, pattern));
+
+    // Both fields visit the same singleton node at the same bit offset.
+    const same = variant("only");
+    const siblings = encodeToWire(Value.product({ a: same, b: same }), [
+      ["closed-product", [["a", 1], ["b", 1]]],
+      ["closed-union", [["only", 2]]], unitNode
+    ]);
+    await assertWire(runner, siblings, siblings);
   });
 
   await withRunner(engine, target, "{.x x, .y y, .x copy}", async (runner) => {

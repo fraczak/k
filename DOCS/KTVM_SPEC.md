@@ -96,6 +96,12 @@ Every closed `k-wire` payload language $\mathcal{L}(\sigma) \subseteq \{0,1\}^*$
   3. **Tag step:** $[v_{\langle u_0\,t_0, \dots, u_{n-1}\,t_{n-1}\rangle},\, \vec{u}] \xrightarrow{|t_i} [u_i,\, \vec{u}]$ ($0 \le i < n$, consuming $\mathrm{bits}_{\lceil\log_2 n\rceil}(i)$).
   4. **Complete sub-value step:** $[v_1,\, \vec{u}] \xrightarrow{d \in \mathcal{L}(v_1)} \vec{u}$.
 
+For a complete sub-value, the [packed scanner](../ktvm/wire.mjs) tracks
+unfinished products and singleton unions. Revisiting one of these nodes
+at the same bit position before completing it forces an infinite descent.
+Completed siblings may share both the node and the position. For example,
+the fields of `{<{} only> = S a, S b}` both consume zero bits.
+
 Reaching the empty list $[]$ completes the encoding with residual language $\{\varepsilon\}$. In particular, emitting a union tag $|t_i$ reduces $[v_{\langle\dots\rangle}]$ to the singleton $[u_i]$, and emitting fields $f_0 \dots f_{m-2}$ of an $m$-field product reduces $[v_{\{u_0\dots u_{m-1}\}}]$ to the singleton $[u_{m-1}]$.
 
 ---

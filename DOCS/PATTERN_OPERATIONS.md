@@ -255,6 +255,12 @@ The correspondence to the mutable implementation, the registered schema
 repository, UTF-8 comparison, bit-level recoding and compiler lowering
 remain outside this proof.
 
+The [grammar proofs](../factorization/README.md#mechanized-checks)
+start from ordered layouts. They check the local compatibility of paired
+nodes, the generated boundary rules, and their lowering to a stack
+machine. At a shared port they also check the product and union maps
+needed for the round trip, assuming faithful recoding of saved spans.
+
 ### Implementation checks
 
 The [finite model](../tests/code-derivation/pattern-model.mjs) solves

@@ -468,25 +468,34 @@ function encodeToWire(value, propertyList, options) {
   return writer.toBuffer();
 }
 
-// Match the exact canonical header and validate the packed payload without
-// constructing a K value. A different header needs the ordinary codec path.
-function makeWireValidator(propertyList) {
-  const pattern = canonicalizePattern(propertyListToPattern(propertyList));
+// Compare just the header bits of a known layout. The last byte may
+// contain payload bits, which must still be read and validated separately.
+export function makeWireHeaderMatcher(propertyList) {
   const writer = new BitWriter();
-  encodeNode(writer, patternToKValue(patternToPropertyList(pattern)), CORE_PATTERN_PATTERN, 0);
+  encodeNode(writer, patternToKValue(propertyList), CORE_PATTERN_PATTERN, 0);
   const { byteLength, bitCount } = writer;
   const header = writer.toBuffer();
   const mask = (0xff << (8 - bitCount)) & 0xff;
 
-  const fixed = pattern.nodes[0]?.fixedBitWidth;
-  const exactTotalBits = fixed !== undefined ? byteLength * 8 + bitCount + fixed : -1;
-
-  const validator = (buffer, options = {}) => {
-    if (!Buffer.isBuffer(buffer) || buffer.length < header.length) return false;
+  function matches(buffer) {
+    if (buffer.length < header.length) return false;
     for (let i = 0; i < byteLength; i++) {
       if (buffer[i] !== header[i]) return false;
     }
-    if (bitCount && (buffer[byteLength] & mask) !== header[byteLength]) return false;
+    return !bitCount || (buffer[byteLength] & mask) === header[byteLength];
+  }
+  return { matches, bitLength: byteLength * 8 + bitCount };
+}
+
+// A different header needs the ordinary codec path.
+function makeWireValidator(propertyList) {
+  const pattern = canonicalizePattern(propertyListToPattern(propertyList));
+  const header = makeWireHeaderMatcher(patternToPropertyList(pattern));
+  const fixed = pattern.nodes[0]?.fixedBitWidth;
+  const exactTotalBits = fixed !== undefined ? header.bitLength + fixed : -1;
+
+  const validator = (buffer, options = {}) => {
+    if (!Buffer.isBuffer(buffer) || !header.matches(buffer)) return false;
 
     if (options.trusted) {
       if (exactTotalBits >= 0 && exactTotalBits > buffer.length * 8) {
@@ -496,8 +505,8 @@ function makeWireValidator(propertyList) {
     }
 
     const reader = new BitReader(buffer);
-    reader.byteOffset = byteLength;
-    reader.bitOffset = bitCount;
+    reader.byteOffset = Math.floor(header.bitLength / 8);
+    reader.bitOffset = header.bitLength % 8;
     validatePackedPayload(reader, pattern);
     return true;
   };

@@ -17,7 +17,10 @@ client. The source parser and runtime can run without a browser.
 | `npm --prefix k-vscode test` | Editor grammar, expression backgrounds, and symbol navigation |
 | `node harness/experiments/handles/run.mjs` | [Representation experiment](../harness/experiments/handles/README.md) with polymorphic selection, explicit conversions and live calls. Run separately from the quick checks. |
 | `node harness/experiments/factorization/run.mjs` | [Factorization benchmark](../harness/experiments/factorization/README.md) with preparation, closed execution, restoration and end-to-end measurements. Run separately. |
-| `node tests/test-factorization.mjs` | [Closed factor and wire transformations](../factorization/README.md) checked against K, kVM and kTVM in the quick checks |
+| `node tests/test-factorization.mjs` | [Closed factor and wire transformations](../factorization/README.md) checked against K, kVM and kTVM, plus direct round trips with widened tags and 20,000-step inputs in the quick checks |
+| `node tests/test-factorization-grammars.mjs` | [Simple grammars](../factorization/README.md#simple-functions) checked by running serialized rules and comparing action words for both transformations |
+| `node tests/test-factorization-native.mjs` | [Native grammars](../factorization/README.md#native-grammars) compared with the interpreter for packed suffixes, rejected words, deep stacks, and both transformations across all five engines. Full checks only. Requires a C11 compiler and Node-API headers. |
+| `./formal/check-grammars.sh` | [Lean checks](../factorization/README.md#mechanized-checks) of pattern-directed grammar generation, preprocessing, restoration, shared-port round trips, handle lookup and compilation to numeric blocks. Accepts a K program and effective input pattern for a separate pair. Requires Lean 4.19 and the generated K parsers. |
 | `node tests/test-factorization-order.mjs` | Finite unfolding, choice and product order, canonical names and JSON round trips in the quick checks |
 | `node tests/test-factorization-recursive.mjs` | [Recursive K examples](fixtures/factorization-recursive.k) over chains, trees and pairs with open unions, extra fields and shared variables. Compares K, the direct factor, kTVM with and without optimization, kVM (JS and Wasm) and uVM (Wasm). Full checks only. |
 | `node tests/test-factorization-library.mjs` | Compile each serialized `lib/generic.k` plan for all four targets and run the same `reverse` on two layouts. Full checks only. |
@@ -54,6 +57,11 @@ portion is skipped. The quick uVM provider checks use `CLANG`, `CC` or
 checks report skips when their toolchain is unavailable.
 The package smoke test requires Clang for the native standalone builds.
 
+The packed scanner test in `ktvm/test-ktvm.mjs` compares aligned end
+offsets with an independent enumeration of the payload languages.
+It covers 900 two-node layouts and all 31 bit strings of length at most
+four, including incomplete values and zero-bit recursion.
+
 ## Papers and reproduction
 
 Run `make -C paper pdf` to build all three manuscripts with pdfLaTeX.
@@ -84,7 +92,7 @@ cases; shared helpers live outside the discovered directory.
 | Canonical identities | `test-hash-normalization.mjs` (including code fingerprints), `test-hash-fuzz.mjs` |
 | Wire values and codecs | `test-textual-values.mjs`, `test-codecs.mjs`, `test-deep-wire-value.mjs`, `test-structural-values.mjs`, `test-trusted-wire.mjs` |
 | Objects and portable export | `test-k-object.mjs`, `test-kir.mjs`, `test-validate-object.mjs` |
-| Factoring polymorphic relations | `test-factorization.mjs`, `test-factorization-order.mjs`, `test-factorization-recursive.mjs`, `test-factorization-library.mjs` |
+| Factoring polymorphic relations | `test-factorization.mjs`, `test-factorization-grammars.mjs`, `test-factorization-native.mjs`, `test-factorization-order.mjs`, `test-factorization-recursive.mjs`, `test-factorization-library.mjs` |
 | Interactive state and browser UI | `test-repl.mjs`, `test-repl-html.mjs`, `test-tree-view.mjs` |
 | Execution layers | `test-kvm.mjs`, `test-kvm-polymorphic.mjs`, `ktvm/test-ktvm.mjs`, `ktvm/test-conformance.mjs`, `ktvm/test-optimize.mjs`, `ktvm/wasm/test-wasm.mjs`, `ktvm/llvm/test-llvm.mjs`, `test-uvm.mjs`, `test-polymorphic-boundary.mjs`, `test-polymorphic-tdd.mjs`, `test-uvm-wire-providers.mjs`, `test-uvm-live-session.mjs`, `test-uvm-live.mjs`, `test-uvm-live-device.mjs`, `test-uvm-live-polymorphic.mjs`, `test-uvm-cpu-images.mjs` |
 | Libraries | `test-generic.mjs`, `test-integer.mjs`, `test-ieee.mjs`, `test-djson.mjs`, `test-lib.mjs`, and example suites (`test-arithmetics.mjs`, `test-poly.mjs`, `test-ieee-arithmetic.mjs`, `test-djson-methods.mjs`) |
