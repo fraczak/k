@@ -7,6 +7,13 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- `ktvm-compile` and `uvm-compile` now produce a single
+  [factored executable](DOCS/STANDALONE.md#ktvm-and-uvm-executables)
+  for both closed and polymorphic signatures. Run native output directly
+  on wire envelopes. The Wasm modules expose the same `k_*` entry points
+  for both engines and need no imports. Existing kernel embedding APIs
+  and the kVM command retain their own interfaces.
+
 ## [11.0.0] — 2026-12-27 — Product envelopes and polymorphic compilation
 
 - **Breaking change.** [Enveloped values](DOCS/PRODUCT_ENVELOPES.md) close

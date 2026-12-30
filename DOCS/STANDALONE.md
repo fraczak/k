@@ -46,12 +46,11 @@ Use inline K source, a `.k` file, or a compiled `.ko` object. Use
 `kvm-compile` can also read a `.kvm` artifact. For source on stdin,
 pass `-` or omit the source while specifying `-o`.
 
-All three compilers accept `--input-pattern` to specialize against a JSON
-pattern property list or a file containing one. For kTVM and uVM,
-a closed entry contract such as `?{}` supplies the default input
-layout. If the contract is open, the native compiler needs an explicit
-closed input layout or `--polymorphic`. Wasm builds can select the
-adapter automatically.
+All three commands accept a JSON property list or file via
+`--input-pattern`. For kTVM and uVM it restricts execution to a given
+closed layout. The guard compares [canonical forms](PATTERN_OPERATIONS.md#3-canonical-order),
+so renumbering nodes or duplicating equivalent closed subgraphs preserves
+the match. For kVM it requests specialization. The flag excludes `--polymorphic`.
 
 ```sh
 node uvm/bin/uvm-compile.mjs --target=wasm \
@@ -60,46 +59,72 @@ node uvm/bin/uvm-compile.mjs --target=wasm \
 
 ## Reuse a compiled relation across input schemas
 
-The [`k` command](FILE_FORMATS.md#how-k-selects-an-engine) chooses a
-path when it sees the input frame. For a standalone artifact, choose
-at build time. Use `--input-pattern` for concrete specialization or
-`--polymorphic` for the shared adapter. The compiler rejects combining
-the two options and rejects `--polymorphic` on `.kvm` input.
+### kTVM and uVM executables
 
-The Wasm compilers for kVM, kTVM, and uVM can compile a closed kernel over
-private indices into a table of input spans and embed the original
-polymorphic contract in the module.
-`k-wasm-run` loads the contract and adapts each input frame. Compilation
-can select this path from an open entry contract. Pass `--polymorphic`
-to request it explicitly. For example, this relation ignores its input
-and returns `ok` for any valid frame.
+Both commands use [factorization](../factorization/README.md) for every
+entry. A single native executable or Wasm module contains the joint
+signature, the optimized monomorphic factor and the machinery for both
+wire transformations. The default accepts any compatible envelope.
+`--polymorphic` spells out that default. For example, run the same
+executable on two different element types.
 
 ```sh
-node uvm/bin/uvm-compile.mjs --target=wasm '{} |ok' -o "$out/uvm.wasm"
+node ktvm/bin/ktvm-compile.mjs '.x' -o "$out/pick"
+printf '{x:ok,y:{}}' | node codecs/k-parse.mjs | "$out/pick" | node codecs/k-print.mjs
+printf '{x:{},y:ok}' | node codecs/k-parse.mjs | "$out/pick" | node codecs/k-print.mjs
 ```
 
-For native output, pass `--polymorphic` and keep the executable with
-its `.kpoly.json` contract file. Invoke the pair with `k-native-run`,
-which uses the same adapter. The executable contains the compiled
-kernel and receives input in the closed carrier layout.
+These print `ok` and `{}`. The two fields make the product explicit.
+In textual K values, `{x:ok}` alone would denote a variant tagged `x`.
+
+For each frame the program reads the [effective pattern](PRODUCT_ENVELOPES.md)
+and then performs five operations.
+
+1. Unify it with the input port of the original signature, preserving
+   equations shared with the output port.
+2. Construct the input and output grammars for that binding.
+3. Run the input grammar, writing the closed input and saving any spans
+   needed for restoration.
+4. Run the already compiled monomorphic factor.
+5. On success, run the output grammar, substitute handles, recode saved
+   spans and return the result under the unified output pattern.
+
+A **fully closed signature** uses the same five operations and allocates
+zero handles. For instance, a value tagged `b` under `<{} b, ...>` carries
+no ordinal bits. A factor expecting `<{} a, {} b>` needs one bit, `1`.
+The input grammar writes it. A closed *incoming envelope* alone says
+nothing about the number of handles a polymorphic signature needs.
+
+Set `K_TRACE_FACTOR=1` on a native invocation to print grammar rule
+counts and the number of allocated handles to stderr. The wire remains
+on stdout. Both targets report status 0 for success, 1 for ordinary K
+failure and 2 for malformed or incompatible input. Resource errors
+can also terminate execution.
+
+Both standalone Wasm targets use the bundled C compiler and import
+no host functions. To embed a module, call `k_prepare(size)`, copy the
+wire bytes to the returned address in exported `memory`, then call
+`k_run()` or `k_run_trusted()`. On success, copy `k_output_size()` bytes
+from `k_output()` before the next preparation. Read the memory buffer
+again after each call that may grow it. The exports `k_input_rules()`,
+`k_output_rules()` and `k_handles()` report the same counts as the native
+trace. [The Node wrapper](../factorization/wasm.mjs) implements this ABI.
+
+### kVM and hosted kernels
+
+The kVM command retains the separate adapter. Its polymorphic native
+kernel needs a matching `.kpoly.json` contract and `k-native-run`.
+Its Wasm module carries the contract for `k-wasm-run`. A `.kvm`
+artifact cannot be combined with `--polymorphic`.
 
 ```sh
-node uvm/bin/uvm-compile.mjs --polymorphic '{} |ok' -o "$out/uvm-poly"
-node backends/bin/k-native-run.mjs "$out/uvm-poly" "$out/unit.wire" > "$out/ok.wire"
+node backends/bin/kvm-compile.mjs --polymorphic '{} |ok' -o "$out/kvm-poly"
+node backends/bin/k-native-run.mjs "$out/kvm-poly" "$out/unit.wire" > "$out/ok.wire"
 ```
 
-The adapter supports converged contracts with fixed inspected structure
-and opaque payloads. It preserves extra fields when the relation returns
-a whole product through an open pattern. Before unification, both
-native and Wasm runners derive the [effective input pattern](PRODUCT_ENVELOPES.md).
-Each visited product fixes its fields. A missing required field causes a
-schema error before any ordered alternative is tried. Unselected tags can
-retain refinable product constraints. Carrier version 3 represents listed
-fields directly. Recompile version 2 artifacts, including both the native
-executable and its sidecar.
-
-Native builds use Clang. uVM Wasm uses the bundled compiler.
-kVM and kTVM use WABT for their Wasm builds.
+The [`k` command](FILE_FORMATS.md#how-k-selects-an-engine), REPLs and
+lower-level embedding APIs select their own kernels and adapters.
+Native builds use Clang. The kVM Wasm compiler uses WABT.
 
 ## Safe and trusted wire ingress
 

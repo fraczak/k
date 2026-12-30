@@ -113,6 +113,72 @@ examples against the K interpreter. The typed-path hypothesis and the
 correspondence between Lean and the JavaScript implementation remain
 separate obligations.
 
+Run `./formal/check-patterns.sh --c` to [check the C unifier](PATTERN_OPERATIONS.md#checking-the-c-unifier).
+Lean proves termination and solution preservation for the representative
+worklist. It also proves that the model of the C refinement loop,
+including collisions in the class table, terminates and yields the
+canonical graph. Clang supplies the constructor, edge and stopping
+decisions. For each observed result, Lean verifies either the universal property
+of the unminimized C graph or the impossibility of a solution. On
+success it also checks the minimized, numbered output graph and every
+header bit against the reference binding at the chosen root.
+
+The [memory checks](PATTERN_OPERATIONS.md#checking-c-memory-operations)
+prove an invariant of the native arena for arbitrary sequences of
+allocations, writes within live objects and resets. Lean relates
+the extracted parent-pointer loop to the bytes of live nodes.
+Given the decoded reader events and the first-pass allocation and
+write history, [`Parse.bind`](../formal/CParse.lean) connects the parser
+to the unifier. Resolving the targets succeeds exactly when every
+ordinal is in range for its own header. For an encoded finite value,
+[the cached visitor](../formal/CVisitCache.lean) reaches exactly the
+nodes of the value and leaves the unread suffix intact.
+[`Visit.parse_bind`](../formal/CVisitBind.lean) proves that the optional
+pass supplies the effective pattern to the unifier and preserves the
+memory invariant. [The builder](../formal/CRuleBuild.lean) interns each
+reachable rule once, including those in unselected alternatives.
+[`Store.checked`](../formal/CRuleAssembly.lean) derives the visitor
+table, hash chains and preservation of parser bytes from one sequence
+of builder edits whose logical result matches the grammar.
+[Replay](../formal/CRuleReplay.lean) checks that agreement on observed
+sequences. The [transfer theorem](../formal/CRuleTransfer.lean) permits
+any valid parser heap with the same page layout. [`Frames.visitor`](../formal/CStackRun.lean)
+checks instruction fetches and saved counters across stack growth.
+[The cache proof](../formal/CRuleCache.lean) identifies the recursion
+guard and zero-bit hits with the corresponding tests on unread suffixes.
+The visitor ends with an empty stack and all active cursors cleared.
+With sufficient space, [`Loop.bind`](../formal/CBindEntry.lean)
+proves that every iteration preserves the meaning of pending node
+addresses and stored labels until success or rejection. On success
+the physical root addresses name the nodes of a principal unifier.
+Rejection rules out every solution of the original equation, even
+when the final scan has already written part of a row. The proof
+assumes correct wire reads, label comparison, record selection and
+correspondence between the C operations and the modelled history.
+Separate proofs bound the class and traversal indices.
+Run `./formal/check-memory.sh` for the separate symbolic C checks.
+The documented graph and allocation bounds apply to these checks.
+
+### Factored executables
+
+The [boundary proofs](../factorization/README.md#mechanized-checks)
+establish properties of the simple grammars and their actions.
+Run `./formal/check-grammars.sh --c` to [check the standalone C
+boundary](../factorization/README.md#checking-the-standalone-c-boundary)
+against that model. The check includes the C binding used to construct
+each pair of rules. For each accepted pair of C rule tables, Lean proves
+that finite derivations and successful executions of the grouped model
+agree. The shared-port checks also cover recoding saved spans. Separate
+proofs relate the handle loops imported from Clang to the handle codec.
+
+These results depend on faithful extraction and the supplied graphs.
+It remains to derive matching edit sequences for every C builder
+execution, verify construction of the action-bearing rules, relate
+their stack and cache operations to the action buffers and prove the
+generated factor correct.
+Executable tests compare complete result frames and distinguish ordinary
+failure from incompatible input.
+
 ### Provider protocols
 
 The separate [protocol development](../formal/Protocol.lean) checks the
@@ -149,6 +215,7 @@ transitions with the K evaluator and kTVM.
 | [Conformance fixtures](../conformance/) | Success results through source, objects, kTVM, and the backend paths that consume these fixtures |
 | [uVM suite](../tests/test-uvm.mjs) | Generated native and Wasm results, binary wire validation, reference-count cleanup, recursion, and standalone exit codes |
 | [Polymorphic boundaries](../tests/test-polymorphic-boundary.mjs) | Frame equality, schema errors, missing fields, and CLI loading across three engines and two targets |
+| [Factored executables](../tests/test-factorization-executable.mjs) | Both standalone targets of kTVM and uVM, including zero handles for closed signatures, deep spans, rejection and repeated execution |
 | [Representation experiment](../harness/experiments/handles/README.md) | Byte payloads and projections, selection over spans and live references, explicit conversion, chained imports and ownership |
 | [Wire providers](../tests/test-uvm-wire-providers.mjs) | Optional substitution, fallback, failure propagation, and provider output checks |
 | [Live resources](../tests/test-uvm-live.mjs) and [queued work](../tests/test-uvm-live-device.mjs) | Required imports, ownership, suspension, cancellation, and simulated device loss |

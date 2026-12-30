@@ -87,7 +87,10 @@ node codecs/unit.mjs --parse |
 It prints `ok`. This example fixes the input schema with `?{}`.
 The [standalone guide](DOCS/STANDALONE.md) covers all six engine and
 target combinations, polymorphic entries, and hosting a relation.
-Native builds use Clang. uVM Wasm uses the bundled compiler.
+The kTVM and uVM commands embed the five stages of
+[factorization](DOCS/STANDALONE.md#ktvm-and-uvm-executables) in each
+executable, including for closed signatures. Native builds use Clang.
+Both standalone Wasm targets use the bundled C compiler.
 
 The experimental [`k-factorize` command](factorization/README.md#export-three-artifacts)
 exports a monomorphic KIR-P program and two context-free grammars for

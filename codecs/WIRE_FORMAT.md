@@ -225,7 +225,8 @@ ordinal need not behave like ordinary failure in ordered choice.
 | JavaScript interpreter and `k-vm` | Build a lazy root. Determine product witnesses when the header has open products. |
 | uVM concrete wire entry, including hosted wire calls | Use known bounds for fixed-width spans. Defer the end of a variable-width span with `UVM_SPAN_LAZY_END` until an operation needs it. |
 | Polymorphic wire adapters | Determine the effective pattern, then skip known-width opaque spans and defer eligible trailing spans during adaptation. Output restoration may still need their bounds. |
-| kTVM | Use the fixed payload width when known. Variable-width framing still finds the end of the tree so padding stays outside the input channel. Internal drains can still traverse discarded data. |
+| Standalone kTVM and uVM commands | The input grammar still consumes a complete value. Trusted invocation skips the outer input padding check. |
+| kTVM kernel | Use the fixed payload width when known. Variable-width framing still finds the end of the tree so padding stays outside the input channel. Internal drains can still traverse discarded data. |
 | Compiled kVM | Usually materialize the arena tree. A proven Wasm identity can forward a frame with a matching header without converting the tree. |
 
 Skipping a scan does not eliminate input transfer or copying. In particular,

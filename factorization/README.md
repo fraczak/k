@@ -1,17 +1,49 @@
 # Factoring polymorphic K relations
 
-This prototype compiles the computation of a binary K relation once, before
+Factorization compiles the computation of a binary K relation once, before
 the actual input pattern or payload is available. It keeps the original
 joint signature for the two wire transformations. The same closed KIR-P
 factor can be interpreted directly or compiled for kTVM, kVM and uVM.
-The experimental `k-factorize` command exports this decomposition. The
-three engine compilers continue to use their existing polymorphic adapters.
+The experimental `k-factorize` command exports this decomposition.
+The [standalone kTVM and uVM commands](../DOCS/STANDALONE.md#ktvm-and-uvm-executables)
+use it for every entry, including fully closed signatures.
 
 **Input envelopes.** Any product node in the wire header can be open.
 The value determines the fields at every visited product, even inside
 saved spans. [The effective pattern](../DOCS/PRODUCT_ENVELOPES.md)
 closes those nodes before unification. Unions and unvisited nodes
 retain their constraints.
+
+## Standalone execution
+
+[The executable generator](executable.mjs) compiles the optimized closed
+factor once and embeds the joint signature. The [C driver](runtime/executable.h)
+handles a complete envelope per invocation. Both native and freestanding
+Wasm programs run these stages.
+
+1. Read the [header](runtime/wire.h), determine visited products and
+   [unify](runtime/binding.h) the effective graph with the input port.
+   Keep the original source and signature edges for ordinals and roles.
+2. Build [both grammars](runtime/grammar.h) from the source, signature
+   and bound output. A rule groups the bit decisions for an ordinal
+   into one fixed-width read. Its selected word contains calls and
+   actions. Singleton choices consume no bits.
+3. [Run the input grammar](runtime/machine.h) on the source payload.
+   The bit cursor supplies span offsets. For an unlisted tag, the saved
+   span starts before the ordinal. A fully closed signature generates
+   no handle allocations, even when the incoming ordinals need recoding.
+4. Execute the monomorphic factor on the prepared frame. An ordinary
+   failure returns immediately without attempting restoration.
+5. Run the output grammar. Resolve handles against this invocation's
+   table, fill product gaps and recode each saved slice by label.
+   Emit the minimized output graph in depth-first wire order.
+
+The standalone runtime builds its grammars anew for each frame.
+The separate JavaScript API below also supports saving a pair for
+one binding and compiling it as a Node extension. The [C boundary
+checks](#checking-the-standalone-c-boundary) compare productions built by
+the standalone runtime with the Lean model for a given binding. Executable
+tests also compare complete envelopes with the reference implementation.
 
 ## Export three artifacts
 
@@ -498,13 +530,135 @@ binding without an example value or recursion-depth limit.
   '<{<{} a, {} b> car, L cdr} cons, {} nil> = L'
 ```
 
-**Scope.** The theorems concern fitting payloads and successful closed
-results. They validate the exported tables for a given binding. The
-JavaScript exporter, byte packing, padding checks, concrete span recoder,
-mutable action routines, C emitter, Node bridge and binary are tested
-separately. The proof assumes sufficient memory. It does not establish
-that an arbitrary closed factor preserves handle roles or classify all
-malformed frames. The native executable has no Lean dependency.
+### Checking the standalone C boundary
+
+With Clang available, run the following from the repository root.
+
+```sh
+./formal/check-grammars.sh --c
+./formal/check-grammars.sh --c --artifacts "$out"
+```
+
+The second command uses the signature and effective input of a
+[three-file export](#export-three-artifacts). The C runtime builds its own
+rules for that binding. Use the command without `--c` to check the saved
+CFGs themselves. Both modes also accept K source and an effective input
+pattern as two arguments.
+
+**Binding.** The [unifier check](../DOCS/PATTERN_OPERATIONS.md#checking-the-c-unifier)
+runs on the same `k_bind` result that supplies the grammars. It checks
+the complete map from the effective input and signature nodes to C
+representatives before minimizing the output. Lean proves that this
+graph is isomorphic to the most general solution, including the nodes
+shared between the input and output ports. Starting at the output port,
+[the header proof](../formal/CHeader.lean) checks that the emitted rows
+form the reachable minimal graph in depth-first order. Lean checks the
+[encoding](../formal/CHeaderWire.lean) against the actual header bits.
+
+**Rule tables.** A [probe](../formal/c-boundary.c) uses the production
+runtime with a [temporary instrumented copy](../formal/c-rule-source.mjs)
+of the grammar header. It exports the rules built by `k_build` with actual
+call indices, widths, ordinals, roles and span offsets. The [importer](../formal/c-instances.mjs)
+compares the emitted output header with the JavaScript binding and gives
+Lean the graphs and the C tables separately.
+
+* [CGrammar](../formal/CGrammar.lean) checks every required arm and
+  excludes additional arms. It expands grouped instructions into the
+  actions of the bit grammar. For an unlisted tag the span must start
+  before the ordinal already consumed.
+* [CMachine](../formal/CMachine.lean) proves correspondence in both
+  directions between finite derivations and successful runs of this
+  grouped model. The input theorem covers every fitting finite payload
+  of a checked binding. The output theorem assumes a closed result
+  satisfying `Post`. The proofs allow arbitrary suffixes and sufficient
+  execution steps, with no fixed recursion limit.
+* [CControl](../formal/CControl.lean) proves that a successful derivation
+  cannot reenter an active rule at the same cursor. A rule that consumes
+  no bits and emits no actions is reusable at any cursor. Skipping rules
+  preserves the derivations provided every cache hit has that property.
+* [CRecode](../formal/CRecode.lean) discharges the `Faithful` hypothesis
+  for checked recoding tables and graph maps. For each finite wire, a
+  sufficient step bound exists for all its well-typed slices. At a shared
+  port this proves recovery of the same value even when tags acquire
+  different ordinals or widths.
+
+**Handle loops.** A [small importer](../formal/c-handles.mjs) checks the
+control structure of `k_nat(r, 1)` and `k_write_nat` in Clang's syntax tree.
+It translates their guards and arithmetic into Lean.
+[CHandles](../formal/CHandles.lean) and [CActions](../formal/CActions.lean)
+prove agreement with the handle codec, assuming that `k_get` and `k_put`
+read and write the specified bit pairs. The reader accepts precisely
+canonical handles below $2^{31}$ and leaves the suffix untouched.
+This limit preserves lookup for tables of at most $2^{31}$ entries.
+Separate lemmas justify rewinding a span and matching row fields by
+position when the unique labels agree in order.
+
+**Concrete executions.** With no arguments after `--c`, the probe also
+runs both C transformations for 14 envelopes. The reference factor
+supplies the intervening closed result. [Lean replays](../formal/CObservation.lean)
+the reads and writes, checking the saved table, exact span boundaries,
+closed payload, individual recoded slices, restored payload and unread
+padding. Seven shared ports include a graph map and recoder proof. One
+checks a recursive graph whose numbering changes after two equivalent
+nodes merge. Other examples project a field and reuse a handle.
+Negative checks alter a rewind, a call address, an emitted ordinal and
+a gap destination.
+
+Six envelopes run `K_VISIT` before binding. The probe checks that
+each rule starts with zero cache fields and ends inactive. It records
+the source node, hash, bucket heads, links, arm width, calls and final
+empty flag. Lean rebuilds the table from the original header using the
+observed hashes. It checks insertion order, every chain and the original
+call indices before reindexing by node. It replays the payload, comparing
+the cursor, cache and effective rows with the C observations. The cases
+include a shared zero-bit subtree reused at a later cursor, an unselected
+cycle, a header whose open products all remain unvisited and recursion
+through a selected tag.
+
+The [observer](../formal/c-rule-events.h) also records the ordered
+builder edits. [Lean](../formal/CRuleReplay.lean) starts at the recorded
+page cursor and checks the rule allocations, bucket updates, instruction
+appends and published descriptors. A 17-rule case fills the index,
+rehashes on a hit and then adds a new child. Both the insertion vector
+and the parent's instruction vector grow. Four negative checks corrupt
+an early link, an array address, a vector capacity and a call target.
+The link would have been overwritten before the final table check.
+
+**Scope.** These are proofs about the imported loop expressions,
+individual bindings, headers and rule tables. The probe, importers
+and graph correspondence are trusted. The concrete replays test the C
+implementation on the selected inputs. Separate [memory checks](../DOCS/PATTERN_OPERATIONS.md#checking-c-memory-operations)
+relate parent-pointer updates and constructor writes in live nodes
+to the unifier’s abstract classes. [`Parse.bind`](../formal/CParse.lean)
+starts with decoded reader events and the history of first-pass writes.
+It checks local target resolution and establishes the precondition of
+[`Loop.bind`](../formal/CBindEntry.lean).
+[`Visit.parse_bind`](../formal/CVisitBind.lean) includes the optional
+pass that closes visited products. For every finite `WireFits` value
+the [cached visitor](../formal/CVisitCache.lean) covers precisely the
+nodes reached by the payload. The [rule builder](../formal/CRuleBuild.lean)
+terminates on finite graphs and preserves call indices across growth.
+[`Store.checked`](../formal/CRuleAssembly.lean) uses a matching sequence
+of edits to derive the pointer chains, insertion vector and table
+required by [`Frames.visitor`](../formal/CStackRun.lean). This checks the native stack
+and [cache bytes](../formal/CRuleCache.lean) for hits, pushes, instruction
+fetches and returns, including calls that relocate the stack. With a
+fresh table, each visit uses the same entry and recursion decisions as
+the suffix model. On success all rules are inactive and the final empty
+flags agree with that model. The proof assumes correct wire reads,
+ordinal widths, label comparison and correspondence of the recorded
+allocations and writes with C. The observed traces fit on one page.
+[Transfer](../formal/CRuleTransfer.lean) permits arbitrary parser
+objects in its occupied suffix, given the same layout and decoded nodes.
+Separate bounded C checks cover parsing, binding, rule construction,
+stack operations, growth and header construction. Remaining work
+includes relating every parser and builder execution to the model
+and checking byte packing, padding,
+and the interaction of the stack and cache with actions in the input,
+output and recoding passes. The generated factor still
+has to preserve handle roles. The proofs assume sufficient resources and
+leave general rejection of malformed frames and compilation to native
+code or Wasm open. Running an executable requires no Lean installation.
 
 ## What the two transformations preserve
 
@@ -603,7 +757,8 @@ The generators specify the expected value and output pattern independently
 of `bind`. On each of 26,766 calls, the suite compares the status and
 closed frame of the direct interpreter with kVM (JavaScript and Wasm),
 uVM (Wasm) and JavaScript kTVM (before and after optimization). It then
-checks the common restoration against the expected encoding and compares
+checks both standalone Wasm executables and the common restoration
+against the expected encoding and compares
 both the value and the output pattern with the source K interpreter.
 For example, `collect` on an empty chain constructs `nil`. Its value
 alone leaves the element pattern unknown. When the input determines

@@ -3,6 +3,14 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef K_FACTOR_STRUCTURAL
+#define uvm_prepare k_prepare
+#define uvm_run k_run
+#define uvm_run_trusted k_run_trusted
+#define uvm_output k_output
+#define uvm_output_size k_output_size
+#endif
+
 uint8_t *uvm_prepare(uint32_t size);
 int uvm_run(void);
 int uvm_run_trusted(void);

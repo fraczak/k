@@ -6,6 +6,7 @@ import { argv, exit, stdin, stdout, stderr } from "node:process";
 import { instantiateWasmArtifact } from "../src/wasm.mjs";
 import { instantiateKTVMWasm, KTVM_WASM_METADATA_SECTION } from "../../../ktvm/wasm/index.mjs";
 import { instantiateUVMWasm } from "../../../uvm/wasm.mjs";
+import { instantiateExecutableWasm } from "../../../factorization/wasm.mjs";
 
 function helpText() {
   const prog = argv[1] || "k-wasm-run.mjs";
@@ -130,7 +131,9 @@ async function runServer(runner, { trusted = false } = {}) {
 async function instantiateRunner(bytes) {
   const module = await WebAssembly.compile(bytes);
   let executeWire;
-  if (WebAssembly.Module.customSections(module, KTVM_WASM_METADATA_SECTION).length > 0) {
+  if (WebAssembly.Module.exports(module).some(({ name }) => name === "k_run")) {
+    executeWire = (await instantiateExecutableWasm(module)).execute;
+  } else if (WebAssembly.Module.customSections(module, KTVM_WASM_METADATA_SECTION).length > 0) {
     const runner = await instantiateKTVMWasm(module);
     executeWire = runner.executeWire;
   } else if (WebAssembly.Module.exports(module).some(({ name }) => name === "uvm_run")) {

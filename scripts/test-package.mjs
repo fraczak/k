@@ -102,9 +102,16 @@ try {
   }
 
   const polymorphic = path.join(scratch, "poly-native");
-  run("uvm-compile", ["--polymorphic", "{} |ok", "-o", polymorphic]);
+  run("kvm-compile", ["--polymorphic", "{} |ok", "-o", polymorphic]);
   const adapted = run("k-native-run", [polymorphic], integer);
   assert.equal(run("k-print", [], adapted).toString().trim(), "ok");
+  for (const engine of ["ktvm", "uvm"]) {
+    const standalone = path.join(scratch, engine + "-identity");
+    run(engine + "-compile", ["()", "-o", standalone]);
+    assert.deepEqual(runProgram(standalone, [], integer), integer);
+    assert.deepEqual(runProgram(standalone, [], unit), unit);
+    assert.ok(!fs.existsSync(standalone + ".kpoly.json"));
+  }
 
   const { decodeObject } = await import(pathToFileURL(path.join(packageDir, "object.mjs")));
   const { compileObjectToKTVMWasm, instantiateKTVMWasm } = await import(

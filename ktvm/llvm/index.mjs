@@ -38,6 +38,7 @@ export function compileCToExecutable(
   {
     compiler = "clang",
     clangOpt = "-O3",
+    standard = "c99",
     keepCSource = false
   } = {}
 ) {
@@ -51,7 +52,7 @@ export function compileCToExecutable(
   try {
     const args = [
       clangOpt,
-      "-std=c99",
+      "-std=" + standard,
       "-Wno-unused-function",
       "-Wno-unused-label",
       cPath,
@@ -62,7 +63,7 @@ export function compileCToExecutable(
     return { exePath, cPath: keepCSource ? cPath : null };
   } catch (err) {
     const stderr = err.stderr ? err.stderr.toString("utf8") : err.message;
-    throw new Error(`kTVM clang compilation failed:\n${stderr}`);
+    throw new Error(`Native compilation failed:\n${stderr}`);
   } finally {
     if (!keepCSource) {
       try { fs.unlinkSync(cPath); } catch {}

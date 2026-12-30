@@ -56,6 +56,13 @@ theorem levels_le (fuel n k : Nat) (h : n ≤ fuel) :
 def ordinal (i n : Nat) : Bits :=
   (List.range (levels n n)).reverse.map i.testBit
 
+namespace C
+-- k_get accumulates the high bit first. Width and arm index are both
+-- checked against the model, including singleton and unused ordinals.
+def number (b : Bits) := b.foldl (fun i d => 2*i + d.toNat) 0
+def digits (v w : Nat) : Bits := (List.range w).reverse.map v.testBit
+end C
+
 theorem width (i n k : Nat) :
     (ordinal i n).length ≤ k ↔ n ≤ 2 ^ k := by
   simpa [ordinal] using levels_le n n k (Nat.le_refl _)

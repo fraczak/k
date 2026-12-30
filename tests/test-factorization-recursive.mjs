@@ -12,6 +12,8 @@ import {
 import { subPlist } from "../ktvm/schema.mjs";
 import { optimizeKTVM } from "../ktvm/optimize/index.mjs";
 import { executeKTVMWire } from "../ktvm/vm.mjs";
+import { compileExecutableWasm } from "../factorization/executable.mjs";
+import { instantiateExecutableWasm } from "../factorization/wasm.mjs";
 
 const source = readFileSync(new URL("./fixtures/factorization-recursive.k", import.meta.url), "utf8");
 const library = loadLibrary(compileLibrary(source));
@@ -27,6 +29,8 @@ for (const name of Object.keys(library.relAlias)) {
     kvm: compileKVMFactor(plan),
     kvmWasm: await compileKVMWasmFactor(plan),
     uvm: await compileUVMFactor(plan),
+    tape: await instantiateExecutableWasm(await compileExecutableWasm("ktvm", plan)),
+    structural: await instantiateExecutableWasm(await compileExecutableWasm("uvm", plan)),
     optimized: optimizeKTVM(compiled.module).module,
     ok: 0, failed: 0
   });
@@ -63,6 +67,10 @@ function example(label, schema, value) {
     const { interpret, direct, compiled, optimized } = entry;
     try {
       const y = interpret(original);
+      const envelope = expected === undefined ? { status: "FAILED", wire: null }
+        : { status: "OK", wire: encodeToWire(expected, target) };
+      assert.deepEqual(entry.tape.execute(input), envelope, "kTVM executable");
+      assert.deepEqual(entry.structural.execute(input), envelope, "uVM executable");
       const prepared = compiled.prepare(input);
       assert.deepEqual(prepared.binding.output, target, "unified output pattern");
       const closed = direct.run(prepared.wire);
@@ -268,9 +276,12 @@ function checkInputContracts() {
       tag("pair", product({ left: tag("a"), right: tag("b") }))]
   ]) {
     const input = encodeToWire(value, pattern(schema));
-    const { interpret, compiled } = entries.get(name);
+    const { interpret, compiled, tape, structural } = entries.get(name);
     assert.throws(() => interpret(decodeWire(input, { eager: true }).value), /does not intersect/, schema);
     assert.throws(() => compiled.prepare(input), /Incompatible input pattern/, schema);
+    for (const runner of [tape, structural]) {
+      assert.throws(() => runner.execute(input), /incompatible k-wire/, schema);
+    }
   }
 
   // A product can be witnessed inside an unlisted terminal variant.
@@ -280,7 +291,8 @@ function checkInputContracts() {
   const wire = encodeToWire(value, layout, { preserveOpenProducts: true });
   const expected = encodeToWire(tag("stop"), pattern("<{} end, {{} item, L next} node, {} stop, ...> = L"));
   const entry = entries.get("terminal");
-  for (const runner of [entry.direct, entry.compiled, entry.kvm, entry.kvmWasm, entry.uvm]) {
+  for (const runner of [entry.direct, entry.compiled, entry.kvm, entry.kvmWasm, entry.uvm,
+    entry.tape, entry.structural]) {
     assert.deepEqual(runner.execute(wire), { status: "OK", wire: expected });
   }
 }

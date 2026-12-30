@@ -74,7 +74,14 @@ control flow and ownership in `uvm/plan-procs.mjs`. Its C emitter
 produces one translation unit for both targets, with Clang emitting
 the native executable or the freestanding Wasm module.
 
-For a polymorphic entry, [`objects/polymorphic.mjs`](../objects/polymorphic.mjs)
+The [standalone kTVM and uVM commands](STANDALONE.md#ktvm-and-uvm-executables)
+use [one executable generator](../factorization/executable.mjs) for
+closed and polymorphic signatures. Both compile the closed KIR-P factor
+through the kTVM optimizer and the selected engine's C emitter. The same
+C boundary code runs in the native binary and the freestanding Wasm
+module. The separate kTVM Wasm API still emits WAT.
+
+For a hosted polymorphic entry, [`objects/polymorphic.mjs`](../objects/polymorphic.mjs)
 builds a joint input and output plan. The [wire adapter](../codecs/runtime/polymorphic-wire.mjs)
 binds the effective pattern and replaces subtrees the relation only
 forwards with private indices into a table of spans in the retained frame.

@@ -1,5 +1,6 @@
 // Independent finite model. Run with --exhaustive for both labels.
 import assert from "node:assert/strict";
+import { patternShapes } from "../helpers/pattern-shapes.mjs";
 import { unifyPatterns, minimizePattern, canonicalizePlistOrder } from "../../codecs/runtime/pattern-operations.mjs";
 import { exportPatternGraph } from "../../codecs/runtime/codec.mjs";
 import { patternToPropertyList } from "../../codecs/runtime/pattern-json.mjs";
@@ -103,24 +104,7 @@ function checkCompiler(nodes) {
 }
 
 const exhaustive = process.argv.includes("--exhaustive");
-function choices(n) {
-  const variants = [["any", []]];
-  for (const kind of ["open-product", "open-union", "closed-product", "closed-union"]) {
-    for (let a = -1; a < n; a++) {
-      for (let b = -1; b < (exhaustive ? n : 0); b++) {
-        variants.push([kind, [["b", b], ["a", a]].filter(([, id]) => id >= 0)]);
-      }
-    }
-  }
-  return variants;
-}
-
-const shapes = choices(1).map(node => [node]);
-const two = choices(2);
-for (const root of two) {
-  if (!root[1].some(([, id]) => id === 1)) continue;
-  for (const child of two) shapes.push([root, child]);
-}
+const shapes = patternShapes(exhaustive);
 assert.equal(shapes.length, exhaustive ? 757 : 61);
 const original = structuredClone(shapes);
 let accepted = 0;

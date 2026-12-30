@@ -16,7 +16,7 @@ or [try the browser REPL](https://fraczak.github.io/k/).
 | [Textual values](TEXTUAL_VALUES.md) | Unicode strings, tags, singleton ambiguity, and the JavaScript parser and printer |
 | [Using and writing codecs](CODECS.md) | [Codec commands](CODECS.md#codec-commands), module contract and a complete example |
 | [Wire format](../codecs/WIRE_FORMAT.md) | Pattern framing, binary payload encoding, and safe vs. trusted ingress |
-| [Factorization prototype](../factorization/README.md) | Compiling polymorphic relations once and recoding input and output envelopes |
+| [Factorization](../factorization/README.md) | The common kTVM and uVM executable layout, the monomorphic factor and both envelope transformations |
 | [Product envelopes](PRODUCT_ENVELOPES.md) | How a value closes visited products before unification and when unselected alternatives stay open |
 | [Glossary](DICTIONARY.md) | The vocabulary used in these guides |
 

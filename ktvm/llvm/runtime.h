@@ -23,10 +23,12 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#ifndef __wasm__
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 #include <time.h>
+#endif
 
 /* =========================================================================
  * Error & Status Codes
@@ -3329,9 +3331,13 @@ typedef struct {
 } KtvmRunTiming;
 
 static inline int64_t ktvm_now_ns(void) {
+#ifdef __wasm__
+  return 0;
+#else
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+#endif
 }
 
 static int32_t ktvm_run_wire(
@@ -3412,6 +3418,13 @@ static int32_t ktvm_run_wire(
  * 11. CLI / Persistent `--server` / `--bench` Driver
  * ========================================================================= */
 
+#ifndef __wasm__
+#ifdef K_FACTOR_TAPE
+static int32_t ktvm_run_envelope(KtvmRuntime *, const uint8_t *, size_t,
+                                 uint8_t **, size_t *, KtvmRunTiming *, int);
+#else
+#define ktvm_run_envelope ktvm_run_wire
+#endif
 static int ktvm_read_exact(FILE *f, uint8_t *buf, size_t n) {
   size_t off = 0;
   while (off < n) {
@@ -3483,7 +3496,7 @@ int main(int argc, char **argv) {
       int64_t t_ipc_in = trace ? ktvm_now_ns() : 0;
 
       KtvmRunTiming tm = {0, 0, 0};
-      int32_t out_len = ktvm_run_wire(&rt, in_buf, in_len, &out_buf, &out_cap, trace ? &tm : NULL, req_trusted);
+      int32_t out_len = ktvm_run_envelope(&rt, in_buf, in_len, &out_buf, &out_cap, trace ? &tm : NULL, req_trusted);
       if (out_len < 0) {
         fprintf(stderr, "KTVM_ERROR code=%d\n", out_len);
         fflush(stderr);
@@ -3528,7 +3541,7 @@ int main(int argc, char **argv) {
 
   if (bench_calls > 0) {
     /* Warmup */
-    int32_t chk = ktvm_run_wire(&rt, in_buf, in_len, &out_buf, &out_cap, NULL, trusted);
+    int32_t chk = ktvm_run_envelope(&rt, in_buf, in_len, &out_buf, &out_cap, NULL, trusted);
     if (chk < 0) {
       fprintf(stderr, "KTVM_ERROR code=%d\n", chk);
       free(in_buf); free(out_buf); ktvm_destroy(&rt);
@@ -3536,7 +3549,7 @@ int main(int argc, char **argv) {
     }
     int64_t t0 = ktvm_now_ns();
     for (int c = 0; c < bench_calls; c++) {
-      ktvm_run_wire(&rt, in_buf, in_len, &out_buf, &out_cap, NULL, trusted);
+      ktvm_run_envelope(&rt, in_buf, in_len, &out_buf, &out_cap, NULL, trusted);
     }
     int64_t dt = ktvm_now_ns() - t0;
     fprintf(stderr, "K_KTVM_BENCH calls=%d total_ns=%lld per_call_ns=%.2f\n",
@@ -3545,7 +3558,7 @@ int main(int argc, char **argv) {
     return 0;
   }
 
-  int32_t out_len = ktvm_run_wire(&rt, in_buf, in_len, &out_buf, &out_cap, NULL, trusted);
+  int32_t out_len = ktvm_run_envelope(&rt, in_buf, in_len, &out_buf, &out_cap, NULL, trusted);
   if (print_telemetry) {
     fprintf(stderr,
       "KTVM_TELEMETRY steps=%d peak_nodes=%d peak_bytes=%d table_lookups=%d splices=%d mux_demux_fusions=%d spec_rollbacks=%d spec_upstream_aborts=%d spec_tail_splices=%d after_settlements=%d\n",
@@ -3566,4 +3579,5 @@ int main(int argc, char **argv) {
   return 0;
 }
 
+#endif /* !__wasm__ */
 #endif /* KTVM_RUNTIME_H */

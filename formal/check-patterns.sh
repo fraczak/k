@@ -11,3 +11,12 @@ for module in ProductEnvelope PatternQuotient PatternWorklist PatternMinimizatio
 do
   lean -DwarningAsError=true -o "$build/formal/$module.olean" "formal/$module.lean"
 done
+if [ "${1:-}" = "--c" ]; then
+  shift
+  lean -DwarningAsError=true -o "$build/formal/FactorHandles.olean" formal/FactorHandles.lean
+  lean -DwarningAsError=true -o "$build/formal/BoundaryGrammar.olean" formal/BoundaryGrammar.lean
+  sh formal/check-c.sh --bind "$@"
+elif [ "$#" -gt 0 ]; then
+  echo "usage: $0 [--c [--small | left-pattern right-pattern]]" >&2
+  exit 2
+fi

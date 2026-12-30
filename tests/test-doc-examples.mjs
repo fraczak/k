@@ -161,7 +161,7 @@ try {
 
   const standalone = blocks("DOCS/STANDALONE.md", "sh").join("\n");
   const output = runShell(standalone + '\nnode backends/wasm/bin/k-wasm-run.mjs "$out/uvm.wasm" "$out/unit.wire" | node codecs/k-print.mjs');
-  assert.deepEqual(output.split("\n"), Array(7).fill("ok"));
+  assert.deepEqual(output.split("\n"), [...Array(6).fill("ok"), "ok", "{}", "ok"]);
   assert.equal(runModule(example("DOCS/STANDALONE.md", "js", "compileUVMLiveWasm")), "8 4 Gray8");
 
   const reader = example("codecs/WIRE_FORMAT.md", "js", "function readFrame");

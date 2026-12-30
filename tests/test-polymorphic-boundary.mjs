@@ -286,7 +286,13 @@ try {
       const wire = encodeToWire(input);
       const expected = encodeToWire(variant("ok"));
       assert.deepEqual(cli("backends/wasm/bin/k-wasm-run.mjs", [wasm], wire), expected);
-      assert.deepEqual(cli("backends/bin/k-native-run.mjs", [native], wire), expected);
+      if (engine === "kvm") {
+        assert.deepEqual(cli("backends/bin/k-native-run.mjs", [native], wire), expected);
+      } else {
+        const result = spawnSync(native, [], { input: wire });
+        assert.equal(result.status, 0, result.stderr.toString());
+        assert.deepEqual(result.stdout, expected);
+      }
     }
   }
 
@@ -305,7 +311,7 @@ try {
     }
   }
 
-  const native = join(scratch, "uvm");
+  const native = join(scratch, "kvm");
   const contract = JSON.parse(await readFile(native + ".kpoly.json", "utf8"));
   assert.equal(contract.version, 3);
   await writeFile(native + ".kpoly.json", JSON.stringify({ ...contract, version: 2 }));

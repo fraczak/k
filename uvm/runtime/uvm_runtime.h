@@ -342,6 +342,9 @@ static UChunk *uvm_raw_alloc_chunk(UVMRuntime *rt, size_t min_cap) {
   size_t total = sizeof(UChunk) + 16u + cap;
 #ifdef __wasm__
   (void)rt;
+#ifdef K_FACTOR_STRUCTURAL
+  UChunk *ch = (UChunk *)k_alloc(total, 1);
+#else
   extern unsigned char __heap_base;
   static uintptr_t wasm_top = 0;
   if (!wasm_top) wasm_top = ((uintptr_t)&__heap_base + 15u) & ~(uintptr_t)15u;
@@ -356,6 +359,7 @@ static UChunk *uvm_raw_alloc_chunk(UVMRuntime *rt, size_t min_cap) {
   }
   UChunk *ch = (UChunk *)wasm_top;
   wasm_top = end;
+#endif
   rt->arena_reserved_bytes += total;
 #else
   if (rt->arena_max_bytes && (rt->arena_reserved_bytes > rt->arena_max_bytes || total > rt->arena_max_bytes - rt->arena_reserved_bytes)) {

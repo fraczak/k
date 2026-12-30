@@ -15,9 +15,9 @@ Run the examples below from the repository root after `npm install`.
 | `factor.kir.json`, `input.cfg`, `output.cfg` | [Monomorphic factor and two grammars with output](../factorization/README.md#export-three-artifacts) | `k-factorize`, `loadFactorArtifacts` |
 | `.kvm` | JSON kVM artifact: polymorphic `KVM-P` template or specialized `KVM` program | `k-compile`, specialization API, backends |
 | `.ktvm` / `.ktvmp` | Textual DSL or JSON kTVM module (`format: "k-tvm"`, version 1) | JavaScript API (`ktvm/`) |
-| `.wasm` | A kVM, kTVM, or uVM module with runner metadata | Engine compilers with `--target=wasm`, `k-wasm-compile`, `k-wasm-run` |
+| `.wasm` | A [standalone wire module](STANDALONE.md#ktvm-and-uvm-executables) or an engine module with runner metadata | Engine compilers with `--target=wasm`, `k-wasm-compile`, `k-wasm-run` |
 | Native executable | A compiled program with a wire entry | Engine compilers, `k-llvm-build` |
-| `.kpoly.json` | Polymorphic contract paired with a native kernel by executable hash | Engine compilers with `--polymorphic`, `k-native-run` |
+| `.kpoly.json` | Polymorphic contract paired with a native kernel by executable hash | `kvm-compile --polymorphic`, `compilePolymorphicNative`, `k-native-run` |
 
 A source file executed directly needs a terminal expression. A library can
 contain definitions only. Definitions alone are also valid REPL input.
