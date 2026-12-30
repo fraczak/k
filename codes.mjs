@@ -102,7 +102,7 @@ function minimize(codes) {
   return { classes, representatives };
 }
 
-function resolveRefs(codes) {
+function resolveRefs(codes, repository) {
   const resolved = {};
   
   for (const name in codes) {
@@ -116,7 +116,7 @@ function resolveRefs(codes) {
         resolved[name] = refName;
       } 
       // Check if it's a reference to an existing canonical hash in the repository
-      else if (theRepository.codes[code.ref] !== undefined) {
+      else if (repository[code.ref] !== undefined) {
         resolved[name] = code.ref;
       } 
       else {
@@ -159,9 +159,9 @@ function normalizeAll(codes, representatives) {
   }, {});
 }
 
-function finalize(codes) {
+function finalize(codes, repository = theRepository.codes) {
   // First, resolve all @name references to their actual code definitions
-  const refResolution = resolveRefs(codes);
+  const refResolution = resolveRefs(codes, repository);
   const resolvedCodes = {};
   
   for (const name in codes) {
@@ -173,7 +173,7 @@ function finalize(codes) {
       // Check if target is a canonical hash (starts with @)
       if (target.startsWith("@")) {
         // Reference to existing canonical hash in repository
-        resolvedCodes[name] = theRepository.codes[target];
+        resolvedCodes[name] = repository[target];
       } else {
         // Reference to a user-defined type in current codes
         resolvedCodes[name] = codes[target];
@@ -222,8 +222,8 @@ function finalize(codes) {
   };
 }
 
-function finalizeIncremental(newCodes) {
-  const refResolution = resolveRefs(newCodes);
+function finalizeIncremental(newCodes, repository) {
+  const refResolution = resolveRefs(newCodes, repository);
   const resolvedCodes = {};
 
   for (const name in newCodes) {
@@ -231,7 +231,7 @@ function finalizeIncremental(newCodes) {
     if (code.code === "ref" && code.ref.startsWith("@")) {
       const target = refResolution[name];
       if (target.startsWith("@")) {
-        resolvedCodes[name] = theRepository.codes[target];
+        resolvedCodes[name] = repository[target];
       } else {
         resolvedCodes[name] = newCodes[target];
       }
@@ -246,7 +246,7 @@ function finalizeIncremental(newCodes) {
     const name = queue.shift();
     if (reachableCodes[name]) continue;
 
-    const code = resolvedCodes[name] || theRepository.codes[name];
+    const code = resolvedCodes[name] || repository[name];
     if (code == null) {
       throw new Error(`Type references undefined type: ${name}`);
     }
@@ -257,28 +257,42 @@ function finalizeIncremental(newCodes) {
     }
   }
 
-  return finalize(reachableCodes);
+  return finalize(reachableCodes, repository);
 }
 
-function register(newCodes) {
-  const { codes, representatives } = finalizeIncremental(newCodes);
+function registerIn(repository, newCodes) {
+  const { codes, representatives } = finalizeIncremental(newCodes, repository);
   const reps = Object.values(representatives).reduce((reps,rep) => 
     ({...reps, [rep]:rep})
   , {});
   for (const rep in reps) {
     if (codes[rep] !== undefined) {
-      theRepository.codes[rep] = codes[rep];
+      repository[rep] = codes[rep];
     }
   };
   return representatives;
 }
 
+function findIn(repository, codeName) {
+  return JSON.parse(JSON.stringify(repository[codeName] || {code: "undefined"}));
+}
+
+function register(newCodes) {
+  return registerIn(theRepository.codes, newCodes);
+}
+
 function find(codeName) {
-  return JSON.parse(JSON.stringify(theRepository.codes[codeName] || {code: "undefined"}));
-};
+  return findIn(theRepository.codes, codeName);
+}
 
 function load(dump) {
   theRepository.codes = dump;
+  // Hydrated graphs can outlive the next load. Keep both operations on
+  // their own table, including recursive lookups during registration.
+  return {
+    register: newCodes => registerIn(dump, newCodes),
+    find: codeName => findIn(dump, codeName)
+  };
 }
 
 function dump() {

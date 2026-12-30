@@ -22,8 +22,8 @@ function serializeTypePatternGraph(typePatternGraph) {
   };
 }
 
-function hydrateTypePatternGraph(serialized) {
-  const graph = new TypePatternGraph(codes.register, codes.find);
+function hydrateTypePatternGraph(serialized, repository) {
+  const graph = new TypePatternGraph(repository.register, repository.find);
   graph.patterns.nodes = serialized.patterns.nodes;
   graph.patterns.parent = serialized.patterns.parent.map((parent) => parent ?? undefined);
   graph.edges = serialized.edges;
@@ -40,10 +40,10 @@ function serializeRelation(rel, typeDerivation = rel.typeDerivation) {
   };
 }
 
-function hydrateRelation(rel) {
+function hydrateRelation(rel, repository) {
   return {
     ...rel,
-    typePatternGraph: hydrateTypePatternGraph(rel.typePatternGraph)
+    typePatternGraph: hydrateTypePatternGraph(rel.typePatternGraph, repository)
   };
 }
 
@@ -659,11 +659,11 @@ function hydrateObject(object) {
   if (object?.format !== "k-object") {
     throw new Error("Unsupported k object file");
   }
-  codes.load(object.codes);
+  const repository = codes.load(object.codes);
   const hydratedRels = Object.fromEntries(
     Object.entries(object.rels).map(([name, rel]) => [
       name,
-      hydrateRelation(rel)
+      hydrateRelation(rel, repository)
     ])
   );
   return {

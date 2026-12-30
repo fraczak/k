@@ -214,6 +214,22 @@ const nth = `
   nth
 `;
 
+// A hydrated object keeps its type definitions when another object is loaded.
+{
+  const selector = compile(nth);
+  const first = factorize(selector);
+  const identity = hydrateObject(compileObject("()"));
+  const second = factorize(identity);
+  assert.deepEqual(factorize(selector), first);
+  const graph = selector.rels[selector.main].typePatternGraph;
+  const index = Object.keys(selector.codes).find(key => selector.codes[key].union?.here);
+  assert.ok(index);
+  const { wrap } = graph.registerCodeDef({ wrap: { code: "product", product: { item: index } } });
+  assert.deepEqual(graph.findCode(wrap).product, { item: index });
+  assert.equal(identity.codes[wrap], undefined);
+  assert.deepEqual(factorize(identity), second);
+}
+
 {
   const { program, check } = fixture(nth);
   assert.equal(program.instances.filter(x => x.name === "nth").length, 1);
