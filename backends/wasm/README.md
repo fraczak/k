@@ -94,6 +94,10 @@ The entry ABI is `(input_pointer i32) -> (output_pointer i32, ok i32)`.
 
 The host decodes a wire value, writes it into linear memory, invokes the
 entry, reads the result under its output pattern, and writes a wire value.
+For a polymorphic module carrying a wire-adapter plan, `execute` transfers
+carrier words (`adaptPolymorphicInputWords` / `restorePolymorphicOutputWords`)
+directly to and from linear memory without building intermediate carrier
+`k-wire` frames or JS `Value` trees.
 `instantiateWasmArtifact` also exposes `executeValue` for in-memory `Value`
 input/output and optional phase tracing.
 
