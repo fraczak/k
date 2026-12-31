@@ -7,12 +7,28 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-- `ktvm-compile` and `uvm-compile` now produce a single
+## [12.0.0] — 2026-12-31 — Standalone compilation by factorization
+
+- **Breaking change.** `ktvm-compile` and `uvm-compile` now produce a single
   [factored executable](DOCS/STANDALONE.md#ktvm-and-uvm-executables)
-  for both closed and polymorphic signatures. Run native output directly
-  on wire envelopes. The Wasm modules expose the same `k_*` entry points
-  for both engines and need no imports. Existing kernel embedding APIs
-  and the kVM command retain their own interfaces.
+  for both closed and polymorphic signatures. Run the new native programs
+  directly on wire envelopes, without `k-native-run` or a contract file.
+  Use `k-wasm-run` or the common `k_*` exports for new Wasm modules.
+  Both commands accept compatible envelopes by default. Use
+  `--input-pattern` to require a specific closed layout. Kernel embedding
+  APIs and the kVM command retain their existing interfaces.
+- Add [`k-factorize`](factorization/README.md#export-three-artifacts) to
+  export the monomorphic KIR-P factor and the input and output grammars
+  as `factor.kir.json`, `input.cfg` and `output.cfg`.
+- Separate [pattern unification, minimization and canonical ordering](DOCS/PATTERN_OPERATIONS.md).
+  Preserve shared variables across both ports and keep each loaded
+  object's type definitions independent.
+- Precompute both grammars for closed signatures when the input header
+  matches exactly. Reuse the uVM Wasm split cache across invocations.
+- Fix symlinked CLI entry points, uVM continuation handling, kTVM kernel
+  splitting and LLVM lowering. Use the same specialized kVM program in
+  the Wasm and LLVM arithmetic benchmarks.
+- Regenerate both parsers before running the npm publication checks.
 
 ## [11.0.0] — 2026-12-27 — Product envelopes and polymorphic compilation
 
