@@ -513,7 +513,7 @@ the same rule at the same cursor would have the same derivation.
 
 [Visit.parse_bind](../formal/CVisitBind.lean) connects these results to
 the parser and unifier. All visits stay within the input header, so
-[`k_execute`](../factorization/runtime/executable.h) can skip the pass
+[`k_boundary`](../factorization/runtime/executable.h) can skip the pass
 when that header has no open products. Otherwise a separate cursor
 reads the payload. The [arena proof](../formal/CParseVisit.lean) applies
 the recorded entries in order. Only the four kind bytes of a visited

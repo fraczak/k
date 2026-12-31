@@ -38,7 +38,29 @@ Wasm programs run these stages.
    table, fill product gaps and recode each saved slice by label.
    Emit the minimized output graph in depth-first wire order.
 
-The standalone runtime builds its grammars anew for each frame.
+For a fully closed signature the compiler already knows the binding for
+its own canonical input header. It emits both grammars as C tables.
+Products call their fields in wire order. Each union arm emits the
+ordinal it read and calls the corresponding payload rule. Recursive edges
+refer to the same rule again. At execution time an exact comparison of
+the header bits selects these tables, leaving any payload bits in the
+last header byte untouched. Both grammars still run, including ordinal
+and padding checks in normal mode. Each invocation resets their recursion
+markers and empty-rule memoization, including after rejected frames.
+
+Every other header goes through the general binding and grammar builder.
+This includes equivalent graphs with a different numbering, open products
+whose presence depends on the payload, and unions with fewer listed tags.
+Polymorphic signatures continue to use the general path on every call.
+The C correspondence checks below cover the general builder. Executable
+tests compare the precomputed path with the JavaScript reference.
+
+In uVM Wasm the split cache belongs to the module instance. It contains
+offsets and an epoch per entry. Only the table and its epoch survive
+the kernel reset. The next preparation advances the epoch, clearing the
+table before reusing epoch one after wraparound. No pointer into the
+previous frame's allocation arena survives the reset.
+
 The separate JavaScript API below also supports saving a pair for
 one binding and compiling it as a Node extension. The [C boundary
 checks](#checking-the-standalone-c-boundary) compare productions built by

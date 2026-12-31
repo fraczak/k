@@ -9,6 +9,9 @@ import { encodeToWire } from "../codecs/runtime/prefix-codec.mjs";
 import { patternFromFilter } from "../codecs/runtime/pattern-k.mjs";
 import { compileObject, hydrateObject } from "../object.mjs";
 import { compileFactor, factorize } from "../factorization/index.mjs";
+import { generateExecutableC } from "../factorization/executable.mjs";
+import { instantiateExecutableWasm } from "../factorization/wasm.mjs";
+import { compileWithBundledToolchain } from "../uvm/wasm-toolchain.mjs";
 import { recursiveAlias } from "./helpers/pattern-shapes.mjs";
 import { presenceFixtures } from "./helpers/polymorphic-presence.mjs";
 import { BitDeque } from "../ktvm/bit-deque.mjs";
@@ -41,7 +44,8 @@ function build(engine, target, source, options = []) {
     assert.ok([0, 1, 2].includes(status), stderr.toString());
     const match = /K_FACTOR input_rules=(\d+) output_rules=(\d+) handles=(\d+)/.exec(stderr);
     if (!status) assert.ok(match, "missing grammar execution trace");
-    return { status, output: stdout, counts: match?.slice(1).map(Number) };
+    return { status, output: stdout, counts: match?.slice(1).map(Number),
+      precompiled: /precompiled=1/.test(stderr) };
   };
   const module = new WebAssembly.Module(readFileSync(path));
   assert.deepEqual(WebAssembly.Module.imports(module), []);
@@ -60,9 +64,11 @@ function check(engine, target, source, samples, invalid = [], options) {
   const reference = compileFactor(factorize(hydrateObject(compileObject(source))));
   const run = build(engine, target, source, options);
   for (const bad of invalid) assert.equal(run(bad).status, 2);
-  for (const [input, expectedHandles] of samples) {
+  for (const [input, expectedHandles, precompiled = false] of samples) {
     const expected = reference.execute(input);
-    const { status, output, counts } = run(input);
+    const result = run(input);
+    const { status, output, counts } = result;
+    if (target === "native") assert.equal(result.precompiled, precompiled, source);
     assert.equal(status, expected.status === "OK" ? 0 : 1, source);
     if (status) continue;
     assert.deepEqual(output, expected.wire, source);
@@ -71,15 +77,45 @@ function check(engine, target, source, samples, invalid = [], options) {
   }
 }
 
+// Observe the actual split table without adding exports to production modules.
+async function checkSplitCache() {
+  const plan = factorize(hydrateObject(compileObject("()")));
+  const code = generateExecutableC("uvm", plan, { target: "wasm" }) + `
+    uint32_t test_epoch(void) { return G_RT.split_epoch; }
+    uint32_t test_stale(void) { return G_RT.split_cache[0].epoch; }
+    void test_wrap(void) {
+      G_RT.split_cache[0].epoch = 1;
+      G_RT.split_epoch = UINT32_MAX;
+    }
+  `;
+  const exports = ["k_prepare", "k_run", "k_output", "k_output_size",
+    "test_epoch", "test_stale", "test_wrap"];
+  const wasm = await compileWithBundledToolchain(code,
+    ["--no-entry", "--export-memory", ...exports.map(name => "--export=" + name)], "-O2");
+  const { execute, exports: x } = await instantiateExecutableWasm(wasm);
+  const same = input => assert.deepEqual(execute(input), { status: "OK", wire: input });
+  same(wire(unit));
+  assert.equal(x.test_epoch(), 1);
+  assert.throws(() => execute(Buffer.alloc(0)), TypeError);
+  same(wire(product({ left: tag("a"), right: tag("b") })));
+  assert.equal(x.test_epoch(), 2, "retain the cache epoch across frame resets");
+  x.test_wrap();
+  same(wire(unit));
+  assert.equal(x.test_epoch(), 1);
+  assert.equal(x.test_stale(), 0, "clear stale entries before reusing epoch one");
+}
+
 try {
+  await checkSplitCache();
   for (const engine of ["ktvm", "uvm"]) for (const target of ["native", "wasm"]) {
     const bit = "<{} a, {} b>";
     const closed = wire(tag("b"), bit);
     check(engine, target, "?" + bit + " ()", [
-      [closed, 0], [wire(tag("b"), "<{} b, ...>"), 0]
+      [closed, 0, true], [wire(tag("b"), "<{} b, ...>"), 0],
+      [wire(tag("a"), bit), 0, true]
     ], [wire(unit), Buffer.alloc(0), closed.subarray(0, -1), Buffer.concat([closed, Buffer.alloc(1)])]);
     const fixed = JSON.stringify(patternFromFilter("?" + bit));
-    check(engine, target, "?" + bit + " /a", [[closed, 0], [wire(tag("a"), bit), 0]],
+    check(engine, target, "?" + bit + " /a", [[closed, 0, true], [wire(tag("a"), bit), 0, true]],
       [wire(tag("b"), "<{} b, ...>")], ["--input-pattern", fixed]);
     const unicode = product({ "": unit, "x": tag("b"), "λ": unit, "漢": unit,
       "\ue000": tag("z"), "🦉": unit, "\u{20000}": unit, "\u{10ffff}": unit });
@@ -108,6 +144,14 @@ try {
     const list = "<{<{} a, {} b> car, L cdr} cons, {} nil> = L";
     const nil = tag("nil");
     const cons = (car, cdr) => tag("cons", product({ car, cdr }));
+    const recursive = wire(cons(tag("a"), cons(tag("b"), nil)), list);
+    check(engine, target, "?" + list + " ()", [
+      [recursive, 0, true], [wire(nil, list), 0, true], [recursive, 0, true]
+    ], [recursive.subarray(0, -1), Buffer.concat([recursive, Buffer.alloc(1)])]);
+    const tri = patternFromFilter("?<{} a, {} b, {} c>");
+    check(engine, target, "?<{} a, {} b, {} c> ()", [
+      [frame(tri, 2, 2), 0, true], [frame(tri, 0, 2), 0, true]
+    ], [frame(tri, 3, 2)]);
     check(engine, target, "list[X] = <{X car, L cdr} cons, {} nil> = L; ?list[X] /cons .car",
       [[wire(nil, list), 0], [wire(cons(tag("b"), cons(tag("a"), nil)), list), 2]]);
     console.log(engine, target, "factored executable passed");

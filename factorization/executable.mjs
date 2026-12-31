@@ -1,11 +1,11 @@
 import { readFileSync } from "node:fs";
-import { BitDeque } from "../ktvm/bit-deque.mjs";
+import { choiceWidth } from "../codecs/runtime/prefix-codec.mjs";
 import { compileCToExecutable, compileKTVMToC } from "../ktvm/llvm/index.mjs";
 import { compileKIRToKTVM } from "../ktvm/lower-kir.mjs";
 import { optimizeKTVM } from "../ktvm/optimize/index.mjs";
 import { isClosedPlist, mooreMinimize, schemasEquivalent } from "../ktvm/schema.mjs";
-import { frameEnvelopedWire } from "../ktvm/wire.mjs";
 import { compileMonoModuleToUVMC } from "../uvm/codegen-c.mjs";
+import { encodePatternHeaderBits } from "../uvm/schema-analyze.mjs";
 import { compileWithBundledToolchain } from "../uvm/wasm-toolchain.mjs";
 import { factorize } from "./factorize.mjs";
 import { bind } from "./patterns.mjs";
@@ -13,13 +13,29 @@ import { bind } from "./patterns.mjs";
 const source = name => readFileSync(new URL(name, import.meta.url), "utf8");
 
 function header(name, graph) {
-  const empty = new BitDeque(-1);
-  try {
-    const bytes = frameEnvelopedWire(graph, empty);
-    return `static const uint8_t ${name}[] = {${bytes.join(",")}};`;
-  } finally {
-    empty.release();
-  }
+  const { bytes, bitLen } = encodePatternHeaderBits(graph);
+  return `static const uint8_t ${name}[] = {${bytes.join(",")}};\nenum { ${name}_bits = ${bitLen} };`;
+}
+
+// At the exact closed layout each ordinal is its own image. Compile the
+// same grouped productions as k_define, including recursive back edges.
+// File-scope compound literals keep the words alive across invocations.
+function closedRules(name, mode, graph) {
+  const call = target => `{.op=K_CALL, .call=&${name}[${target}]}`;
+  const word = steps => steps.length
+    ? `{.n=${steps.length}, .v=(KStep[]){${steps.join(",")}}}` : "{0}";
+  const rules = graph.map(([kind, edges]) => {
+    const width = choiceWidth(edges.length);
+    const arms = kind === "closed-product"
+      ? [word(edges.map(([, target]) => call(target)))]
+      : edges.map(([, target], i) => {
+        const emit = `{.op=K_EMIT, .value=${i}, .width=${width}}`;
+        return word(width ? [emit, call(target)] : [call(target)]);
+      });
+    const words = arms.length ? `(KWord[]){${arms.join(",")}}` : "NULL";
+    return `  {.mode=${mode}, .count=${arms.length}, .arms=${words}}`;
+  });
+  return `static KRule ${name}[${rules.length}] = {\n${rules.join(",\n")}\n};`;
 }
 
 const exports = ["prepare", "run", "run_trusted", "output", "output_size",
@@ -52,7 +68,15 @@ export function generateExecutableC(engine, plan, { inputPattern = null, target 
     kernel.cSource,
     header("k_signature", plan.signature),
     ...fixed,
-    ...["wire", "binding", "grammar", "machine", "executable"].map(name => source("runtime/" + name + ".h")),
+    ...["wire", "binding", "grammar", "machine"].map(name => source("runtime/" + name + ".h")),
+    ...(isClosedPlist(plan.signature) ? [
+      "#define K_CLOSED_GRAMMARS 1",
+      header("k_closed_input", plan.inputPattern),
+      header("k_closed_output", plan.outputPattern),
+      closedRules("k_pre", "K_PRE", plan.inputPattern),
+      closedRules("k_post", "K_POST", plan.outputPattern)
+    ] : []),
+    source("runtime/executable.h"),
     !tape && target === "native" ? source("../uvm/runtime/stdio.c") : ""
   ].join("\n");
 }

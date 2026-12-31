@@ -77,8 +77,8 @@ printf '{x:{},y:ok}' | node codecs/k-parse.mjs | "$out/pick" | node codecs/k-pri
 These print `ok` and `{}`. The two fields make the product explicit.
 In textual K values, `{x:ok}` alone would denote a variant tagged `x`.
 
-For each frame the program reads the [effective pattern](PRODUCT_ENVELOPES.md)
-and then performs five operations.
+The five stages of an executable depend on the
+[effective pattern](PRODUCT_ENVELOPES.md) of each frame.
 
 1. Unify it with the input port of the original signature, preserving
    equations shared with the output port.
@@ -89,14 +89,18 @@ and then performs five operations.
 5. On success, run the output grammar, substitute handles, recode saved
    spans and return the result under the unified output pattern.
 
-A **fully closed signature** uses the same five operations and allocates
-zero handles. For instance, a value tagged `b` under `<{} b, ...>` carries
+A **fully closed signature** allocates zero handles. The compiler performs
+the first two stages ahead of time for its canonical input header. When
+those exact header bits arrive the executable uses the precomputed rules.
+Other encodings still need binding and grammar construction. For instance,
+a value tagged `b` under `<{} b, ...>` carries
 no ordinal bits. A factor expecting `<{} a, {} b>` needs one bit, `1`.
 The input grammar writes it. A closed *incoming envelope* alone says
 nothing about the number of handles a polymorphic signature needs.
 
 Set `K_TRACE_FACTOR=1` on a native invocation to print grammar rule
-counts and the number of allocated handles to stderr. The wire remains
+counts, the number of allocated handles and `precompiled=1` for the
+precomputed case or `precompiled=0` for the general case to stderr. The wire remains
 on stdout. Both targets report status 0 for success, 1 for ordinary K
 failure and 2 for malformed or incompatible input. Resource errors
 can also terminate execution.
