@@ -8,6 +8,7 @@ The engines are kVM, kTVM and uVM. Wasm and native are targets.
 
 | Command | Workload |
 | --- | --- |
+| `npm run benchmark` | Arithmetic through JavaScript, the kVM interpreter, Wasm and LLVM, plus separate KIR-P export timing |
 | `npm run compare` | Shared harness for polymorphic list operations (JS, kVM, Wasm, LLVM, kTVM) |
 | `npm run perf:poly` | List operations across execution lanes |
 | `npm run perf:poly:trace` | List timing phases and call profiles |
@@ -18,8 +19,16 @@ The engines are kVM, kTVM and uVM. Wasm and native are targets.
 | `node harness/experiments/uvm-fusion.mjs` | Isolate fusion and table lookup on a 65,536-bit addition and check the uVM paper's opening example |
 | `node harness/experiments/uvm-guarded-ieee.mjs` | Compare optional binary64 multiplication dispatch with the hosted K fallback |
 | `node harness/experiments/uvm-compare.mjs --workload lsb_add` | Compare all three compiled engines on both targets |
-| `npm run benchmark` | End-to-end artifact/execution measurements |
 | `npm run benchmark:html` | Render generated benchmark-results.json |
+
+In `npm run benchmark`, Wasm and LLVM consume the same specialized kVM
+program. The LLVM backend compacts its allocation arena at eligible
+self-tail calls. Older benchmark runs that passed the intermediate KIR
+directly to LLVM used a different lowering. Regenerate those baselines
+before comparing memory usage. The reported peak RSS belongs to the
+benchmark worker. Measure the LLVM server process separately for its
+native memory use. Set `BENCHMARK_STRICT=1` to fail the run if any job
+fails or times out.
 
 See the [experiment guide](../harness/experiments/README.md) for inputs,
 prerequisites and output formats. For a small list trace, run

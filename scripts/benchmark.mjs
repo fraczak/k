@@ -7,6 +7,8 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { performance } from "node:perf_hooks";
+import { isMainEntrypoint } from "../codecs/runtime/cli-entry.mjs";
+import { useSpecsFor } from "../tests/helpers/cli.mjs";
 
 import {
   codes,
@@ -41,7 +43,7 @@ import {
   wasmPtr,
   writeValueToArena as writeWasmValueToArena
 } from "../backends/wasm/src/wasm.mjs";
-import { emitLLVMModule } from "../backends/llvm/src/llvm.mjs";
+import { compileLLVMArtifactFromKVM } from "../backends/llvm/src/llvm.mjs";
 import { compileLLVMToExecutable, stdioDriverSource } from "../backends/llvm/src/executable.mjs";
 
 const scriptPath = fileURLToPath(import.meta.url);
@@ -167,18 +169,14 @@ function sourceNameForSuite(suite) {
 }
 
 let ieeeDependencies;
-const EXPLICIT_USES = {
-  "lib/ieee.k": ["bit[] bits[]"]
-};
 function compileDepChain(files) {
   let prev = null;
   for (const f of files) {
     const src = fs.readFileSync(path.join(kRoot, f), "utf8");
-    const use = EXPLICIT_USES[f] || [];
     prev = loadLibrary(compileLibrary(src, {
       source: f,
       libraries: prev ? [prev] : [],
-      use
+      use: useSpecsFor(f)
     }));
   }
   return [prev];
@@ -221,11 +219,12 @@ function wireInput(inputVal, relDef) {
   return { inputPattern, inputWire };
 }
 
-function backendObjectForCase(testCase) {
+export function backendObjectForCase(testCase) {
   const source = sourceForCase(testCase);
   return decodeBackendObject(compileBackendObjectBuffer(source, {
     source: `${sourceNameForSuite(testCase.suite)}#${testCase.rel}`,
-    libraries: dependenciesForSuite(testCase.suite)
+    libraries: dependenciesForSuite(testCase.suite),
+    use: useSpecsFor(sourceNameForSuite(testCase.suite))
   }));
 }
 
@@ -236,7 +235,7 @@ function backendKIRP(testCase, inputPattern, object = null) {
   }).kir;
 }
 
-function backendKVMArtifact(testCase, inputPattern, object = null) {
+export function backendKVMArtifact(testCase, inputPattern, object = null) {
   const backendObject = object || backendObjectForCase(testCase);
   return objectToKVMArtifact(backendObject, backendObject.main, inputPattern, {
     source: `${sourceNameForSuite(testCase.suite)}#${testCase.rel}`
@@ -327,7 +326,7 @@ async function prepareWasmRunner(testCase, relation, inputVal, state) {
 function llvmBackendFingerprint() {
   if (cachedLLVMBackendFingerprint != null) return cachedLLVMBackendFingerprint;
   const hash = sha256();
-  for (const relPath of ["src/llvm.mjs", "src/executable.mjs", "runtime/krt.c", "runtime/krt.h"]) {
+  for (const relPath of ["src/llvm.mjs", "src/kvm2llvm.mjs", "src/executable.mjs", "runtime/krt.c", "runtime/krt.h"]) {
     hash.update(relPath);
     hash.update("\0");
     hash.update(fs.readFileSync(path.join(llvmRoot, relPath)));
@@ -357,12 +356,16 @@ function llvmCacheDir() {
   return dir;
 }
 
+export function benchmarkLLVM(kvmArtifact, runtimeMode) {
+  return compileLLVMArtifactFromKVM(kvmArtifact, { relation: kvmArtifact.relation, runtimeMode });
+}
+
 function compileLLVMExecutable({ kvmArtifact, testCase }) {
   const runtimeMode = llvmRuntimeMode(testCase.suite);
   const clangOpt = llvmClangOpt(testCase.suite);
   const artifactBytes = Buffer.from(JSON.stringify(kvmArtifact));
   const hash = sha256();
-  hash.update("k-parent-benchmark-llvm-jit-v3\0");
+  hash.update("k-parent-benchmark-llvm-jit-v4\0");
   hash.update(llvmBackendFingerprint());
   hash.update("\0");
   hash.update(runtimeMode);
@@ -373,10 +376,7 @@ function compileLLVMExecutable({ kvmArtifact, testCase }) {
   const exePath = path.join(llvmCacheDir(), `${hash.digest("hex")}.exe`);
   if (!fs.existsSync(exePath)) {
     const tmpPath = path.join(llvmCacheDir(), `${path.basename(exePath)}.${process.pid}.tmp`);
-    const llvm = emitLLVMModule(kvmArtifact.kir, {
-      relation: kvmArtifact.relation,
-      runtimeMode
-    });
+    const llvm = benchmarkLLVM(kvmArtifact, runtimeMode);
     compileLLVMToExecutable(llvm, tmpPath, {
       driver: stdioDriverSource({
         inputPattern: canonicalPattern(kvmArtifact.inputPattern),
@@ -879,7 +879,9 @@ async function main() {
   }
 }
 
-main().catch((error) => {
-  console.error(error.stack || error.message || String(error));
-  process.exit(1);
-});
+if (isMainEntrypoint(import.meta.url, process.argv[1])) {
+  main().catch((error) => {
+    console.error(error.stack || error.message || String(error));
+    process.exit(1);
+  });
+}

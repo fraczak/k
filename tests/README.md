@@ -98,6 +98,7 @@ cases; shared helpers live outside the discovered directory.
 | Wire values and codecs | `test-textual-values.mjs`, `test-codecs.mjs`, `test-deep-wire-value.mjs`, `test-structural-values.mjs`, `test-trusted-wire.mjs` |
 | Objects and portable export | `test-k-object.mjs`, `test-kir.mjs`, `test-validate-object.mjs` |
 | Factoring polymorphic relations | `test-factorization.mjs`, `test-factorization-grammars.mjs`, `test-factorization-artifacts.mjs`, `test-factorization-native.mjs`, `test-factorization-executable.mjs`, `test-factorization-order.mjs`, `test-factorization-recursive.mjs`, `test-factorization-library.mjs` |
+| Arithmetic benchmark compilation | `test-benchmark.mjs` checks IEEE imports and LLVM tail-call compaction on the benchmark's factorial program |
 | Interactive state and browser UI | `test-repl.mjs`, `test-repl-html.mjs`, `test-tree-view.mjs` |
 | Execution layers | `test-kvm.mjs`, `test-kvm-polymorphic.mjs`, `ktvm/test-ktvm.mjs`, `ktvm/test-conformance.mjs`, `ktvm/test-optimize.mjs`, `ktvm/wasm/test-wasm.mjs`, `ktvm/llvm/test-llvm.mjs`, `test-uvm.mjs`, `test-polymorphic-boundary.mjs`, `test-polymorphic-tdd.mjs`, `test-uvm-wire-providers.mjs`, `test-uvm-live-session.mjs`, `test-uvm-live.mjs`, `test-uvm-live-device.mjs`, `test-uvm-live-polymorphic.mjs`, `test-uvm-cpu-images.mjs` |
 | Libraries | `test-generic.mjs`, `test-integer.mjs`, `test-ieee.mjs`, `test-djson.mjs`, `test-lib.mjs`, and example suites (`test-arithmetics.mjs`, `test-poly.mjs`, `test-ieee-arithmetic.mjs`, `test-djson-methods.mjs`) |

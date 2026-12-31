@@ -91,6 +91,7 @@ const tests = options.full ? [
   "tests/test-factorization-recursive.mjs",
   "tests/test-factorization-native.mjs",
   "tests/test-factorization-executable.mjs",
+  "tests/test-benchmark.mjs",
   "tests/test-uvm-cpu-images.mjs",
   "tests/test-polymorphic-boundary.mjs",
   "tests/test-integer.mjs",
