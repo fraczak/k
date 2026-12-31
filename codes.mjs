@@ -7,7 +7,18 @@ const unitCode = function() {
   return hash(unitCodeDef);
 }();
 
-theRepository.codes[unitCode] = { code: "product", product: {} };
+const UNDEFINED_CODE = Object.freeze({ code: "undefined" });
+
+function freezeCode(code) {
+  if (!code || typeof code !== "object" || Object.isFrozen(code)) return code;
+  const inner = code[code.code];
+  if (inner && typeof inner === "object" && !Object.isFrozen(inner)) {
+    Object.freeze(inner);
+  }
+  return Object.freeze(code);
+}
+
+theRepository.codes[unitCode] = freezeCode({ code: "product", product: {} });
 
 function encodeCodeToString(code, codes = theRepository.codes) {
   let i = 0;
@@ -267,14 +278,14 @@ function registerIn(repository, newCodes) {
   , {});
   for (const rep in reps) {
     if (codes[rep] !== undefined) {
-      repository[rep] = codes[rep];
+      repository[rep] = freezeCode(codes[rep]);
     }
   };
   return representatives;
 }
 
 function findIn(repository, codeName) {
-  return JSON.parse(JSON.stringify(repository[codeName] || {code: "undefined"}));
+  return repository[codeName] || UNDEFINED_CODE;
 }
 
 function register(newCodes) {
@@ -286,6 +297,9 @@ function find(codeName) {
 }
 
 function load(dump) {
+  for (const key in dump) {
+    freezeCode(dump[key]);
+  }
   theRepository.codes = dump;
   // Hydrated graphs can outlive the next load. Keep both operations on
   // their own table, including recursive lookups during registration.

@@ -2859,16 +2859,17 @@ static int ktvm_step_spawn(KtvmRuntime *rt, KtvmNode *n) {
       rt->after_settlements++;
     }
   }
-  /* Resolve a tag guard on the sole empty input, leaving the tail lazy. */
+  /* Resolve pending tag guards on the sole empty input inline, leaving the tail lazy. */
   if (n->in_count == 1) {
     KtvmChan *ch = n->ins[0];
+    while (ch->status == CHAN_OPEN && ch->len == 0 && ch->producer && ch->producer->kind == NK_MATCH) {
+      if (ktvm_quota_tick_step(rt)) return STEP_OK;
+      int mres = ktvm_step_match(rt, ch->producer);
+      if (mres != STEP_OK) return mres;
+    }
     if (ch->status == CHAN_FAILED) {
       ktvm_fail_node(rt, n);
       return STEP_OK;
-    }
-    if (ch->status == CHAN_OPEN && ch->len == 0 && ch->producer && ch->producer->kind == NK_MATCH) {
-      rt->need_step_node = ch->producer;
-      return STEP_NEED_NODE;
     }
   }
   KtvmBlockFn fn = (KtvmBlockFn)n->p0;

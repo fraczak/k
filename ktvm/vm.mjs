@@ -1397,15 +1397,18 @@ export class KTVMRuntime {
       this.telemetry.afterSettlements += 1;
     }
 
-    // In /a q the sole input depends on the tag guard. Let the match
-    // run before q can spawn another call. Leave buffered prefixes and
-    // the choice of port in multi-input procedures to the callee.
+    // In /a q the sole input depends on the tag guard. Step pending match
+    // guards inline before q can spawn another call, avoiding a scheduler
+    // bounce while leaving buffered prefixes and multi-input ports lazy.
     if (node.inputs.length === 1) {
       const input = node.inputs[0];
-      if (input.isFailed) return this._failNode(node);
-      if (input.isOpen && input.length === 0 && input.prod?.kind === "match") {
-        return { needStepNode: input.prod };
+      while (input.isOpen && input.length === 0 && input.prod?.kind === "match") {
+        this.quota.tickStep();
+        this.telemetry.steps = this.quota.steps;
+        const matchOutcome = this._stepMatch(input.prod);
+        if (matchOutcome) return matchOutcome;
       }
+      if (input.isFailed) return this._failNode(node);
     }
 
     const proc = this.procMap.get(node.target);

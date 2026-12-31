@@ -2,8 +2,7 @@
 
 import fs from "node:fs";
 import { argv, exit, stdin, stdout } from "node:process";
-import { decodeObject } from "../object.mjs";
-import { objectToKIRP } from "../kir.mjs";
+import { decodeObject } from "./format.mjs";
 
 function helpText() {
   const prog = argv[1] || "inspect.mjs";
@@ -90,6 +89,7 @@ try {
   const buffer = inputPath == null ? await readStdinBytes() : fs.readFileSync(inputPath);
   const object = decodeObject(buffer);
   if (mode === "kir") {
+    const { objectToKIRP } = await import("../kir.mjs");
     stdout.write(JSON.stringify(objectToKIRP(object), null, 2) + "\n");
   } else {
     stdout.write(inspectSummary(object));

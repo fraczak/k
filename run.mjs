@@ -352,9 +352,56 @@ function assertConvergedRel(rel, name) {
   }
 }
 
-function compiledConvergedExp(findCode, exp, typePatternGraph, options = {}) {
+const TAIL_CALL = { step: null, value: undefined };
+
+function isConvergedNoop(exp) {
+  return exp.op === "code" || exp.op === "filter" || exp.op === "identity";
+}
+
+function drainTailCalls(result) {
+  while (result === TAIL_CALL) {
+    const nextStep = TAIL_CALL.step;
+    const nextValue = TAIL_CALL.value;
+    TAIL_CALL.step = null;
+    TAIL_CALL.value = undefined;
+    result = nextStep(nextValue);
+  }
+  return result;
+}
+
+function compiledConvergedRel(findCode, defn, name, options) {
   const requireConverged = options.requireConverged === true;
-  const cached = exp._compiledConvergedRun;
+  if (requireConverged) assertConvergedRel(defn, name);
+  const cached = defn._compiledConvergedRel;
+  if (
+    cached?.findCode === findCode &&
+    cached?.defs === run_converged.defs &&
+    cached?.requireConverged === requireConverged
+  ) {
+    return cached;
+  }
+
+  const compiled = {
+    findCode,
+    defs: run_converged.defs,
+    requireConverged,
+    target: null,
+    step(value) {
+      return compiled.target(value);
+    },
+    call(value) {
+      return value === undefined ? undefined : drainTailCalls(compiled.target(value));
+    }
+  };
+  defn._compiledConvergedRel = compiled;
+  compiled.target = compileConvergedNode(findCode, defn.def, defn.typePatternGraph, options, true);
+  return compiled;
+}
+
+function compileConvergedNode(findCode, exp, typePatternGraph, options, inTail) {
+  const requireConverged = options.requireConverged === true;
+  const cacheKey = inTail ? "_compiledConvergedTail" : "_compiledConvergedVal";
+  const cached = exp[cacheKey];
   if (
     cached?.findCode === findCode &&
     cached?.typePatternGraph === typePatternGraph &&
@@ -374,7 +421,7 @@ function compiledConvergedExp(findCode, exp, typePatternGraph, options = {}) {
       return compiled.target(value);
     }
   };
-  exp._compiledConvergedRun = compiled;
+  exp[cacheKey] = compiled;
 
   let fn;
   switch (exp.op) {
@@ -387,9 +434,17 @@ function compiledConvergedExp(findCode, exp, typePatternGraph, options = {}) {
       {
         const defn = run_converged.defs?.rels?.[exp.ref];
         if (defn != undefined) {
-          if (requireConverged) assertConvergedRel(defn, exp.ref);
-          const refFn = compiledConvergedExp(findCode, defn.def, defn.typePatternGraph, options);
-          fn = (value) => value === undefined ? undefined : refFn(value);
+          const rel = compiledConvergedRel(findCode, defn, exp.ref, options);
+          if (inTail) {
+            fn = (value) => {
+              if (value === undefined) return undefined;
+              TAIL_CALL.step = rel.step;
+              TAIL_CALL.value = value;
+              return TAIL_CALL;
+            };
+          } else {
+            fn = rel.call;
+          }
         } else {
           const builtin_func = builtin[exp.ref];
           if (builtin_func != null) {
@@ -415,31 +470,56 @@ function compiledConvergedExp(findCode, exp, typePatternGraph, options = {}) {
       };
       break;
     case "comp": {
-      const parts = exp.comp.map((part) => compiledConvergedExp(findCode, part, typePatternGraph, options));
-      fn = (value) => {
-        for (let i = 0, len = parts.length; i < len; i++) {
-          value = parts[i](value);
-          if (value === undefined) return undefined;
+      const active = exp.comp.filter((part) => !isConvergedNoop(part));
+      if (active.length === 0) {
+        fn = (value) => value;
+      } else if (active.length === 1) {
+        fn = compileConvergedNode(findCode, active[0], typePatternGraph, options, inTail);
+      } else {
+        const lastIdx = active.length - 1;
+        const prefixFns = new Array(lastIdx);
+        for (let i = 0; i < lastIdx; i++) {
+          prefixFns[i] = compileConvergedNode(findCode, active[i], typePatternGraph, options, false);
         }
-        return value;
-      };
+        const lastFn = compileConvergedNode(findCode, active[lastIdx], typePatternGraph, options, inTail);
+        fn = (value) => {
+          if (value === undefined) return undefined;
+          for (let i = 0; i < lastIdx; i++) {
+            value = prefixFns[i](value);
+            if (value === undefined) return undefined;
+          }
+          return lastFn(value);
+        };
+      }
       break;
     }
     case "union": {
-      const parts = exp.union.map((part) => compiledConvergedExp(findCode, part, typePatternGraph, options));
-      fn = (value) => {
-        if (value === undefined) return undefined;
-        for (let i = 0, len = parts.length; i < len; i++) {
-          const result = parts[i](value);
-          if (result !== undefined) return result;
+      const arms = exp.union;
+      if (arms.length === 0) {
+        fn = () => undefined;
+      } else if (arms.length === 1) {
+        fn = compileConvergedNode(findCode, arms[0], typePatternGraph, options, inTail);
+      } else {
+        const lastIdx = arms.length - 1;
+        const prefixArms = new Array(lastIdx);
+        for (let i = 0; i < lastIdx; i++) {
+          prefixArms[i] = compileConvergedNode(findCode, arms[i], typePatternGraph, options, false);
         }
-        return undefined;
-      };
+        const lastArm = compileConvergedNode(findCode, arms[lastIdx], typePatternGraph, options, inTail);
+        fn = (value) => {
+          if (value === undefined) return undefined;
+          for (let i = 0; i < lastIdx; i++) {
+            const result = prefixArms[i](value);
+            if (result !== undefined) return result;
+          }
+          return lastArm(value);
+        };
+      }
       break;
     }
     case "product": {
       const labels = exp.product.map(({ label }) => label);
-      const fieldFns = exp.product.map(({ exp: e }) => compiledConvergedExp(findCode, e, typePatternGraph, options));
+      const fieldFns = exp.product.map(({ exp: e }) => compileConvergedNode(findCode, e, typePatternGraph, options, false));
       fn = (value) => {
         if (value === undefined) return undefined;
         const result = {};
@@ -461,6 +541,11 @@ function compiledConvergedExp(findCode, exp, typePatternGraph, options = {}) {
 
   compiled.target = fn;
   return compiled.fn;
+}
+
+function compiledConvergedExp(findCode, exp, typePatternGraph, options = {}) {
+  const stepFn = compileConvergedNode(findCode, exp, typePatternGraph, options, true);
+  return (value) => drainTailCalls(stepFn(value));
 }
 
 function verify(findCode, code, value) {

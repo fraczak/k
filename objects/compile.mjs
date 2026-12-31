@@ -10,7 +10,6 @@ import {
   decodeObject,
   loadLibrary
 } from "../object.mjs";
-import { objectToKVMArtifact } from "../kvm.mjs";
 
 function helpText() {
   const prog = argv[1] || "compile.mjs";
@@ -108,7 +107,8 @@ function resolveInput(inputArg) {
   };
 }
 
-function objectToKVM(object) {
+async function objectToKVM(object) {
+  const { objectToKVMArtifact } = await import("../kvm.mjs");
   return JSON.stringify(objectToKVMArtifact(object), null, 2) + "\n";
 }
 
@@ -188,7 +188,7 @@ try {
       if (inputType === "klib") {
         throw new Error("Cannot produce .kvm from .klib alone; use a .ko or .k input.");
       }
-      output = objectToKVM(object);
+      output = await objectToKVM(object);
     } else if (outputFormat === "ko") {
       if (inputType === "ko") {
         // already a .ko, just copy
@@ -218,7 +218,7 @@ try {
       output = compileLibraryBuffer(rawSource, opts);
     } else if (outputFormat === "kvm") {
       const object = decodeObject(compileObjectBuffer(rawSource, opts));
-      output = objectToKVM(object);
+      output = await objectToKVM(object);
     }
   }
 

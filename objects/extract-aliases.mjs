@@ -2,7 +2,7 @@
 
 import fs from "node:fs";
 import { argv, exit, stdin, stdout } from "node:process";
-import { extractAliasesFromObjectBuffer } from "../object.mjs";
+import { extractAliasesFromObjectBuffer } from "./format.mjs";
 
 function helpText() {
   const prog = argv[1] || "extract-aliases.mjs";

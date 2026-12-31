@@ -18,7 +18,11 @@ import {
 } from "@fraczak/k/backend-api.mjs";
 import { makeWireValidator } from "@fraczak/k/codecs/runtime/prefix-codec.mjs";
 import { intersectPropertyListPatterns, withEffectiveProducts } from "@fraczak/k/codecs/runtime/codec.mjs";
-import { adaptPolymorphicInput, restorePolymorphicOutput } from "@fraczak/k/codecs/runtime/polymorphic-wire.mjs";
+import {
+  adaptPolymorphicInputWords,
+  liveCarrierLayout,
+  restorePolymorphicOutputWords
+} from "@fraczak/k/codecs/runtime/polymorphic-wire.mjs";
 import { propertyListToFilter } from "@fraczak/k/codecs/runtime/show-value.mjs";
 import { parse } from "@fraczak/k/index.mjs";
 import { compileTypes } from "@fraczak/k/compiler.mjs";
@@ -730,10 +734,47 @@ function createTagRegistry(entries) {
   };
 }
 
+const subpatternCache = new WeakMap();
+const patternIndexCache = new WeakMap();
+
 function patternForNode(patternPropertyList, patternNodeId) {
   if (!patternPropertyList || patternNodeId == null) return null;
-  const subpattern = cloneSubpattern(patternPropertyList, patternNodeId);
-  return subpattern?.[0]?.[0] === "any" ? null : subpattern;
+  let byNode = subpatternCache.get(patternPropertyList);
+  if (!byNode) {
+    byNode = new Array(patternPropertyList.length);
+    subpatternCache.set(patternPropertyList, byNode);
+  }
+  let cached = byNode[patternNodeId];
+  if (cached === undefined) {
+    const subpattern = cloneSubpattern(patternPropertyList, patternNodeId);
+    cached = subpattern?.[0]?.[0] === "any" ? null : subpattern;
+    byNode[patternNodeId] = cached;
+  }
+  return cached;
+}
+
+function getPatternIndex(pattern) {
+  let indexed = patternIndexCache.get(pattern);
+  if (indexed) return indexed;
+  let allClosed = true;
+  const nodes = pattern.nodes.map((node) => {
+    if (node.kind !== NODE_KIND.CLOSED_PRODUCT && node.kind !== NODE_KIND.CLOSED_UNION) {
+      allClosed = false;
+    }
+    const edgeByLabel = new Map();
+    const closedFields = new Array(node.edges.length);
+    const closedLabelSet = new Set();
+    for (let i = 0; i < node.edges.length; i++) {
+      const edge = node.edges[i];
+      edgeByLabel.set(edge.label, edge);
+      closedFields[i] = { label: edge.label, patternNodeId: edge.target };
+      closedLabelSet.add(edge.label);
+    }
+    return { edgeByLabel, closedFields, closedLabelSet };
+  });
+  indexed = { nodes, allClosed };
+  patternIndexCache.set(pattern, indexed);
+  return indexed;
 }
 
 function valueWithPatternNode(value, patternPropertyList, patternNodeId) {
@@ -752,7 +793,11 @@ function wasmPtr(ptr) {
   return ptr >>> 0;
 }
 
-function readArenaValue(exports, ptr, pattern, patternNodeId, patternPropertyList, arenaValues, tags) {
+function readArenaValue(exports, ptr, pattern, patternNodeId, patternPropertyList, arenaValues, tags, options = null) {
+  const attachPatterns = options?.attachPatterns !== false;
+  const hasArenaValues = arenaValues != null && arenaValues.size > 0;
+  const patternIndex = getPatternIndex(pattern);
+  const view = new DataView(exports.memory.buffer);
   let result;
   const stack = [{
     ptr: wasmPtr(ptr),
@@ -765,9 +810,9 @@ function readArenaValue(exports, ptr, pattern, patternNodeId, patternPropertyLis
   while (stack.length > 0) {
     const frame = stack.pop();
     const patternNode = pattern.nodes[frame.patternNodeId];
-    const view = new DataView(exports.memory.buffer);
+    const nodeIndex = patternIndex.nodes[frame.patternNodeId];
 
-    if (arenaValues.has(frame.ptr)) {
+    if (hasArenaValues && arenaValues.has(frame.ptr)) {
       frame.assign(constrainArenaValue(arenaValues.get(frame.ptr), patternPropertyList, frame.patternNodeId));
       continue;
     }
@@ -779,11 +824,12 @@ function readArenaValue(exports, ptr, pattern, patternNodeId, patternPropertyLis
     if (patternNode.kind === NODE_KIND.OPEN_PRODUCT || patternNode.kind === NODE_KIND.CLOSED_PRODUCT) {
       const N = view.getUint32(frame.ptr + 4, true);
       const product = {};
-      frame.assign(Value.product(product, patternForNode(patternPropertyList, frame.patternNodeId)));
+      const nodePattern = attachPatterns ? patternForNode(patternPropertyList, frame.patternNodeId) : null;
+      frame.assign(Value.product(product, nodePattern));
       for (let i = N - 1; i >= 0; i--) {
         const tagId = view.getUint32(frame.ptr + 8 + 4 * i, true);
         const label = tags.getTag(tagId) || patternNode.edges[i]?.label;
-        const edge = patternNode.edges.find((candidate) => candidate.label === label);
+        const edge = nodeIndex.edgeByLabel.get(label);
         const childPtr = view.getUint32(frame.ptr + 8 + 4 * N + 4 * i, true);
         stack.push({
           ptr: wasmPtr(childPtr),
@@ -798,12 +844,13 @@ function readArenaValue(exports, ptr, pattern, patternNodeId, patternPropertyLis
 
     if (patternNode.kind === NODE_KIND.OPEN_UNION || patternNode.kind === NODE_KIND.CLOSED_UNION) {
       const tag = tags.getTag(view.getUint32(frame.ptr + 4, true));
-      const edge = patternNode.edges.find((candidate) => candidate.label === tag);
+      const edge = nodeIndex.edgeByLabel.get(tag);
       if (!edge) {
         throw new Error(`Variant tag '${tag}' not found in output pattern edges`);
       }
       const payloadPtr = view.getUint32(frame.ptr + 8, true);
-      const variant = Value.variant(tag, undefined, patternForNode(patternPropertyList, frame.patternNodeId));
+      const nodePattern = attachPatterns ? patternForNode(patternPropertyList, frame.patternNodeId) : null;
+      const variant = Value.variant(tag, undefined, nodePattern);
       frame.assign(variant);
       stack.push({
         ptr: wasmPtr(payloadPtr),
@@ -822,6 +869,16 @@ function readArenaValue(exports, ptr, pattern, patternNodeId, patternPropertyLis
 }
 
 function writeValueToArena(exports, value, pattern, patternNodeId, arenaValues, tags, patternPropertyList = null) {
+  const patternIndex = getPatternIndex(pattern);
+  let memBuf = exports.memory.buffer;
+  let view = new DataView(memBuf);
+  const getView = () => {
+    if (exports.memory.buffer !== memBuf) {
+      memBuf = exports.memory.buffer;
+      view = new DataView(memBuf);
+    }
+    return view;
+  };
   let result;
   const stack = [{
     value,
@@ -836,32 +893,37 @@ function writeValueToArena(exports, value, pattern, patternNodeId, arenaValues, 
 
     if (frame.finishProduct) {
       const N = frame.childPtrs.length;
-      const view = new DataView(exports.memory.buffer);
-      view.setUint32(frame.ptr, 8 + 8 * N, true);
-      view.setUint32(frame.ptr + 4, N, true);
+      const v = getView();
+      v.setUint32(frame.ptr, 8 + 8 * N, true);
+      v.setUint32(frame.ptr + 4, N, true);
       for (let i = 0; i < N; i++) {
         const tagId = tags.getId(frame.fields[i].label);
         const offset = 8 + 4 * N + 4 * i;
-        view.setUint32(frame.ptr + 8 + 4 * i, tagId, true);
-        view.setUint32(frame.ptr + offset, frame.childPtrs[i], true);
+        v.setUint32(frame.ptr + 8 + 4 * i, tagId, true);
+        v.setUint32(frame.ptr + offset, frame.childPtrs[i], true);
       }
-      arenaValues.set(frame.ptr, valueWithPatternNode(frame.value, patternPropertyList, frame.patternNodeId));
+      if (arenaValues != null) {
+        arenaValues.set(frame.ptr, valueWithPatternNode(frame.value, patternPropertyList, frame.patternNodeId));
+      }
       frame.assign(frame.ptr);
       continue;
     }
 
     if (frame.finishVariant) {
       const ptr = wasmPtr(exports.alloc(12));
-      const view = new DataView(exports.memory.buffer);
-      view.setUint32(ptr, 12, true);
-      view.setUint32(ptr + 4, tags.getId(frame.value.tag), true);
-      view.setUint32(ptr + 8, frame.childPtr, true);
-      arenaValues.set(ptr, valueWithPatternNode(frame.value, patternPropertyList, frame.patternNodeId));
+      const v = getView();
+      v.setUint32(ptr, 12, true);
+      v.setUint32(ptr + 4, tags.getId(frame.value.tag), true);
+      v.setUint32(ptr + 8, frame.childPtr, true);
+      if (arenaValues != null) {
+        arenaValues.set(ptr, valueWithPatternNode(frame.value, patternPropertyList, frame.patternNodeId));
+      }
       frame.assign(ptr);
       continue;
     }
 
     const patternNode = frame.patternNodeId == null ? null : pattern.nodes[frame.patternNodeId];
+    const nodeIndex = frame.patternNodeId == null ? null : patternIndex.nodes[frame.patternNodeId];
     if (isProduct(frame.value)) {
       const isAny = patternNode == null || patternNode.kind === NODE_KIND.ANY;
       const isOpenProduct = patternNode?.kind === NODE_KIND.OPEN_PRODUCT;
@@ -870,38 +932,48 @@ function writeValueToArena(exports, value, pattern, patternNodeId, arenaValues, 
         throw new Error(`Cannot encode product value through input pattern node ${frame.patternNodeId}`);
       }
 
-      const fields = isAny
-        ? Object.keys(frame.value.product)
-            .sort()
-            .map((label) => ({ label, patternNodeId: frame.patternNodeId }))
-        : isOpenProduct
-        ? Object.keys(frame.value.product)
-            .sort()
-            .map((label) => {
-              const edge = patternNode.edges.find((e) => e.label === label);
-              return { label, patternNodeId: edge ? edge.target : null };
-            })
-        : patternNode.edges.map((edge) => ({ label: edge.label, patternNodeId: edge.target }));
-      const fieldLabels = new Set(fields.map(({ label }) => label));
+      let fields;
       if (isClosedProduct) {
-        for (const label of Object.keys(frame.value.product)) {
-          if (!fieldLabels.has(label)) {
-            throw new Error(`Product field '${label}' is not present in input pattern node ${frame.patternNodeId}`);
+        fields = nodeIndex.closedFields;
+        const prod = frame.value.product;
+        let presentCount = 0;
+        for (let i = 0; i < fields.length; i++) {
+          const label = fields[i].label;
+          if (!Object.hasOwn(prod, label)) {
+            const keys = Object.keys(prod);
+            for (let k = 0; k < keys.length; k++) {
+              if (!nodeIndex.closedLabelSet.has(keys[k])) {
+                throw new Error(`Product field '${keys[k]}' is not present in input pattern node ${frame.patternNodeId}`);
+              }
+            }
+            throw new Error(`Product field '${label}' is required by input pattern node ${frame.patternNodeId}`);
+          }
+          presentCount++;
+        }
+        const keys = Object.keys(prod);
+        if (keys.length !== presentCount) {
+          for (let k = 0; k < keys.length; k++) {
+            if (!nodeIndex.closedLabelSet.has(keys[k])) {
+              throw new Error(`Product field '${keys[k]}' is not present in input pattern node ${frame.patternNodeId}`);
+            }
           }
         }
-      }
-      if (isOpenProduct) {
+      } else if (isOpenProduct) {
         for (const edge of patternNode.edges) {
           if (!Object.hasOwn(frame.value.product, edge.label)) {
             throw new Error(`Product field '${edge.label}' is required by input pattern node ${frame.patternNodeId}`);
           }
         }
+        fields = Object.keys(frame.value.product)
+          .sort()
+          .map((label) => {
+            const edge = nodeIndex.edgeByLabel.get(label);
+            return { label, patternNodeId: edge ? edge.target : null };
+          });
       } else {
-        for (const { label } of fields) {
-          if (!Object.hasOwn(frame.value.product, label)) {
-            throw new Error(`Product field '${label}' is required by input pattern node ${frame.patternNodeId}`);
-          }
-        }
+        fields = Object.keys(frame.value.product)
+          .sort()
+          .map((label) => ({ label, patternNodeId: frame.patternNodeId }));
       }
 
       const childPtrs = new Array(fields.length);
@@ -920,8 +992,8 @@ function writeValueToArena(exports, value, pattern, patternNodeId, arenaValues, 
         stack.push({
           value: frame.value.product[field.label],
           patternNodeId: field.patternNodeId,
-          assign(ptr) {
-            childPtrs[i] = ptr;
+          assign(p) {
+            childPtrs[i] = p;
           }
         });
       }
@@ -936,7 +1008,7 @@ function writeValueToArena(exports, value, pattern, patternNodeId, arenaValues, 
         throw new Error(`Cannot encode variant value through input pattern node ${frame.patternNodeId}`);
       }
 
-      const edge = isAny ? null : patternNode.edges.find((candidate) => candidate.label === frame.value.tag);
+      const edge = isAny ? null : nodeIndex.edgeByLabel.get(frame.value.tag);
       if (isClosedUnion && !edge) {
         throw new Error(`Variant tag '${frame.value.tag}' is not present in input pattern node ${frame.patternNodeId}`);
       }
@@ -964,6 +1036,224 @@ function writeValueToArena(exports, value, pattern, patternNodeId, arenaValues, 
   return result;
 }
 
+const HANDLE_TAG_BIT0 = "\u0000uvm0";
+const HANDLE_TAG_BIT1 = "\u0000uvm1";
+const HANDLE_TAG_END = "\u0000uvmEnd";
+
+function indexCarrierLayout(layout, tags) {
+  return layout.map(([kind, edges]) => {
+    if (kind === "opaque") {
+      return { kind: "opaque" };
+    }
+    if (kind === "closed-product") {
+      const tagIds = new Uint32Array(edges.length);
+      const targets = new Int32Array(edges.length);
+      for (let i = 0; i < edges.length; i++) {
+        tagIds[i] = tags.getId(edges[i][0]);
+        targets[i] = edges[i][1];
+      }
+      return { kind: "closed-product", count: edges.length, tagIds, targets };
+    }
+    if (kind === "closed-union") {
+      const tagIds = new Uint32Array(edges.length);
+      const targets = new Int32Array(edges.length);
+      const ordByTagId = new Map();
+      for (let i = 0; i < edges.length; i++) {
+        const tid = tags.getId(edges[i][0]);
+        tagIds[i] = tid;
+        targets[i] = edges[i][1];
+        ordByTagId.set(tid, i);
+      }
+      return { kind: "closed-union", count: edges.length, tagIds, targets, ordByTagId };
+    }
+    throw new Error(`Unsupported carrier layout kind: ${kind}`);
+  });
+}
+
+function writeCarrierWordsToArena(exports, words, indexedLayout, handleTags) {
+  let memBuf = exports.memory.buffer;
+  let view = new DataView(memBuf);
+  const getView = () => {
+    if (exports.memory.buffer !== memBuf) {
+      memBuf = exports.memory.buffer;
+      view = new DataView(memBuf);
+    }
+    return view;
+  };
+
+  let endHandlePtr = 0;
+  const getEndHandlePtr = () => {
+    if (endHandlePtr !== 0) return endHandlePtr;
+    const unitPtr = wasmPtr(exports.alloc(8));
+    let v = getView();
+    v.setUint32(unitPtr, 8, true);
+    v.setUint32(unitPtr + 4, 0, true);
+    const endPtr = wasmPtr(exports.alloc(12));
+    v = getView();
+    v.setUint32(endPtr, 12, true);
+    v.setUint32(endPtr + 4, handleTags.end, true);
+    v.setUint32(endPtr + 8, unitPtr, true);
+    endHandlePtr = endPtr;
+    return endPtr;
+  };
+
+  const handlePtrCache = new Map();
+  const buildHandlePtr = (id) => {
+    const cached = handlePtrCache.get(id);
+    if (cached !== undefined) return cached;
+    let ptr = getEndHandlePtr();
+    if (id > 0) {
+      const bits = [];
+      let rem = id;
+      while (rem > 0) {
+        bits.push(rem & 1);
+        rem = Math.floor(rem / 2);
+      }
+      for (let i = bits.length - 1; i >= 0; i--) {
+        const nextPtr = wasmPtr(exports.alloc(12));
+        const v = getView();
+        v.setUint32(nextPtr, 12, true);
+        v.setUint32(nextPtr + 4, bits[i] ? handleTags.bit1 : handleTags.bit0, true);
+        v.setUint32(nextPtr + 8, ptr, true);
+        ptr = nextPtr;
+      }
+    }
+    handlePtrCache.set(id, ptr);
+    return ptr;
+  };
+
+  let wordPos = 0;
+  let rootPtr = 0;
+  const ptrResults = [];
+  // Tasks: nodeId >= 0 (visit node), or { finishProduct: true, node, ptr } | { finishVariant: true, tagId }
+  const stack = [0];
+
+  while (stack.length > 0) {
+    const task = stack.pop();
+    if (typeof task === "object") {
+      if (task.finishVariant) {
+        const childPtr = ptrResults.pop();
+        const ptr = wasmPtr(exports.alloc(12));
+        const v = getView();
+        v.setUint32(ptr, 12, true);
+        v.setUint32(ptr + 4, task.tagId, true);
+        v.setUint32(ptr + 8, childPtr, true);
+        ptrResults.push(ptr);
+      } else {
+        const N = task.node.count;
+        const tagIds = task.node.tagIds;
+        const ptr = task.ptr;
+        const v = getView();
+        v.setUint32(ptr, 8 + 8 * N, true);
+        v.setUint32(ptr + 4, N, true);
+        const base = ptrResults.length - N;
+        for (let i = 0; i < N; i++) {
+          v.setUint32(ptr + 8 + 4 * i, tagIds[i], true);
+          v.setUint32(ptr + 8 + 4 * N + 4 * i, ptrResults[base + i], true);
+        }
+        ptrResults.length = base;
+        ptrResults.push(ptr);
+      }
+      continue;
+    }
+
+    const node = indexedLayout[task];
+    if (node.kind === "opaque") {
+      const id = Number(words[wordPos++]);
+      ptrResults.push(buildHandlePtr(id));
+    } else if (node.kind === "closed-product") {
+      const N = node.count;
+      const ptr = wasmPtr(exports.alloc(8 + 8 * N));
+      if (N === 0) {
+        const v = getView();
+        v.setUint32(ptr, 8, true);
+        v.setUint32(ptr + 4, 0, true);
+        ptrResults.push(ptr);
+      } else {
+        stack.push({ finishProduct: true, node, ptr });
+        for (let i = N - 1; i >= 0; i--) {
+          stack.push(node.targets[i]);
+        }
+      }
+    } else {
+      const ord = Number(words[wordPos++]);
+      stack.push({ finishVariant: true, tagId: node.tagIds[ord] });
+      stack.push(node.targets[ord]);
+    }
+  }
+
+  rootPtr = ptrResults[0];
+  return rootPtr;
+}
+
+function readCarrierWordsFromArena(exports, rootPtr, indexedLayout, handleTags) {
+  const view = new DataView(exports.memory.buffer);
+  const words = [];
+  const stack = [wasmPtr(rootPtr), 0];
+
+  while (stack.length > 0) {
+    const nodeId = stack.pop();
+    const ptr = stack.pop();
+    const node = indexedLayout[nodeId];
+
+    if (node.kind === "opaque") {
+      let id = 0;
+      let weight = 1;
+      let cur = ptr;
+      for (;;) {
+        const tagId = view.getUint32(cur + 4, true);
+        if (tagId === handleTags.end) break;
+        if (tagId === handleTags.bit1) {
+          id += weight;
+        } else if (tagId !== handleTags.bit0) {
+          throw new Error("Compiled relation returned an invalid opaque handle");
+        }
+        weight *= 2;
+        if (weight > 2 ** 33) {
+          throw new Error("Compiled relation returned an invalid opaque handle");
+        }
+        cur = wasmPtr(view.getUint32(cur + 8, true));
+      }
+      words.push(BigInt(id));
+    } else if (node.kind === "closed-product") {
+      const M = node.count;
+      if (M === 0) continue;
+      const N = view.getUint32(ptr + 4, true);
+      const tagIds = node.tagIds;
+      const targets = node.targets;
+      for (let j = M - 1; j >= 0; j--) {
+        const wantTag = tagIds[j];
+        let childPtr = -1;
+        if (j < N && view.getUint32(ptr + 8 + 4 * j, true) === wantTag) {
+          childPtr = wasmPtr(view.getUint32(ptr + 8 + 4 * N + 4 * j, true));
+        } else {
+          for (let i = 0; i < N; i++) {
+            if (view.getUint32(ptr + 8 + 4 * i, true) === wantTag) {
+              childPtr = wasmPtr(view.getUint32(ptr + 8 + 4 * N + 4 * i, true));
+              break;
+            }
+          }
+        }
+        if (childPtr < 0) {
+          throw new Error(`Missing product field tag ${wantTag} in Wasm carrier output`);
+        }
+        stack.push(childPtr, targets[j]);
+      }
+    } else {
+      const tagId = view.getUint32(ptr + 4, true);
+      const ord = node.ordByTagId.get(tagId);
+      if (ord === undefined) {
+        throw new Error(`Variant tag id ${tagId} not found in Wasm carrier output layout`);
+      }
+      words.push(BigInt(ord));
+      const payloadPtr = wasmPtr(view.getUint32(ptr + 8, true));
+      stack.push(payloadPtr, node.targets[ord]);
+    }
+  }
+
+  return words;
+}
+
 async function instantiateWasmArtifact(wasmBuffer) {
   const module = wasmBuffer instanceof WebAssembly.Module ? wasmBuffer : await WebAssembly.compile(wasmBuffer);
   const metadata = metadataFromModule(module);
@@ -973,6 +1263,17 @@ async function instantiateWasmArtifact(wasmBuffer) {
   const tags = createTagRegistry(metadata.tags);
   const inputPattern = propertyListToPattern(metadata.inputPattern);
   const outputPattern = propertyListToPattern(metadata.outputPattern);
+  const closedCarrier = getPatternIndex(inputPattern).allClosed && getPatternIndex(outputPattern).allClosed;
+  const readCarrierOptions = closedCarrier ? { attachPatterns: false } : null;
+  const carrierPlanInfo = plan ? {
+    inputLayout: indexCarrierLayout(liveCarrierLayout(plan, plan.input), tags),
+    outputLayout: indexCarrierLayout(liveCarrierLayout(plan, plan.output), tags),
+    handleTags: {
+      bit0: tags.getId(HANDLE_TAG_BIT0),
+      bit1: tags.getId(HANDLE_TAG_BIT1),
+      end: tags.getId(HANDLE_TAG_END)
+    }
+  } : null;
   const validateIdentityWire = metadata.wireIdentity === true &&
     sameClosedPattern(metadata.inputPattern, metadata.outputPattern)
     ? makeWireValidator(metadata.outputPattern)
@@ -1014,7 +1315,7 @@ async function instantiateWasmArtifact(wasmBuffer) {
     }
     const t1 = process.hrtime.bigint();
     const mark = exports.arena_mark ? exports.arena_mark() : 0;
-    const arenaValues = new Map();
+    const arenaValues = closedCarrier ? null : new Map();
     let ptrIn;
     try {
       ptrIn = writeValueToArena(exports, value, inputPattern, 0, arenaValues, tags, metadata.inputPattern);
@@ -1035,9 +1336,18 @@ async function instantiateWasmArtifact(wasmBuffer) {
       throw new KVMWasmRelationFailure();
     }
     const t3 = process.hrtime.bigint();
-    const output = readArenaValue(exports, wasmPtr(result[0]), outputPattern, 0, metadata.outputPattern, arenaValues, tags);
+    const output = readArenaValue(
+      exports,
+      wasmPtr(result[0]),
+      outputPattern,
+      0,
+      metadata.outputPattern,
+      arenaValues,
+      tags,
+      readCarrierOptions
+    );
     const t4 = process.hrtime.bigint();
-    const outWire = encodeToWire(output, output.pattern);
+    const outWire = encodeToWire(output, closedCarrier ? metadata.outputPattern : output.pattern);
     const t5 = process.hrtime.bigint();
     if (exports.arena_reset) exports.arena_reset(mark);
 
@@ -1059,22 +1369,55 @@ async function instantiateWasmArtifact(wasmBuffer) {
 
   function execute(inputBuffer, options = {}) {
     if (!plan) return executeCarrier(inputBuffer, options);
-    const start = process.hrtime.bigint();
-    const state = adaptPolymorphicInput(plan, inputBuffer, { trusted: Boolean(options?.trusted) });
-    const adapted = process.hrtime.bigint();
-    const result = executeCarrier(state.wire, options);
-    const executed = process.hrtime.bigint();
-    const wire = restorePolymorphicOutput(plan, state, options.trace ? result.outputWire : result);
+    const trusted = Boolean(options?.trusted);
+    const t0 = process.hrtime.bigint();
+    const state = adaptPolymorphicInputWords(plan, inputBuffer, { trusted });
+    const t1 = process.hrtime.bigint();
+    const mark = exports.arena_mark ? exports.arena_mark() : 0;
+    let ptrIn;
+    try {
+      ptrIn = writeCarrierWordsToArena(exports, state.words, carrierPlanInfo.inputLayout, carrierPlanInfo.handleTags);
+    } catch (error) {
+      checkWasmOom(exports);
+      throw error;
+    }
+    const t2 = process.hrtime.bigint();
+    let result;
+    try {
+      result = exports[metadata.entry](ptrIn);
+    } catch (error) {
+      checkWasmOom(exports);
+      throw error;
+    }
+    if (result[1] !== 1) {
+      if (exports.arena_reset) exports.arena_reset(mark);
+      throw new KVMWasmRelationFailure();
+    }
+    const t3 = process.hrtime.bigint();
+    let outWords;
+    try {
+      outWords = readCarrierWordsFromArena(
+        exports,
+        wasmPtr(result[0]),
+        carrierPlanInfo.outputLayout,
+        carrierPlanInfo.handleTags
+      );
+    } finally {
+      if (exports.arena_reset) exports.arena_reset(mark);
+    }
+    const t4 = process.hrtime.bigint();
+    const wire = restorePolymorphicOutputWords(plan, state, outWords, state.handles);
     if (!options.trace) return wire;
-    const decodeNs = Number(adapted - start);
-    const encodeNs = Number(process.hrtime.bigint() - executed);
+    const t5 = process.hrtime.bigint();
     return {
       outputWire: wire,
       trace: {
-        ...result.trace,
-        decodeNs: result.trace.decodeNs + decodeNs,
-        encodeNs: result.trace.encodeNs + encodeNs,
-        totalNs: result.trace.totalNs + decodeNs + encodeNs
+        decodeNs: Number(t1 - t0),
+        flatInNs: Number(t2 - t1),
+        evalNs: Number(t3 - t2),
+        flatOutNs: Number(t4 - t3),
+        encodeNs: Number(t5 - t4),
+        totalNs: Number(t5 - t0)
       }
     };
   }

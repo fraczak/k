@@ -3937,19 +3937,27 @@
     (local.set $fnIdx (i32.load (i32.add (local.get $n) (i32.const 32))))
     (local.set $sc (i32.load (i32.add (local.get $n) (i32.const 8))))
     (local.set $inCnt (i32.load (i32.add (local.get $n) (i32.const 20))))
-    ;; Resolve a tag guard on the sole empty input, leaving the tail lazy.
-    (block $expand
-      (br_if $expand (i32.ne (local.get $inCnt) (i32.const 1)))
-      (local.set $ch (call $node_get_in (local.get $n) (i32.const 0)))
-      (if (i32.eq (i32.load (local.get $ch)) (i32.const 2)) ;; failed
-        (then (return (call $fail_node (local.get $n)))))
-      (br_if $expand (i32.load (local.get $ch)))           ;; closed
-      (br_if $expand (i32.load offset=44 (local.get $ch))) ;; buffered bits
-      (local.set $producer (i32.load offset=16 (local.get $ch)))
-      (br_if $expand (i32.eqz (local.get $producer)))
-      (br_if $expand (i32.ne (i32.load (local.get $producer)) (i32.const 5))) ;; match
-      (global.set $g_need_step_node (local.get $producer))
-      (return (i32.const 3)))
+    ;; Resolve pending tag guards on the sole empty input inline, leaving the tail lazy.
+    (if (i32.eq (local.get $inCnt) (i32.const 1))
+      (then
+        (local.set $ch (call $node_get_in (local.get $n) (i32.const 0)))
+        (block $done_guard
+          (loop $next_guard
+            (br_if $done_guard (i32.load (local.get $ch)))           ;; not OPEN (1=CLOSED, 2=FAILED)
+            (br_if $done_guard (i32.load offset=44 (local.get $ch))) ;; buffered bits
+            (local.set $producer (i32.load offset=16 (local.get $ch)))
+            (br_if $done_guard (i32.eqz (local.get $producer)))
+            (br_if $done_guard (i32.ne (i32.load (local.get $producer)) (i32.const 5))) ;; match
+            (if (call $quota_tick_step) (then (return (i32.const 0))))
+            (if (call $step_match (local.get $producer))
+              (then (return (i32.const 1))))
+            (br $next_guard)
+          )
+        )
+        (if (i32.eq (i32.load (local.get $ch)) (i32.const 2)) ;; failed
+          (then (return (call $fail_node (local.get $n)))))
+      )
+    )
     (local.set $outCnt (i32.load (i32.add (local.get $n) (i32.const 28))))
     (local.set $env (call $alloc (i32.shl (i32.add (local.get $inCnt) (local.get $outCnt)) (i32.const 2))))
     (if (i32.gt_s (local.get $inCnt) (i32.const 0))
