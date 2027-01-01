@@ -150,4 +150,31 @@ for (const [name, representative] of Object.entries(codes.register(codeDefs))) {
     `canonical code fingerprint: ${name}`);
 }
 
+// A lookup may share its result, but the repository owns every nested object.
+{
+  const start = { line: 1 };
+  const { box, either } = codes.register({
+    unit: { code: "product", product: {} },
+    box: { code: "product", product: { x: "unit" } },
+    either: { code: "union", union: { a: "unit", b: "unit" }, start }
+  });
+  const registered = codes.find(either);
+  assert.equal(codes.find(either), registered);
+  assert.equal(Reflect.set(registered.start, "line", 33), false);
+  assert.equal(Reflect.set(registered.union, "a", box), false);
+  start.line = 2;
+  assert.equal(codes.find(either).start.line, 1);
+
+  const dump = codes.dump();
+  const expected = dump[box].product.x;
+  Object.freeze(dump[box]);
+  const repo = codes.load(dump);
+  assert.equal(Reflect.set(repo.find(box).product, "x", either), false);
+  dump[box].product.x = either;
+  dump[either].start.line = 3;
+  assert.equal(repo.find(box).product.x, expected);
+  assert.equal(repo.find(either).start.line, 1);
+  assert.equal(codes.find(box), repo.find(box));
+}
+
 console.log("hash normalization and code fingerprints: ok");

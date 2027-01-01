@@ -354,6 +354,12 @@ function assertConvergedRel(rel, name) {
 
 const TAIL_CALL = { step: null, value: undefined };
 
+// Compiled closures refer back to the definitions. Keep them off the
+// relation graph so it can still be cloned for specialization and factoring.
+const convergedRelations = new WeakMap();
+const convergedTailNodes = new WeakMap();
+const convergedValueNodes = new WeakMap();
+
 function isConvergedNoop(exp) {
   return exp.op === "code" || exp.op === "filter" || exp.op === "identity";
 }
@@ -372,7 +378,7 @@ function drainTailCalls(result) {
 function compiledConvergedRel(findCode, defn, name, options) {
   const requireConverged = options.requireConverged === true;
   if (requireConverged) assertConvergedRel(defn, name);
-  const cached = defn._compiledConvergedRel;
+  const cached = convergedRelations.get(defn);
   if (
     cached?.findCode === findCode &&
     cached?.defs === run_converged.defs &&
@@ -393,15 +399,15 @@ function compiledConvergedRel(findCode, defn, name, options) {
       return value === undefined ? undefined : drainTailCalls(compiled.target(value));
     }
   };
-  defn._compiledConvergedRel = compiled;
+  convergedRelations.set(defn, compiled);
   compiled.target = compileConvergedNode(findCode, defn.def, defn.typePatternGraph, options, true);
   return compiled;
 }
 
 function compileConvergedNode(findCode, exp, typePatternGraph, options, inTail) {
   const requireConverged = options.requireConverged === true;
-  const cacheKey = inTail ? "_compiledConvergedTail" : "_compiledConvergedVal";
-  const cached = exp[cacheKey];
+  const cache = inTail ? convergedTailNodes : convergedValueNodes;
+  const cached = cache.get(exp);
   if (
     cached?.findCode === findCode &&
     cached?.typePatternGraph === typePatternGraph &&
@@ -421,7 +427,7 @@ function compileConvergedNode(findCode, exp, typePatternGraph, options, inTail) 
       return compiled.target(value);
     }
   };
-  exp[cacheKey] = compiled;
+  cache.set(exp, compiled);
 
   let fn;
   switch (exp.op) {

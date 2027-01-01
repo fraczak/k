@@ -14,8 +14,9 @@ This guide maps the compiler and its execution targets. Start with the
    `pattern-graph.mjs` to compact the graph.
 5. `Graph.mjs` and `convergence.mjs` process dependency groups, iterating
    recursive groups until convergence or the configured budget.
-6. `codes.mjs` normalizes and freezes closed schema graphs (`codes.find`
-   returns immutable descriptors directly); `export.mjs` assigns canonical
+6. `codes.mjs` stores immutable copies of registered and loaded descriptors.
+   Each hydrated graph retains its own lookup and registration functions.
+   `codes.find` shares the stored descriptors. `export.mjs` assigns canonical
    relation names. `canonical-pattern.mjs` handles pattern skeletons and routing.
 
 `annotate(source, options)` returns relations, aliases, source definitions, and
@@ -42,7 +43,9 @@ omit envelopes on intermediate values and attach the bound pattern on
 success. `run_converged` also elides converged filter/code/identity steps in
 compositions and trampolines tail-position relation calls in constant JS stack
 depth, keeping non-final choice arms as regular calls so ordinary failure can
-backtrack. Sharing a schema variable constrains the shape of
+backtrack. The evaluator caches compiled functions outside the relation
+graph so the compiler can still clone it after execution.
+Sharing a schema variable constrains the shape of
 two values without determining which input occurrence a result contains.
 
 The command-line runners validate whole frames by default. Callers of
