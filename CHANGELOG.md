@@ -7,6 +7,17 @@ This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [12.0.1] — 2027-01-01
+
+- Marshal polymorphic kVM Wasm carrier words directly and reuse immutable
+  subpatterns. Restore arena allocations after failed calls and traps.
+- Keep cached schema descriptors immutable and preserve the ability to
+  specialize and factor a loaded object after evaluating it.
+- Trampoline tail calls in the converged JavaScript evaluator and defer
+  compiler imports for read-only object commands.
+- Resolve pending kTVM match guards inline. Exact step quotas may differ
+  from earlier releases.
+
 ## [12.0.0] — 2026-12-31 — Standalone compilation by factorization
 
 - **Breaking change.** `ktvm-compile` and `uvm-compile` now produce a single
