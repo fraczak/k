@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { Value } from "../Value.mjs";
-import { compileObject, hydrateObject, objectToFunction } from "../object.mjs";
+import { compileObject, hydrateObject, objectToConvergedFunction, objectToFunction } from "../object.mjs";
 import { objectToKIRP, relationBoundaryPropertyList } from "../kir.mjs";
 import { evaluateKIR } from "../factorization/interpret.mjs";
 import { patternFromFilter } from "../codecs/runtime/pattern-k.mjs";
@@ -213,6 +213,15 @@ const nth = `
   > ?X;
   nth
 `;
+
+// The converged evaluator must leave the same object usable by the compiler.
+{
+  const selector = compile(nth);
+  const before = factorize(selector);
+  const select = objectToConvergedFunction(selector);
+  assert.equal(select(product({ n: index(1), xs: list([bit(1), bit(0)]) })).tag, "0");
+  assert.deepEqual(factorize(selector), before);
+}
 
 // A hydrated object keeps its type definitions when another object is loaded.
 {

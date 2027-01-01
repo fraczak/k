@@ -94,8 +94,13 @@ The entry ABI is `(input_pointer i32) -> (output_pointer i32, ok i32)`.
 
 The host decodes a wire value, writes it into linear memory, invokes the
 entry, reads the result under its output pattern, and writes a wire value.
+For a polymorphic module carrying a wire-adapter plan, `execute` transfers
+carrier words (`adaptPolymorphicInputWords` / `restorePolymorphicOutputWords`)
+directly to and from linear memory without building intermediate carrier
+`k-wire` frames or JS `Value` trees.
 `instantiateWasmArtifact` also exposes `executeValue` for in-memory `Value`
-input/output and optional phase tracing.
+input/output and optional phase tracing. Treat returned patterns as read-only.
+The adapter shares frozen subpatterns across values and calls.
 
 `k-wasm` can use the arriving input envelope while compiling. A precompiled
 module runs with its stored metadata; `k-wasm-run` does not rerun derivation
@@ -112,8 +117,9 @@ Frames with other headers go through the normal adapter.
 A `.wasm` file still needs a host that understands the arena ABI and metadata.
 The CLI host is Node.js; the browser REPL bundles its own in-process adapter.
 
-Allocation uses a bump arena. Runners reset it between completed runs; selected
-tail-loop paths also compact live state. Temporary allocation within successful
+Allocation uses a bump arena. The host restores the entry mark on success,
+ordinary failure, conversion errors and traps. Selected tail-loop paths
+also compact live state. Temporary allocation within successful
 non-tail calls can still increase peak memory. The host translates exported
 out-of-memory flags into diagnostics.
 

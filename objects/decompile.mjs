@@ -2,7 +2,7 @@
 
 import fs from "node:fs";
 import { argv, exit, stdin, stdout } from "node:process";
-import { decompileObjectBuffer } from "../object.mjs";
+import { decompileObjectBuffer } from "./format.mjs";
 
 function helpText() {
   const prog = argv[1] || "decompile.mjs";

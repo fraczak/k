@@ -401,7 +401,7 @@ try {
     for (const { source, status } of guardedCalls) {
       const exe = path.join(tmpDir, `guarded-call-${status}`);
       compileKTVMToExecutable(parseModule(source), exe, { optimize: false });
-      checkGuardedCall((wire, opts) => executeKTVMExecutable(exe, wire, opts), status);
+      checkGuardedCall((wire, opts) => executeKTVMExecutable(exe, wire, opts), status, { native: true });
     }
   });
 

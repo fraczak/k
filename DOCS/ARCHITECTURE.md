@@ -14,7 +14,9 @@ This guide maps the compiler and its execution targets. Start with the
    `pattern-graph.mjs` to compact the graph.
 5. `Graph.mjs` and `convergence.mjs` process dependency groups, iterating
    recursive groups until convergence or the configured budget.
-6. `codes.mjs` normalizes closed schema graphs; `export.mjs` assigns canonical
+6. `codes.mjs` stores immutable copies of registered and loaded descriptors.
+   Each hydrated graph retains its own lookup and registration functions.
+   `codes.find` shares the stored descriptors. `export.mjs` assigns canonical
    relation names. `canonical-pattern.mjs` handles pattern skeletons and routing.
 
 `annotate(source, options)` returns relations, aliases, source definitions, and
@@ -38,7 +40,12 @@ The envelope-free `run_converged` path requires converged derivation.
 For an enveloped input, it and kVM bind a polymorphic result using the
 [joint signature](../codecs/runtime/codec.mjs) at entry. They can then
 omit envelopes on intermediate values and attach the bound pattern on
-success. Sharing a schema variable constrains the shape of
+success. `run_converged` also elides converged filter/code/identity steps in
+compositions and trampolines tail-position relation calls in constant JS stack
+depth, keeping non-final choice arms as regular calls so ordinary failure can
+backtrack. The evaluator caches compiled functions outside the relation
+graph so the compiler can still clone it after execution.
+Sharing a schema variable constrains the shape of
 two values without determining which input occurrence a result contains.
 
 The command-line runners validate whole frames by default. Callers of
@@ -49,8 +56,10 @@ Both modes determine product witnesses before unification.
 
 ## Artifacts and execution layers
 
-`object.mjs` packages and loads `.ko` and `.klib` definitions.
-Loading hydrates stored graphs without parsing source again.
+`object.mjs` compiles, runs, and re-exports `.ko` and `.klib` definitions;
+`objects/format.mjs` holds the parser-free hydration, binary framing,
+decompilation, and alias-extraction helpers used directly by read-only object
+CLIs. Loading hydrates stored graphs without parsing source again.
 [File formats](FILE_FORMATS.md) documents the payload and tools.
 
 The execution representations have distinct roles:

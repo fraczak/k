@@ -7,7 +7,19 @@ const unitCode = function() {
   return hash(unitCodeDef);
 }();
 
-theRepository.codes[unitCode] = { code: "product", product: {} };
+const UNDEFINED_CODE = Object.freeze({ code: "undefined" });
+
+// Descriptors are JSON data. Copy once on entry, including source locations
+// and children of shallow-frozen objects, so lookup can share the result.
+function frozenCopy(value) {
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return Object.freeze(value.map(frozenCopy));
+  return Object.freeze(Object.fromEntries(
+    Object.entries(value).map(([key, child]) => [key, frozenCopy(child)])
+  ));
+}
+
+theRepository.codes[unitCode] = frozenCopy({ code: "product", product: {} });
 
 function encodeCodeToString(code, codes = theRepository.codes) {
   let i = 0;
@@ -267,14 +279,14 @@ function registerIn(repository, newCodes) {
   , {});
   for (const rep in reps) {
     if (codes[rep] !== undefined) {
-      repository[rep] = codes[rep];
+      repository[rep] = frozenCopy(codes[rep]);
     }
   };
   return representatives;
 }
 
 function findIn(repository, codeName) {
-  return JSON.parse(JSON.stringify(repository[codeName] || {code: "undefined"}));
+  return Object.hasOwn(repository, codeName) ? repository[codeName] : UNDEFINED_CODE;
 }
 
 function register(newCodes) {
@@ -286,12 +298,15 @@ function find(codeName) {
 }
 
 function load(dump) {
-  theRepository.codes = dump;
+  const repository = Object.fromEntries(
+    Object.entries(dump).map(([name, code]) => [name, frozenCopy(code)])
+  );
+  theRepository.codes = repository;
   // Hydrated graphs can outlive the next load. Keep both operations on
   // their own table, including recursive lookups during registration.
   return {
-    register: newCodes => registerIn(dump, newCodes),
-    find: codeName => findIn(dump, codeName)
+    register: newCodes => registerIn(repository, newCodes),
+    find: codeName => findIn(repository, codeName)
   };
 }
 
