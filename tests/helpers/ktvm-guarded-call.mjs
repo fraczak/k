@@ -48,7 +48,7 @@ export const guardedCalls = [
   { source: withoutFallback, status: "FAILED" }
 ];
 
-export function checkGuardedCall(run, status) {
+export function checkGuardedCall(run, status, { native = false } = {}) {
   const layout = [
     ["closed-union", [["a", 0], ["b", 1]]],
     ["closed-union", [["0", 2], ["1", 2]]],
@@ -58,10 +58,23 @@ export function checkGuardedCall(run, status) {
     const end = Value.variant("b", Value.variant(String(depth % 2), Value.product({})));
     let input = end;
     for (let i = 0; i < depth; i++) input = Value.variant("a", input);
-    const result = run(encodeToWire(input, layout), { quota: { maxSteps: 10000 } });
+    const wire = encodeToWire(input, layout);
+    const result = run(wire, { quota: { maxSteps: 10000 } });
     assert.equal(result.status, status, `depth ${depth}`);
     if (status === "OK") {
       assert.deepEqual(Buffer.from(result.wire), encodeToWire(end, layout), `depth ${depth}`);
+    } else if (depth === 31) {
+      // One spawn and one match per tag. JS and Wasm also charge the entry step.
+      const limit = native ? 64 : 65;
+      const limited = maxSteps => run(wire, { quota: { maxSteps } });
+      if (native) {
+        const below = limited(limit - 1);
+        assert.equal(below.status, "ERROR");
+        assert.equal(below.errorCode, -2);
+      } else {
+        assert.throws(() => limited(limit - 1), error => error.quotaKind === "maxSteps");
+      }
+      assert.equal(limited(limit).status, "FAILED");
     }
   }
 }

@@ -287,6 +287,12 @@ Execution is **demand-driven** from `root_out` (and from the active staging outp
 2. **Termination:** Execution finishes when `root_out.status` becomes `CLOSED` (success: output payload is `root_out.buf`, framed with $S_{\text{out}}$) or `FAILED` (ordinary K partial failure: relation is undefined on this input).
 3. **Explicit stacks.** The pull scheduler and schema traversal use explicit stacks. Recursive expansion can still exhaust runtime memory, quotas, or target limits.
 
+   `maxSteps` bounds scheduler work. Exact step counts can vary by backend,
+   optimization and runtime version. For example, stepping a pending guard
+   inline charges the match and saves a retry of the spawn. A fixed budget
+   can therefore reach ordinary failure where an earlier runtime exhausted
+   its quota.
+
 ### 5.3 Network Layer Instructions & Small-Step Rules
 
 Every `proc` body instantiates a finite acyclic local subgraph when expanded, replacing the `spawn` node in-place inside the same scope.
