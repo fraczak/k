@@ -3,7 +3,8 @@ import k from "../../index.mjs";
 import { Value } from "../../Value.mjs";
 import { encodeToWire, decodeWire } from "../../codecs/runtime/prefix-codec.mjs";
 import { patternFromFilter } from "../../codecs/runtime/pattern-k.mjs";
-import { splitWireHeaderOnly } from "../../ktvm/wire.mjs";
+import { BitDeque } from "../../ktvm/bit-deque.mjs";
+import { frameEnvelopedWire, splitWireHeaderOnly } from "../../ktvm/wire.mjs";
 import { executeObjectWithKTVM } from "../../ktvm/lower-kir.mjs";
 import { compileObject, hydrateObject, objectToFunction, objectToConvergedFunction } from "../../object.mjs";
 import { objectToKIRP } from "../../kir.mjs";
@@ -41,7 +42,7 @@ function checkEnvelope(value, declared, effective) {
   const before = Buffer.from(wire);
   const raw = splitWireHeaderOnly(wire).rawPlist;
   assert.ok(raw.some(([kind]) => kind === "open-product"));
-  for (const options of [{}, { eager: true }, { trusted: true }, { validate: true }]) {
+  for (const options of [{}, { eager: true }, { trusted: true }, { validate: true }, { eager: true, trusted: true }]) {
     const decoded = decodeWire(wire, options);
     assert.deepEqual(decoded.pattern, effective);
     assert.deepEqual(decoded.value.pattern, effective);
@@ -58,6 +59,63 @@ const pair = Value.product({ a: mid, b: xy });
 assert.deepEqual(roundTrip(pair, shared).pattern,
   patternFromFilter("?{<{} ok, {{} x, {} y} = P other> a, P b}"));
 checkEnvelope(pair, shared, roundTrip(pair, shared).pattern);
+
+// Visiting a shared node twice at the same offset is valid for siblings.
+checkEnvelope(xy, patternFromFilter("?{{...} = X x, X y}"), patternFromFilter("?{{} x, {} y}"));
+
+// Identical terminal values from different frames keep their own patterns.
+for (const tag of ["0", "1"]) {
+  const bit = Value.variant(tag, unit);
+  const closed = decodeWire(encodeToWire(bit, patternFromFilter("?<{...} 0, {...} 1>"), keep));
+  const open = decodeWire(encodeToWire(bit, patternFromFilter("?<{...} 0, {...} 1, ...>"), keep));
+  assert.notDeepEqual(closed.pattern, open.pattern);
+  assert.deepEqual(closed.value.pattern, closed.pattern);
+  assert.deepEqual(open.value.pattern, open.pattern);
+}
+
+// All three headers decode to the same tree. An open union or an unused
+// open product still needs polymorphic binding after the root is closed.
+{
+  const identity = hydrateObject(compileObject("()"));
+  const missingField = hydrateObject(compileObject(".y"));
+  const input = Value.product({ x: Value.variant("0", unit) });
+  for (const union of ["<{} 0, {} 1>", "<{} 0, {} 1, ...>", "<{} 0, {...} 1>"]) {
+    const declared = patternFromFilter(`?{${union} x, ...}`);
+    const effective = patternFromFilter(`?{${union} x}`);
+    checkEnvelope(input, declared, effective);
+    const wire = encodeToWire(input, declared, keep);
+    const result = executeObjectWithKTVM(identity, null, wire, { decodeValue: false });
+    assert.equal(result.status, "OK");
+    assert.deepEqual(result.outputPlist, effective);
+    assert.deepEqual(Buffer.from(result.wire), encodeToWire(input, effective));
+    assert.throws(() => executeObjectWithKTVM(missingField, null, wire),
+      /missing required field|contradicts the relation contract/);
+  }
+}
+
+// Visiting open products must preserve structural errors and the padding policy.
+{
+  const bits = new BitDeque(-1);
+  try {
+    const loop = Buffer.from(frameEnvelopedWire([["open-product", [["loop", 0]]]], bits));
+    const header = patternFromFilter("?{<{} 0, {} 1, {} 2, ...> x, ...}");
+    bits.pushBits(3, 2);
+    const invalid = Buffer.from(frameEnvelopedWire(header, bits));
+    const valid = encodeToWire(Value.product({ x: Value.variant("0", unit) }), header, keep);
+    const extra = Buffer.concat([valid, Buffer.of(0)]);
+    const padded = Buffer.from(valid);
+    padded[padded.length - 1] |= 1;
+    for (const options of [{ validate: true }, { trusted: false }, { eager: true }]) {
+      assert.throws(() => decodeWire(loop, options), /Non-consuming recursive/);
+      assert.throws(() => decodeWire(invalid, options), /Invalid choice 3/);
+      assert.throws(() => decodeWire(extra, options), /Extra trailing bytes/);
+      assert.throws(() => decodeWire(padded, options), /Non-zero trailing padding/);
+    }
+    assert.equal(decodeWire(extra, { eager: true, trusted: true }).value.product.x.tag, "0");
+  } finally {
+    bits.release();
+  }
+}
 
 // An empty list leaves the cons product open and its element type free.
 // A nonempty list fixes the same node even though its tail selects nil.

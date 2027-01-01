@@ -23,8 +23,8 @@
 import codes from "../codes.mjs";
 import { withPattern } from "../Value.mjs";
 import { withEffectiveProducts } from "../codecs/runtime/codec.mjs";
-import { decodeWire, effectiveWirePattern, encodeToWire } from "../codecs/runtime/prefix-codec.mjs";
-import { adaptPolymorphicInput, restorePolymorphicOutput } from "../codecs/runtime/polymorphic-wire.mjs";
+import { decodeWire, encodeToWire } from "../codecs/runtime/prefix-codec.mjs";
+import { adaptPolymorphicInput, inspectWireInput, restorePolymorphicOutput } from "../codecs/runtime/polymorphic-wire.mjs";
 import { checkCarrierInterface, planPolymorphicRelation } from "../objects/polymorphic.mjs";
 import { isIdentityIntrinsic, isIntrinsic, unsupportedIntrinsic } from "../intrinsics.mjs";
 import {
@@ -46,7 +46,7 @@ import {
 } from "./schema.mjs";
 import { validateModule } from "./validator.mjs";
 import { executeKTVM, executeKTVMWire } from "./vm.mjs";
-import { splitEnvelopedWire, splitWireHeaderOnly } from "./wire.mjs";
+import { splitEnvelopedWire } from "./wire.mjs";
 
 const UNIT_PLIST = [["closed-product", []]];
 
@@ -2265,6 +2265,12 @@ export function compileObjectToKTVM(object, relationName = null, inputPlist = nu
   return compileKIRToKTVM(object, relationName || object.main, inputPlist, options);
 }
 
+function inspectValueInput(value, inputPlist) {
+  const pattern = withEffectiveProducts(withPattern(value, inputPlist))?.pattern;
+  if (!pattern || isClosedPlist(pattern)) return { pattern };
+  return { adapt: plan => adaptPolymorphicInput(plan, encodeToWire(value, pattern)) };
+}
+
 /**
  * Execute a K `k-object` relation via `kTVM` on either:
  *   - an enveloped `k-wire` `Buffer` / `Uint8Array`, OR
@@ -2273,17 +2279,14 @@ export function compileObjectToKTVM(object, relationName = null, inputPlist = nu
 export function executeObjectWithKTVM(object, relationName, inputValOrWire, opts = {}) {
   const relName = relationName || object.main;
   const framed = inputValOrWire instanceof Uint8Array;
-  const header = framed ? splitWireHeaderOnly(inputValOrWire, { quota: opts.quota }) : null;
-  const supplied = framed
-    ? effectiveWirePattern(inputValOrWire, header.rawPlist, header.headerBitLen)
-    : withEffectiveProducts(withPattern(inputValOrWire, opts.inputPlist))?.pattern;
-
   // A channel layout closes even unvisited products and open unions.
   // At the K object boundary these still participate in unification.
-  if (supplied && !isClosedPlist(supplied)) {
+  const { pattern: supplied, adapt } = framed
+    ? inspectWireInput(inputValOrWire, opts.quota)
+    : inspectValueInput(inputValOrWire, opts.inputPlist);
+  if (adapt) {
     const plan = planPolymorphicRelation(object, relName);
-    const input = framed ? inputValOrWire : encodeToWire(inputValOrWire, supplied);
-    const state = adaptPolymorphicInput(plan, input);
+    const state = adapt(plan);
     const compiled = compileKIRToKTVM(plan.carrierObject, plan.relation, plan.inputPattern, opts);
     checkCarrierInterface(plan, compiled.inputPlist, compiled.outputPlist);
     const result = executeKTVMWire(compiled.module, state.wire, {

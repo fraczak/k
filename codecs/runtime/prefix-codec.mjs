@@ -119,6 +119,9 @@ class BitReader {
   }
 
   assertZeroPadding() {
+    if ((this.buffer.length - this.byteOffset) * 8 - this.bitOffset >= 8) {
+      throw new Error("Extra trailing bytes after wire payload");
+    }
     while (this.byteOffset < this.buffer.length) {
       if (this.readBit() !== 0) {
         throw new Error("Non-zero trailing padding bits");
@@ -220,75 +223,6 @@ function encodeNode(writer, value, pattern, patternNodeId) {
         throw new Error(`Unsupported pattern node kind ${patternNode.kind}`);
     }
   }
-}
-
-function decodeNode(reader, pattern, rootPatternNodeId) {
-  let result;
-  const stack = [[rootPatternNodeId, null, null]];
-
-  while (stack.length > 0) {
-    const [patternNodeId, parent, key] = stack.pop();
-    const patternNode = pattern.nodes[patternNodeId];
-    if (!patternNode) {
-      throw new Error(`Unknown pattern node ${patternNodeId}`);
-    }
-
-    switch (patternNode.kind) {
-      case NODE_KIND.ANY:
-        throw new Error("Pattern node 'any' is not directly decodable");
-
-      case NODE_KIND.OPEN_PRODUCT:
-      case NODE_KIND.CLOSED_PRODUCT: {
-        const product = {};
-        const val = Value.product(product);
-        if (parent) {
-          setOwnField(parent, key, val);
-        } else {
-          result = val;
-        }
-        const edges = patternNode.edges;
-        for (let i = edges.length - 1; i >= 0; i--) {
-          const edge = edges[i];
-          stack.push([edge.target, product, edge.label]);
-        }
-        break;
-      }
-
-      case NODE_KIND.OPEN_UNION:
-      case NODE_KIND.CLOSED_UNION: {
-        const edges = patternNode.edges;
-        if (edges.length === 0) {
-          throw new Error(
-            `Union pattern node ${patternNodeId} has no tags`
-          );
-        }
-        const width = patternNode.choiceBits !== undefined
-          ? patternNode.choiceBits
-          : choiceWidth(edges.length);
-        const tagOrdinal = reader.readBits(width);
-        if (tagOrdinal >= edges.length) {
-          throw new Error(
-            `Choice ${tagOrdinal} is out of range for pattern node ` +
-            `${patternNodeId}`
-          );
-        }
-        const edge = edges[tagOrdinal];
-        const variant = Value.variant(edge.label, undefined);
-        if (parent) {
-          setOwnField(parent, key, variant);
-        } else {
-          result = variant;
-        }
-        stack.push([edge.target, variant, "value"]);
-        break;
-      }
-
-      default:
-        throw new Error(`Unsupported pattern node kind ${patternNode.kind}`);
-    }
-  }
-
-  return result;
 }
 
 function isClosedPropertyList(propertyList) {
@@ -507,14 +441,17 @@ function makeWireValidator(propertyList) {
     const reader = new BitReader(buffer);
     reader.byteOffset = Math.floor(header.bitLength / 8);
     reader.bitOffset = header.bitLength % 8;
-    validatePackedPayload(reader, pattern);
+    readTree(reader, pattern);
+    reader.assertZeroPadding();
     return true;
   };
   validator.exactTotalBits = exactTotalBits;
   return validator;
 }
 
-function validatePackedPayload(reader, pattern, products = null, checkPadding = true) {
+// Consume one tree. Validation, materialization and recording visited product
+// nodes use the same traversal, even when two children occupy zero bits.
+function readTree(reader, pattern, { materialize = false, products = null } = {}) {
   // An active node can recur only after the scan has consumed input.
   const activeAt = new Float64Array(pattern.nodes.length).fill(-1);
   const stack = [];
@@ -526,20 +463,23 @@ function validatePackedPayload(reader, pattern, products = null, checkPadding = 
     const previous = activeAt[id];
     if (previous === position) throw new Error("Non-consuming recursive wire pattern");
     activeAt[id] = position;
-    const frame = { id, previous, next: 0 };
+    const frame = { id, previous, next: 0, value: null };
     stack.push(frame);
     if (node.kind === NODE_KIND.CLOSED_UNION || node.kind === NODE_KIND.OPEN_UNION) {
       if (node.edges.length === 0) throw new Error(`Empty union at pattern node ${id}`);
       const ordinal = reader.readBits(node.choiceBits ?? choiceWidth(node.edges.length));
-      if (!node.edges[ordinal]) throw new Error(`Invalid choice ${ordinal} at pattern node ${id}`);
+      const edge = node.edges[ordinal];
+      if (!edge) throw new Error(`Invalid choice ${ordinal} at pattern node ${id}`);
+      if (materialize) frame.value = Value.variant(edge.label, undefined);
       frame.next = node.edges.length;
-      id = node.edges[ordinal].target;
+      id = edge.target;
       continue;
     }
     if (node.kind !== NODE_KIND.CLOSED_PRODUCT && node.kind !== NODE_KIND.OPEN_PRODUCT) {
       throw new Error("Expected a concrete wire pattern");
     }
     if (node.kind === NODE_KIND.OPEN_PRODUCT) products?.add(id);
+    if (materialize) frame.value = Value.product({});
 
     while (stack.length > 0) {
       const top = stack[stack.length - 1];
@@ -550,27 +490,40 @@ function validatePackedPayload(reader, pattern, products = null, checkPadding = 
       }
       activeAt[top.id] = top.previous;
       stack.pop();
+      if (!stack.length) return top.value;
+      if (materialize) {
+        const parent = stack[stack.length - 1];
+        if (isVariant(parent.value)) {
+          parent.value.value = top.value;
+        } else {
+          const field = pattern.nodes[parent.id].edges[parent.next - 1];
+          setOwnField(parent.value.product, field.label, top.value);
+        }
+      }
     }
-    if (stack.length === 0) break;
   }
-  if (!checkPadding) return;
-  if ((reader.buffer.length - reader.byteOffset) * 8 - reader.bitOffset >= 8) {
-    throw new Error("Extra trailing bytes after wire payload");
-  }
-  reader.assertZeroPadding();
 }
 
 // The transmitted product edges are the complete field set at each
 // occurrence. A node reached through any path is fixed everywhere it is
 // shared. Keep node numbers, union ordinals and payload offsets unchanged.
+function closeVisitedProducts(header, products) {
+  if (!products?.size) return header;
+  return header.map((node, id) => products.has(id) ? ["closed-product", node[1]] : node);
+}
+
+function hasOpenProducts(header) {
+  return header.some(([kind]) => kind === "open-product");
+}
+
 export function effectiveWirePattern(buffer, header, payloadStart) {
-  if (!header.some(([kind]) => kind === "open-product")) return header;
+  if (!hasOpenProducts(header)) return header;
   const reader = new BitReader(buffer);
   reader.byteOffset = Math.floor(payloadStart / 8);
   reader.bitOffset = payloadStart % 8;
   const products = new Set();
-  validatePackedPayload(reader, propertyListToPattern(header), products, false);
-  return header.map((node, id) => products.has(id) ? ["closed-product", node[1]] : node);
+  readTree(reader, propertyListToPattern(header), { products });
+  return closeVisitedProducts(header, products);
 }
 
 function readBitsAt(buffer, bitOffset, width) {
@@ -920,41 +873,37 @@ function decodeWire(buffer, options = {}) {
     throw new Error("Wire input must be a Buffer");
   }
   const reader = new BitReader(buffer);
-  const header = patternFromKValue(
-    decodeNode(reader, CORE_PATTERN_PATTERN, 0)
-  );
-  const valBitOffset = reader.byteOffset * 8 + reader.bitOffset;
-  const patternPropertyList = effectiveWirePattern(buffer, header, valBitOffset);
-  const pattern = propertyListToPattern(patternPropertyList);
-
-  if (options.eager) {
-    const value = decodeNode(reader, pattern, 0);
-    if (!options.trusted) {
-      if ((reader.buffer.length - reader.byteOffset) * 8 - reader.bitOffset >= 8) {
-        throw new Error("Extra trailing bytes after wire payload");
-      }
-      reader.assertZeroPadding();
-    }
-    return {
-      pattern: patternPropertyList,
-      value: withPattern(value, patternPropertyList)
-    };
-  }
-
-  if (options.validate === true || options.trusted === false) {
-    validatePackedPayload(reader, pattern);
+  const header = patternFromKValue(readTree(reader, CORE_PATTERN_PATTERN, { materialize: true }));
+  const payloadStart = reader.byteOffset * 8 + reader.bitOffset;
+  const layout = propertyListToPattern(header);
+  const products = hasOpenProducts(header) ? new Set() : null;
+  const eager = Boolean(options.eager);
+  const validate = eager ? !options.trusted : options.validate === true || options.trusted === false;
+  let value;
+  if (products || eager || validate) {
+    value = readTree(reader, layout, { materialize: eager, products });
+    if (validate) reader.assertZeroPadding();
   } else {
-    const fixed = pattern.nodes[0]?.fixedBitWidth;
-    if (fixed !== undefined && valBitOffset + fixed > buffer.length * 8) {
+    const fixed = layout.nodes[0]?.fixedBitWidth;
+    if (fixed !== undefined && payloadStart + fixed > buffer.length * 8) {
       throw new Error("Unexpected end of bitstream");
     }
   }
-  const lazyRoot = decodeLazyNode(buffer, valBitOffset, pattern, 0);
-  lazyRoot.pattern = patternPropertyList;
-  return {
-    pattern: patternPropertyList,
-    value: withPattern(lazyRoot, patternPropertyList)
-  };
+
+  const pattern = closeVisitedProducts(header, products);
+  if (!eager) {
+    // Closing a product may enable fixed-width offsets for lazy field access.
+    const lazyLayout = pattern === header ? layout : propertyListToPattern(pattern);
+    value = decodeLazyNode(buffer, payloadStart, lazyLayout, 0);
+  }
+  // Unit and bit leaves are shared by lazy trees. Attaching a header to
+  // one of those singletons would change previously decoded values.
+  if (value === UNIT || value === BIT0 || value === BIT1) {
+    value = withPattern(value, pattern);
+  } else {
+    value.pattern = pattern;
+  }
+  return { pattern, value };
 }
 
 function decodeWireLazy(buffer) {

@@ -3,7 +3,7 @@ import { bindEnvelopePattern } from "./codec.mjs";
 import { choiceWidth, effectiveWirePattern, readBitsAt } from "./prefix-codec.mjs";
 import { propertyListToPattern } from "./pattern-json.mjs";
 import { BitDeque } from "../../ktvm/bit-deque.mjs";
-import { compareLabels, schemasEquivalent, subPlist } from "../../ktvm/schema.mjs";
+import { compareLabels, isClosedPlist, schemasEquivalent, subPlist } from "../../ktvm/schema.mjs";
 import {
   createDpdaCoerce, frameEnvelopedWire, scanBufferAlignedOffset,
   splitWireHeaderOnly, stepDpdaCoerce, DPDA_RESULT
@@ -240,20 +240,23 @@ function checkPadding(cursor) {
   }
 }
 
-function readFrame(wire, trusted = false) {
-  const { rawPlist, plist, headerBitLen, canonicalOrder } = splitWireHeaderOnly(wire);
+function readFrame(wire, trusted = false, header = splitWireHeaderOnly(wire)) {
+  const { rawPlist, plist, headerBitLen, canonicalOrder } = header;
   if (!canonicalOrder) throw new TypeError("The handle adapter requires canonical label order");
   propertyListToPattern(rawPlist);
   const fixedBits = trusted ? computeFixedBitWidths(plist) : null;
-  return { wire, rawPlist, layout: plist, fixedBits, pos: headerBitLen };
+  return { wire, rawPlist, layout: plist, trusted, fixedBits, pos: headerBitLen };
 }
 
-function scanPolymorphicInput(plan, input, writer, options = {}) {
-  const trusted = Boolean(options?.trusted);
+function readInput(input, options = {}, header) {
   if (!(input instanceof Uint8Array)) throw new TypeError("Expected k-wire bytes");
   if (input.byteLength >= 0x10000000) throw new RangeError("k-wire frame exceeds handle adapter input limit");
-  const cursor = readFrame(Buffer.from(input), trusted);
-  const effective = effectiveWirePattern(cursor.wire, cursor.rawPlist, cursor.pos);
+  return readFrame(Buffer.from(input), Boolean(options?.trusted), header);
+}
+
+function scanPolymorphicInput(plan, cursor, writer,
+  effective = effectiveWirePattern(cursor.wire, cursor.rawPlist, cursor.pos)) {
+  const { trusted } = cursor;
   let bound;
   try {
     bound = bindEnvelopePattern(plan.contract, effective);
@@ -332,23 +335,39 @@ function scanPolymorphicInput(plan, input, writer, options = {}) {
   return { source: cursor, handles, outputPattern };
 }
 
-export function adaptPolymorphicInput(plan, input, options = {}) {
+function adaptFrame(plan, cursor, effective) {
   const bits = new BitDeque(-1);
   try {
-    const state = scanPolymorphicInput(plan, input, {
+    const state = scanPolymorphicInput(plan, cursor, {
       ordinal: (ordinal, width) => { if (width) bits.pushBits(ordinal, width); },
       handle: id => writeHandle(bits, id)
-    }, options);
+    }, effective);
     return { ...state, wire: frameEnvelopedWire(plan.inputPattern, bits) };
   } finally {
     bits.release();
   }
 }
 
+// kTVM needs the visited products to choose between direct and polymorphic
+// execution. Reuse that inspection for binding, without accepting a caller's
+// pattern in place of the one determined by this frame.
+export function inspectWireInput(input, quota) {
+  const header = splitWireHeaderOnly(input, { quota });
+  const pattern = effectiveWirePattern(input, header.rawPlist, header.headerBitLen);
+  if (isClosedPlist(pattern)) return { pattern };
+  const cursor = readInput(input, {}, header);
+  return { adapt: plan => adaptFrame(plan, { ...cursor }, pattern) };
+}
+
+export function adaptPolymorphicInput(plan, input, options = {}) {
+  return adaptFrame(plan, readInput(input, options));
+}
+
 export function adaptPolymorphicInputWords(plan, input, options = {}) {
   const words = [];
   const append = item => words.push(BigInt(item));
-  return { ...scanPolymorphicInput(plan, input, { ordinal: append, handle: append }, options), words };
+  const cursor = readInput(input, options);
+  return { ...scanPolymorphicInput(plan, cursor, { ordinal: append, handle: append }), words };
 }
 
 function restoreSpan(bits, state, span, dstLayout, dst, equivalent) {

@@ -169,9 +169,10 @@ for new products and variants.
 Both `pattern` and `value.pattern` expose the effective pattern.
 For the original header use `splitWireHeaderOnly(buffer).rawPlist` from
 [`ktvm/wire.mjs`](../ktvm/wire.mjs). Its separate `plist` describes the
-concrete bit layout and closes even unused nodes and unions. Whenever
-the header contains open products, all decoding modes walk the payload
-to identify visited nodes. This leaves lazy values lazily materialized.
+concrete bit layout and closes even unused nodes and unions. When the
+header contains open products, the decoder records which ones it visits
+as it validates the payload or builds the value tree. A lazy read without
+validation still scans for these visits and defers building the tree.
 
 | Call | Result and validation |
 | --- | --- |
