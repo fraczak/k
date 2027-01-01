@@ -77,20 +77,21 @@ const divmodCases = [
   wire: encodeToWire(Value.product({ x: parseInteger(x), y: parseInteger(divisor) }), pairPattern)
 }));
 
-// Both operands use the same envelope in every case, so each runner can be reused.
-for (const [field, oracle] of divmodProjections) {
-  const object = compileObject(`divmod .${field}`, { libraries: [library], useSpecs: ["divmod"] });
-  const runner = await compileUVMTarget(object, pairPattern, { target: "wasm" });
-  try {
-    for (const { x, divisor, wire } of divmodCases) {
-      const label = `UVM Wasm divmod(${x}, ${divisor}).${field}`;
-      const result = await runner.execute(wire);
-      assert.equal(result.status, "OK", label);
-      assert.equal(printInteger(decodeWire(result.wire).value), String(oracle(x, divisor)), label);
+// A single kernel returns both fields for every input.
+const object = compileObject("divmod", { libraries: [library], useSpecs: ["divmod"] });
+const runner = await compileUVMTarget(object, pairPattern, { target: "wasm", clangOpt: "-O0" });
+try {
+  for (const { x, divisor, wire } of divmodCases) {
+    const label = `UVM Wasm divmod(${x}, ${divisor})`;
+    const result = await runner.execute(wire);
+    assert.equal(result.status, "OK", label);
+    const { product } = decodeWire(result.wire, { eager: true }).value;
+    for (const [field, oracle] of divmodProjections) {
+      assert.equal(printInteger(product[field]), String(oracle(x, divisor)), `${label}.${field}`);
     }
-  } finally {
-    await runner.close();
   }
+} finally {
+  await runner.close();
 }
 
 console.log("arithmetic CLI and BigInt oracles: ok");

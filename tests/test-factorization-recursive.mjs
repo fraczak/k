@@ -29,8 +29,8 @@ for (const name of Object.keys(library.relAlias)) {
     kvm: compileKVMFactor(plan),
     kvmWasm: await compileKVMWasmFactor(plan),
     uvm: await compileUVMFactor(plan),
-    tape: await instantiateExecutableWasm(await compileExecutableWasm("ktvm", plan)),
-    structural: await instantiateExecutableWasm(await compileExecutableWasm("uvm", plan)),
+    tape: await instantiateExecutableWasm(await compileExecutableWasm("ktvm", plan, { clangOpt: "-O0" })),
+    structural: await instantiateExecutableWasm(await compileExecutableWasm("uvm", plan, { clangOpt: "-O0" })),
     optimized: optimizeKTVM(compiled.module).module,
     ok: 0, failed: 0
   });
@@ -41,12 +41,18 @@ const product = Value.product;
 const tag = (label, value = unit) => Value.variant(label, value);
 const bit = i => tag(String(i % 2));
 const list = values => values.reduceRight((cdr, car) => tag("cons", product({ car, cdr })), tag("nil"));
-const pattern = type => patternFromFilter(`
+const patterns = new Map();
+function pattern(type) {
+  if (patterns.has(type)) return patterns.get(type);
+  const schema = patternFromFilter(`
   bit[] = <{} 0, {} 1>;
   items[X] = <{} nil, {X car, L cdr} cons> = L;
   plain[X] = <X tip, {T left, T right} fork> = T;
   ?${type}
 `);
+  patterns.set(type, schema);
+  return schema;
+}
 const child = (schema, label) => subPlist(schema, schema[0][1].find(([l]) => l === label)[1]);
 const unitPattern = pattern("{}");
 const quota = { maxSteps: 100000 };

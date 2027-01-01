@@ -4,6 +4,10 @@ Run commands below from the repository root after `npm install`.
 Use Node.js 22+ for development: browser verification uses the global WebSocket
 client. The source parser and runtime can run without a browser.
 
+The quick and full runners list correctness suites that exceed two seconds.
+These wall-clock timings include startup and compilation and depend on the
+machine and worker count. Reuse compiled fixtures when testing multiple inputs.
+
 ## Suite commands
 
 | Command | Coverage |
@@ -54,7 +58,14 @@ checks. Run Lean separately.
 The main runner starts the longest suites early and runs up to four suites in
 separate processes, limited by available CPU parallelism. It reports each suite's
 output and duration together and stops starting new suites after a failure.
-Append `-- --jobs 1` to either command for serial execution with live output.
+Append `-- --jobs 1` to either command to run one suite at a time with live output.
+
+Within `test-factorization-executable.mjs`, up to eight builds run concurrently,
+limited by available CPU parallelism. Each fixture runs both compiler CLIs for
+native and Wasm with their default optimization settings. Separate Node workers
+let V8 reuse the bundled Wasm compiler while keeping each build's arguments
+and output files independent.
+
 The full suite's browser tests build `repl.html` and perform headless
 verification if Chromium is found. Without Chromium, that browser execution
 portion is skipped. The quick uVM provider checks use `CLANG`, `CC` or

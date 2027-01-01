@@ -81,9 +81,9 @@ export function generateExecutableC(engine, plan, { inputPattern = null, target 
   ].join("\n");
 }
 
-export function compileExecutableWasm(engine, plan, options) {
+export function compileExecutableWasm(engine, plan, { clangOpt = "-O2", ...options } = {}) {
   const code = generateExecutableC(engine, plan, { ...options, target: "wasm" });
-  return compileWithBundledToolchain(code, flags, "-O2");
+  return compileWithBundledToolchain(code, flags, clangOpt);
 }
 
 export async function compileExecutable(engine, object, options) {

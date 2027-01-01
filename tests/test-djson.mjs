@@ -47,10 +47,16 @@ for (const [hash, rel] of Object.entries(djsonLib.rels)) {
   );
 }
 
+const runners = new Map();
 const runRel = (name, input) => {
   const alias = djsonLib.relAlias[name];
   assert.ok(alias, `missing exported relation '${name}' in lib/djson.k`);
-  return k.compile(alias, { libraries: [djsonLib] })(input);
+  let run = runners.get(alias);
+  if (!run) {
+    run = k.compile(alias, { libraries: [djsonLib] });
+    runners.set(alias, run);
+  }
+  return run(input);
 };
 
 // 2. REPL sequential :load contract

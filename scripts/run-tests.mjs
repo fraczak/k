@@ -12,6 +12,7 @@ const node = process.execPath;
 const defaultJobs = Math.min(4, availableParallelism());
 // Reserve five seconds of the minute for npm startup and cleanup.
 const quickLimitSeconds = 55;
+const correctnessBudgetMs = 2000;
 
 function printHelp() {
   console.log(`Usage: node scripts/run-tests.mjs [options]
@@ -141,6 +142,7 @@ async function runSuite(name, logPath) {
     if (log !== null) fs.closeSync(log);
   }
   const duration = formatDuration(performance.now() - started);
+  timings.push({ name, milliseconds: performance.now() - started });
   if (log !== null) {
     const output = fs.readFileSync(logPath, "utf8");
     if (output) console.log(`\n--- ${name} ---\n${output.trimEnd()}`);
@@ -158,6 +160,7 @@ async function runSuite(name, logPath) {
 const workerCount = Math.min(jobs, tests.length);
 const logs = workerCount > 1 ? fs.mkdtempSync(path.join(tmpdir(), "k-tests-")) : null;
 const suiteStarted = performance.now();
+const timings = [];
 let next = 0;
 let passed = 0;
 let exitCode = 0;
@@ -187,6 +190,13 @@ try {
   if (logs !== null) fs.rmSync(logs, { recursive: true, force: true });
 }
 const duration = formatDuration(performance.now() - suiteStarted);
+const overBudget = timings.filter(({ milliseconds }) => milliseconds > correctnessBudgetMs);
+if (overBudget.length) {
+  console.log(`\n${overBudget.length} correctness suites exceeded 2 seconds:`);
+  for (const { name, milliseconds } of overBudget.sort((a, b) => b.milliseconds - a.milliseconds)) {
+    console.log(`  ${formatDuration(milliseconds).padStart(9)}  ${name}`);
+  }
+}
 if (exitCode === 0) {
   console.log(`\nAll ${passed} suites passed (${duration})`);
 } else {
