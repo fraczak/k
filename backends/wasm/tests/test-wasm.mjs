@@ -143,7 +143,10 @@ console.log("==> Running Compiler Scaffolding Tests (id, fail, return)");
 
 import { annotate, encodeToWire, objectToKVMArtifact } from "@fraczak/k/backend-api.mjs";
 import { compileObjectBuffer, decodeObject } from "@fraczak/k/object.mjs";
+import { buildPolymorphicPlan } from "@fraczak/k/codecs/runtime/polymorphic-wire.mjs";
+import { linkPolymorphicWasm } from "../src/polymorphic.mjs";
 import {
+  ARTIFACT_FORMAT, ARTIFACT_VERSION, METADATA_SECTION, OutOfMemoryError, appendCustomSection,
   compileWasmArtifact,
   compileWasmArtifactFromKVM,
   instantiateWasmArtifact,
@@ -199,6 +202,79 @@ console.log("==> Running Validated Wire Identity Tests");
   );
   assert.equal(changesValue.metadata.wireIdentity, undefined);
   assert.notDeepEqual(changesValue.execute(frame), frame);
+}
+
+console.log("==> Running Reusable Arena Adapter Tests");
+{
+  const unit = Value.product({});
+  const create = await instantiateWasmArtifact(
+    await compileWasmArtifact("?{} { {} |a x } ?{ <{} a, {} b> x }")
+  );
+  const first = create.executeValue(unit);
+  const expected = encodeToWire(first);
+  const expectedChild = encodeToWire(first.product.x);
+  for (const pattern of [first.pattern, first.product.x.pattern]) {
+    for (const node of pattern) {
+      assert.ok(Object.isFrozen(node) && Object.isFrozen(node[1]));
+      assert.ok(node[1].every(Object.isFrozen));
+    }
+    assert.ok(Object.isFrozen(pattern));
+  }
+  assert.equal(Reflect.set(first.pattern[1][1][0], "0", "changed"), false);
+  const next = create.executeValue(unit);
+  assert.deepEqual(encodeToWire(next), expected);
+  assert.deepEqual(encodeToWire(next.product.x), expectedChild);
+
+  const names = await instantiateWasmArtifact(await compileWasmArtifact('?{} { {} "__proto__", {} "" }'));
+  const result = names.executeValue(unit);
+  assert.deepEqual(Object.keys(result.product).sort(), ["", "__proto__"]);
+  assert.equal(Object.getPrototypeOf(result.product), Object.prototype);
+
+  const pick = await instantiateWasmArtifact(await compileWasmArtifact("?{{} x} .x"));
+  const mark = pick.exports.arena_mark();
+  const fields = Object.defineProperty({ unexpected: unit }, "x", { value: unit, enumerable: false });
+  assert.throws(() => pick.executeValue(Value.product(fields)), /unexpected/);
+  assert.throws(() => pick.executeValue(unit), /required/);
+  // The outer product is allocated before the invalid child is encountered.
+  assert.throws(() => pick.executeValue(Value.product({ x: Value.variant("a", unit) })), /variant/);
+  assert.equal(pick.exports.arena_mark(), mark);
+  assert.deepEqual(pick.executeValue(Value.product({ x: unit })).product, {});
+}
+
+{
+  // Trap deterministically after input allocation, independent of the host stack limit.
+  const runtime = fs.readFileSync("runtime.wat", "utf8").trim().slice(0, -1);
+  const binary = compileWat("trap.wat", runtime + `
+    (global $fault (export "fault") (mut i32) (i32.const 0))
+    (func (export "entry") (param i32) (result i32 i32)
+      (if (i32.eq (global.get $fault) (i32.const 1)) (then (drop (call $alloc (i32.const -1)))))
+      (if (global.get $fault) (then unreachable))
+      local.get 0 i32.const 1)
+  )`);
+  const unit = Value.product({});
+  const wire = encodeToWire(unit);
+  const plan = buildPolymorphicPlan([["closed-product", [["input", 1], ["output", 1]]], ["any", []]]);
+  for (const poly of [false, true]) {
+    const pattern = poly ? plan.inputPattern : [["closed-product", []]];
+    const bytes = appendCustomSection(binary, METADATA_SECTION, JSON.stringify({
+      format: ARTIFACT_FORMAT, version: ARTIFACT_VERSION, entry: "entry", tags: [],
+      inputPattern: pattern, outputPattern: pattern
+    }));
+    const runner = await instantiateWasmArtifact(poly ? linkPolymorphicWasm(bytes, plan) : bytes);
+    const { fault, arena_mark } = runner.exports;
+    const mark = arena_mark();
+    for (const run of [() => runner.execute(wire), () => runner.executeValue(unit)]) {
+      fault.value = 1;
+      assert.throws(run, OutOfMemoryError);
+      assert.equal(arena_mark(), mark);
+      fault.value = 2;
+      assert.throws(run, WebAssembly.RuntimeError);
+      assert.equal(arena_mark(), mark);
+      fault.value = 0;
+      assert.deepEqual(runner.execute(wire), wire);
+      assert.equal(arena_mark(), mark);
+    }
+  }
 }
 
 console.log("==> Running Product Operations Integration Tests");
