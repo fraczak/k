@@ -1,0 +1,951 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=24mm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{microtype}
+\usepackage{booktabs}
+\usepackage{fancyvrb}
+\usepackage[numbers,sort]{natbib}
+\renewcommand{\bibfont}{\small\raggedright}
+\usepackage[unicode,hidelinks]{hyperref}
+\urlstyle{same}
+\newcommand{\doi}[1]{\mbox{\url{https://doi.org/#1}}}
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{lemma}{Lemma}
+\newtheorem{proposition}{Proposition}
+\theoremstyle{definition}
+\newtheorem{definition}{Definition}
+
+% Keep repeated pdfLaTeX builds of the checked-in manuscript identical.
+\ifdefined\pdfinfoomitdate
+  \pdfinfoomitdate=1
+  \pdftrailerid{}
+  \pdfsuppressptexinfo=15
+\fi
+\hypersetup{
+  pdftitle={Factoring Polymorphic K Relations into Closed Computations and Structural Transducers},
+  pdfauthor={Wojciech Fraczak},
+  pdfsubject={Ahead-of-time compilation of polymorphic K relations for kTVM},
+  pdfkeywords={Simple functions, pushdown transducers, regular tree languages, polymorphic compilation, K language, kTVM}}
+\newcommand{\K}[1]{\texttt{#1}}
+\newcommand{\inj}[1]{\K{\textbackslash{}#1}}
+\DefineVerbatimEnvironment{Kcode}{Verbatim}{fontsize=\small,samepage=true}
+\newcommand{\enc}[1]{\operatorname{enc}_{#1}}
+\newcommand{\Fit}{\operatorname{Fits}}
+\newcommand{\Clo}{C_H}
+\newcommand{\pre}{P_{\Sigma}}
+\newcommand{\post}{Q_{\Sigma}}
+\newcommand{\Kundef}{\mathsf{undefined}}
+\newcommand{\wait}{\mathsf{pending}}
+\newcommand{\ok}[1]{\mathsf{ok}(#1)}
+\newcommand{\Bact}{\mathsf{begin}}
+\newcommand{\Eact}{\mathsf{end}}
+\newcommand{\Rel}[1]{\mathrel{\sim_{#1}}}
+
+\title{\textbf{Factoring Polymorphic K Relations into\\
+Closed Computations and Structural Transducers}}
+\author{Wojciech Fraczak\thanks{Corresponding author.}\\[3pt]
+  \small Universit\'e du Qu\'ebec en Outaouais (UQO), Gatineau, Qu\'ebec, Canada\\
+  \small\href{mailto:fraczak@uqo.ca}{\texttt{fraczak@uqo.ca}}}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We show how to compile a polymorphic tree transformation before its
+input schema is known. In K, each document encodes a finite tree using
+a prefix-free code determined by its schema. We consider programs that
+navigate and construct trees, allowing unbounded recursion with finitely
+many type signatures per definition. Two structural transducers surround
+a closed computation with fixed input and output codes. The reader
+replaces uninspected subtrees by references to their encodings. The writer
+resolves these references and encodes the result under the inferred schema.
+Simple functions defined by grammars with output generate both instruction
+streams. Factorization preserves the encoded result and its schema,
+termination without a value, and divergence. The kTVM compiler reuses
+one closed computation across compatible schemas.
+
+\medskip
+\noindent\textbf{Keywords.} Simple functions, pushdown transducers,
+regular tree languages, polymorphic compilation, K language.
+\end{abstract}
+
+\section{Introduction}\label{sec:intro}
+
+K~\cite{klanguage} is a programming language for transforming documents.
+A document encodes a finite tree using a prefix-free code determined
+by a schema called a \emph{pattern}. A K program defines a binary
+relation between input and output trees. Under the semantics studied
+here, this relation is a partial function.
+
+The input and output patterns form a relation's \emph{signature}.
+The relation is \emph{monomorphic} if both are fully specified and
+\emph{polymorphic} otherwise. The second-element selector has signature
+\(\mathrm{list}[X]\to X\), where the pattern variable \(X\) stands for
+any element pattern. Skipping the first element requires the code for
+\(X\). How can we compile the selector before \(X\) is known?
+
+The following K relation selects the element at any given index.
+\begin{Kcode}
+index[] = < {} here, I next > = I;
+list[X] = < { X car, L cdr } cons, {} nil > = L;
+nth = ?{ index[] n, list[X] xs } <
+  { .n /here guard, .xs /cons .car result } .result,
+  { .n /next n, .xs /cons .cdr xs } nth
+> ?X;
+\end{Kcode}
+In a pattern, angle brackets list alternatives and braces group fields.
+Each name follows its pattern. Thus \K{X car} declares a field
+\K{car} of pattern \(X\), and \K{\{\}} denotes the empty product (unit).
+An index is \K{here} (zero) or \K{next} with a predecessor. A list is
+\K{nil} (empty) or \K{cons} with head \K{car} and tail \K{cdr}.
+\K{= I} and \K{= L} name the patterns for recursive use.
+
+In \K{nth}, \K{?} marks the input and output patterns. The two
+branches between angle brackets are tried in order. Each branch
+builds a product if both field expressions succeed on the same input.
+In the first branch, \K{.n /here} tests
+\K{n} for zero and \mbox{\K{.xs /cons .car}} selects \K{xs}, matches
+a cell and takes its head. Then \K{.result} returns the head, discarding
+\K{guard}. For a positive index the second branch calls \K{nth} on the
+predecessor and tail. Neither branch succeeds on an empty list.
+See~\cite[Sects.~2--4]{klanguage} and the
+\href{https://github.com/fraczak/k/blob/1119d5bd411aeb0cb52f19b9a48a75347250b59d/DOCS/PATTERNS.md}{K syntax guide}.
+
+We compile \K{nth} once for lists of \emph{handles}. The input
+transducer (\emph{reader}) records each element's location in a table
+and replaces the element by a handle identifying its entry.
+The output transducer (\emph{writer}) uses the selected handle to
+retrieve the element and recode it if needed.
+
+\paragraph{Contributions.}
+Sections~\ref{sec:kcomp} and~\ref{sec:frames} derive the output
+pattern from the input document and signature. For programs that
+navigate and construct trees, we prove that one closed computation
+suffices if each definition needs only finitely many signatures
+(Sects.~\ref{sec:closed} and~\ref{sec:proof}). We construct simple
+functions that generate the reader's and writer's instructions
+and compare their length with the size of the resulting encodings
+(Sects.~\ref{sec:simple} and~\ref{sec:size}).
+Section~\ref{sec:implementation} describes the kTVM implementation.
+Appendix~\ref{app:proofs} gives the proofs.
+
+\paragraph{Related work.}
+Relational parametricity~\cite{wadler} explains uniform behavior
+across representations. Leroy~\cite{leroy} uses typing derivations
+to place conversions. Intensional type analysis~\cite{harper} lets
+programs inspect types at runtime. Here the reader and writer surround
+the entire recursive computation. We formalize an earlier proposal~\cite{uvm}
+to refer to subtrees by their locations in the input.
+Streaming tree transducers~\cite{streaming} read explicit nesting.
+In K the pattern tells the reader where each subtree ends, even when
+its encoding is empty. We describe this traversal by simple grammars
+with output~\cite{korenjak,csm,esf}.
+
+\section{K Relations and Wire Layouts}\label{sec:kcomp}
+
+\subsection{Values, Patterns and Execution}\label{sec:k-lang}
+
+A K \emph{value} is a finite rooted tree. A \emph{product} is a finite
+map from field names to values. In a \emph{variant} \(x\,\inj{a}\),
+\(x\) is the payload and the tag \K{a} names the chosen alternative.
+Field names and tags are strings called \emph{labels}.
+
+K combines relations by union, product and functional composition.
+We write \(\Kundef\) when evaluation terminates without a value.
+Union is ordered choice. In \K{<f,g>}, K tries \K{g} exactly when
+\K{f} reports \(\Kundef\). The product \mbox{\K{\{f a, g b\}}} applies
+\K{f} and then \K{g} to the same input, stopping if either is undefined.
+Their results form fields \K{a} and \K{b}. Composition \mbox{\K{(f g)}} passes the
+result of \K{f} to \K{g}. Parentheses are optional except for the
+empty composition \K{()}.
+
+Projection \K{.x} selects field \K{x}. Injection \inj{a} tags its
+input. The test \K{/a} recovers \(x\) from \(x\,\inj{a}\) and reports
+\(\Kundef\) on any other tag. A filter \K{?Q} constrains the pattern
+to \K{Q} and leaves the value unchanged.
+
+A fully specified pattern defines a regular tree grammar. Leaving
+the element pattern \(X\) as a parameter, we can write \K{list[X]} as
+\[
+ L\to C\,\inj{cons}\mid U\,\inj{nil},\qquad
+ C\to\{X\,\K{car},L\,\K{cdr}\},\qquad U\to\{\}.
+\]
+The \emph{pattern graph} is rooted at the start symbol and has one
+node per nonterminal or free pattern variable. Each union tag or
+product field \(l\) gives an edge \(l\to j\) to its child \(j\).
+Outgoing labels are distinct. Here \(L\) is the list, \(C\) a cell
+and \(U\) the unit. The cycle
+\(L\xrightarrow{\K{cons}}C\xrightarrow{\K{cdr}}L\) expresses recursion.
+
+An open product or union (\K{...}) requires the listed labels and
+permits others. A closed node fixes its labels. A pattern is fully
+closed if all its nodes are closed. A signature \(\Sigma=(A,B)\)
+has two roots in one graph, input \(A\) and output \(B\).
+In \K{nth}, the \K{car} edge points to
+the output root \(X\). Sharing equates patterns even when values
+differ. A free variable or open node reachable
+from either root makes the signature polymorphic.
+
+\subsection{Encoding a Document}\label{sec:today}
+
+A document's \emph{envelope} \((P,b)\) consists of a pattern header
+\(P\) and a payload \(b=\enc P(x)\) encoding the value \(x\) under \(P\).
+We also allow partially specified headers, provided the listed
+edges suffice to decode the entire tree.
+Products concatenate listed field encodings in \emph{wire order}
+(lexicographic order of labels by Unicode code point).
+A union numbers its \(r>0\) tags from \(0\) to \(r-1\) in wire order.
+It writes the chosen \emph{tag index} in \(\lceil\log_2 r\rceil\)
+bits, most significant first, followed by the payload.
+Unit takes no bits and a singleton union has no tag bits. A well-formed
+envelope has a valid header and decodes to a finite value consuming
+\(b\) exactly, encountering no invalid tag index, free variable or empty union.
+
+For \K{list[X]}, \K{cons} has code \(0\) and \K{nil} has code \(1\).
+Since \(U\) takes no bits and \K{car} precedes \K{cdr}, the list rule
+in the context-free grammar for the payload is \(L\to 0\,X\,L\mid 1\),
+where \(X\) generates the element encodings.
+
+The pattern thus specifies the \emph{layout} of the payload.
+For a fixed, fully closed pattern the encodings form a prefix-free simple
+deterministic language~\cite{korenjak,slang}. No encoding is a proper
+prefix of another. The K Transducer Virtual Machine (kTVM)~\cite{ktvm}
+runs pushdown transducers on such streams. Its compiler uses the
+layout to locate the end of a value.
+
+Polymorphism leaves some of this layout unknown. Extra fields can
+occur anywhere in wire order. Adding a tag can change another tag's
+index and the number of bits it takes. Even identical input headers
+can yield different output headers.
+
+\section{Decoding and Runtime Binding}\label{sec:frames}
+
+\subsection{From a Payload to a Tree}\label{sec:decode}
+
+In \((P,b)\), \(P\) tells us how to read \(b\). At a product we read
+every listed field. At a union we follow the tag selected by its index.
+
+With the listed edges fixed, openness affects neither encoding nor
+decoding. For example, let \(P\) be the pattern specified by
+\K{?\{<\{\} 0, \{\} 1> x, ...\}}. The single bit \K{0} selects tag
+\K{0} in field \K{x}. Since unit takes no bits, this gives the entire
+tree \mbox{\K{\{\{\} \textbackslash{}0 x\}}}. Removing the ellipsis
+from the product or adding one to the union leaves the tree unchanged.
+
+\subsection{Binding Both Ends}
+
+To \emph{bind} a signature \(\Sigma=(A,B)\) to an envelope, we unify
+\(P\) with \(A\). Shared nodes carry the resulting constraints to \(B\).
+Decoding a product tells us its complete set of fields. Decoding a
+variant tells us only which tag was chosen. We therefore treat every
+visited product node of \(P\) as closed during binding, wherever that
+node occurs in the graph. An open union can still admit more tags.
+The decoder can record these visits as it builds the tree, even
+when a product consumes no bits.
+
+In the example above, binding rejects \K{.y} because the product has
+only field \K{x}. The expression \mbox{\K{.x /1}} is well typed
+because the union lists tag \K{1}. It reports \(\Kundef\) on tag \K{0},
+so an enclosing choice can try another arm.
+
+The payload determines which nodes we visit. Under
+\K{<\{\{\} car, L cdr, ...\} cons, \{\} nil> = L}, payload \K{1}
+leaves the cell product open. Payload \K{01} visits one cell and
+fixes \K{car} and \K{cdr} as its only fields throughout the list.
+Thus even identity returns different headers for these two inputs.
+
+Take disjoint copies of \(P\) and \(\Sigma\) and equate their input
+roots. Form the least equivalence that propagates each equation to
+the targets of equally labeled edges. Within a class, variables add
+no constraints. Products and unions cannot share a class. The class
+takes the union of their labels and is closed if any member is closed.
+Each closed member must already have that full label set. A violation
+is a type error before evaluation. Otherwise the quotient \(U\) is
+a common refinement. Every solution identifies the initial pair and
+obeys edge propagation, so it factors through the quotient map \(u\).
+This construction allows cycles and leaves unconstrained variables
+free. The binding records \(u\) and which open products of \(P\) were
+visited. An envelope is \emph{admissible} if it is well-formed and
+binding succeeds.
+
+The output header \(T\) is the normal form of \(U\) rooted at \(u(B)\).
+Keep the reachable nodes and merge bisimilar closed nodes, requiring
+equal constructor kinds, equal labels and equivalent corresponding
+targets. Each free or open node remains distinct. Number the quotient
+in depth-first order following sorted labels. Write \(t_d\) for the
+image in \(T\) of \(u(d)\) for each node \(d\) reachable from \(B\). Merging
+preserves every tag index and hence every payload bit. We retain the
+source layout \(P\) because binding itself can change tag indices.
+
+To express the guarantee after binding, write \(\Fit(G,i,x)\) when
+either \(x\) is a product whose fields match
+the listed edges of a closed product node \(i\) in \(G\) (with each
+child fitting its target), or \(x\) is a variant \(x'\,\inj{a}\) where \(i\)
+is an open or closed union node listing \(a\to j\) with
+\(\Fit(G,j,x')\). There is no case for a visited free variable.
+Write \(\enc{G,i}\), or simply \(\enc i\), for encoding from node \(i\).
+
+\begin{lemma}[Binding preserves the decoded tree]\label{lem:fits}
+For an admissible envelope \((P,b)\), every subtree \(y\) decoded
+at node \(i\) of \(P\) satisfies \(\Fit(U,u(i),y)\).
+More generally, in any pattern graph \(G\), every value \(y\) with
+\(\Fit(G,i,y)\) has a well-defined encoding \(\enc{G,i}(y)\).
+\end{lemma}
+\noindent\emph{Proof idea.}
+Induct on the decoded tree. Binding fixes the fields of every visited
+product and preserves the selected edge of every union. The same
+induction builds \(\enc{G,i}(y)\) (Appendix~\ref{app:proofs}).
+
+\section{The Closed Relation and the Two Transducers}\label{sec:closed}
+
+Let \(R\) be a K relation. An \emph{instance} is a definition with a
+particular signature. We assume that before \(P\) arrives we can build
+a finite call graph with one vertex per instance and one edge
+per call site. Recursion can revisit a vertex arbitrarily often. In
+\K{nth} the recursive call has the same signature as the enclosing
+definition, so one instance of \K{nth} suffices for every list length.
+
+Each instance has its own pattern graph. Each input or output of an
+expression (a \emph{port}) refers to a node. In Table~\ref{tab:typing}, \(i\to j\)
+gives the input and output nodes. Repeated letters denote the same
+node. A filter \K{?Q} constrains both ports to \(Q\) during typing.
+
+At a call, normalize the graph rooted at the two ports together.
+It must match the target's normalized signature, including all
+sharing. Different calls can use the same instance without equating
+their variables. For example, given \mbox{\K{pick = .x}}, the two calls
+in \mbox{\K{\{.a pick f, .b pick g\}}} share one instance even if
+the first \K{x} is a bit and the second is unit. The entry instance
+supplies \(\Sigma\).
+
+\begin{table}[ht]
+\caption{Structural expressions and their port constraints.}\label{tab:typing}
+\centering\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+Expression & Ports & Constraint\\
+\midrule
+\K{()}, checked filter & \(i\to i\) & Identity\\
+\K{<>} & \(i\to j\) & None, always \(\Kundef\)\\
+\K{.x} & \(i\to j\) & Product \(i\) lists \(x\to j\)\\
+\K{/a} & \(i\to j\) & Union \(i\) lists \(a\to j\)\\
+\inj{a} & \(j\to i\) & Same edge, used to construct a variant\\
+\K{(f g)} & \(i\to j\) & \(f:i\to k\) and \(g:k\to j\)\\
+\K{<f,g>} & \(i\to j\) & Both arms have these ports\\
+\(\{f_1\,l_1,\dots,f_k\,l_k\}\) & \(i\to j\) & Closed product \(j\) of distinct \(l_m\to j_m\), \(f_m:i\to j_m\)\\
+Call & \(i\to j\) & The pair matches the target signature\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Write \(R_{\rm wire}\) for all pairs \(((P,b),(T,\enc T(y)))\) where
+\((P,b)\) is admissible and \(R\) returns \(y\) on its decoded tree.
+Even an empty list can retain the input element pattern in its header.
+
+Fix a fully closed pattern \(H\) for handles. Each table index \(k\in\mathbb N\)
+has a distinct value \(h(k)\) fitting \(H\), computable from \(k\) and
+vice versa. Write \(\Clo(d)\) for the closed pattern obtained by using
+handles for the unspecified parts of pattern \(d\) (Sect.~\ref{sec:closure}).
+A \emph{structural transducer} follows pattern edges and acts on the
+retained input and a table of bit intervals (\emph{spans}). The reader
+\(\pre\) builds this table and the writer \(\post\) consults it.
+The record \(E\) passed between them contains the original envelope,
+the binding and the table.
+
+\begin{theorem}[Uniform factorization]\label{thm:factor}
+Let \(R\) have a finite graph of typed instances satisfying
+Table~\ref{tab:typing}. From this graph we can construct a closed
+program \(\widehat R\) and two structural transducers \(\pre,\post\).
+The reader succeeds on every admissible envelope. Whenever
+\(\widehat R\) then succeeds, the writer restores a value fitting \(T\).
+Suppressing the fixed headers \(\Clo(A)\) and
+\(\Clo(B)\) of the closed program, we have
+\begin{equation}\label{eq:factor}
+ R_{\rm wire}=\post\circ
+  (\widehat R_{\rm wire}\times\mathrm{id})\circ\pre .
+\end{equation}
+The two evaluations also agree on \(\Kundef\) and on divergence.
+For fixed handle coding, the transducer construction depends only
+on \(\Sigma\).
+\end{theorem}
+
+In~\eqref{eq:factor}, \(\mathrm{id}\) passes \(E\) unchanged to the writer.
+\[
+ (P,b)\ \xrightarrow{\ \pre\ }\ (\hat b,E)\
+ \xrightarrow{\ \widehat R_{\rm wire}\times\mathrm{id}\ }\ (\hat c,E)\
+ \xrightarrow{\ \post\ }\ (T,c).
+\]
+The payloads \(\hat b,\hat c\) use the fixed patterns \(\Clo(A),\Clo(B)\).
+The binding determines the two grammars (Sect.~\ref{sec:simple})
+while \(\widehat R\) stays fixed.
+Taking converses reverses the order of the relations with the same
+\(E\), which \((T,c)\) alone need not determine.
+
+\subsection{Closing the Signature}\label{sec:closure}
+
+Transform each node \(d\) of each instance once, preserving cycles.
+A variable becomes \(H\). Close each product and union, redirecting
+each listed edge \(l\to d_l\) to \(\Clo(d_l)\). An originally open
+node gets a private edge to \(H\). At a product the private field holds
+a handle for the map of extra fields (the \emph{remainder}).
+At a union the private tag carries a handle for a
+whole unlisted variant. Append \K{\_} to the greatest listed label
+in wire order (use \K{\_} if none). A proper extension sorts after
+its prefix, so the private label is fresh and last. Input labels are
+compared with the original list, so even this spelling counts as unlisted.
+
+Fitting products contain all required fields. Every listed tag test
+reports \(\Kundef\) on every unlisted tag, so one private alternative suffices.
+Table~\ref{tab:typing} permits neither projection nor tag test at a
+variable. Thus \(\widehat R\) reuses the original instructions at the
+closed ports, routing calls to their instances. Each referenced edge
+and closed product constructor survives. No instruction constructs
+or inspects a handle.
+
+\subsection{Preparing the Input}\label{sec:prepare}
+
+The reader starts with an empty table in \(E\) and traverses \(P,A\)
+from their roots. It reads under \(s\) and writes under
+\(\Clo(d)\) at each node pair \((s,d)\). A span \((s,i,j)\) gives
+the layout and bit interval \([i,j)\). Each entry \(k\) records its
+original signature node \(d\), the \emph{role} of handle \(h(k)\).
+
+\paragraph{Variable.}
+Reserve the next entry, emit its name, scan one value under \(s\)
+and record its span. The scan follows the source layout to the end
+of this value, including subtrees with zero bits.
+
+\paragraph{Product.}
+Visit source fields in wire order. Recurse at fields listed at \(d\).
+Scan each extra field under its source layout and save its label and
+span in a local map. For open \(d\), append one entry for this map,
+even when empty, and emit its name after the listed fields.
+
+\paragraph{Variant.}
+Read the tag index at \(s\). For a tag listed at \(d\), write its
+index in \(\Clo(d)\) and recurse at the selected child. Otherwise
+\(d\) must be open. Write the index of the private tag and a handle
+for the whole variant. Its span includes the original tag bits and
+the payload.
+
+\begin{lemma}[Prefix property]\label{lem:prefix}
+Let \(s\in P,d\in A\) satisfy \(u(s)=u(d)\). Suppose \(x\) is
+encodable at \(s\) and each open product node reached in encoding
+\(x\) was visited in the input that determined this binding.
+Starting after \(w_1\) in \(w_1\,\enc s(x)\,w_2\), the paired traversal
+consumes exactly \(\enc s(x)\), leaves \(w_2\) untouched and writes
+one value of \(\Clo(d)\). Each new entry delimits the stated occurrence
+or map of occurrences.
+\end{lemma}
+\noindent\emph{Proof idea.}
+Induction on the finite value first proves exact consumption for
+source-only scans, then for the paired walk. Unification aligns
+node kinds and listed product fields in wire order, while the private
+remainder field sorts last (Appendix~\ref{app:proofs}).
+
+\paragraph{Example.}
+Let \(D=\K{<\{\} 0, \{\} 1>}\). Use the handle pattern
+\K{<H 0, H 1, \{\} \_> = H}. A name gives the binary digits of its
+index least significant first, then the terminator. The three tag codes
+are \K{00}, \K{01}, \K{10}. Zero has no digits, so the codes of
+\(h(0)\) and \(h(1)\) are \K{10} and \K{0110}. For \K{nth} at index
+one on the list \([1,0]\) over \(D\), the fields line up as follows.
+\[
+\begin{array}{c|cccccc}
+ & n & \K{cons} & x_0 & \K{cons} & x_1 & \K{nil}\\ \hline
+ b      & 10 & 0 & 1 & 0 & 0 & 1\\
+ \hat b & 10 & 0 & 10 & 0 & 0110 & 1
+\end{array}
+\]
+Relative to the payload, the two spans are \([3,4)\) and \([5,6)\).
+The closed computation returns \K{0110}, so entry one supplies the
+bit at offset five. The result envelope is \((D,\K{0})\).
+
+\section{Preservation and Restoration}\label{sec:proof}
+
+Unfold the normalized instance graphs to any finite depth. At each
+call identify a fresh copy of the target's signature with the graph
+at the call site, inheriting the caller's roles. Extend \(u\) to the
+internal nodes by redirecting their edges to the images of their
+targets. Unification preserves the constraints of Table~\ref{tab:typing}.
+Two roles remain distinct even if their images coincide.
+
+\begin{definition}[Representation]
+For a fixed record \(E\), write \(x\Rel d z\) if \(x\) fits \(u(d)\),
+\(z\) fits \(\Clo(d)\), and the pair satisfies the following recursive
+conditions. At a variable, \(z\) names \(x\). At a product the listed
+fields are related at their child nodes. For an open product the
+private field also names the remainder of \(x\). At a listed tag,
+both variants share that tag and their children are related. At an
+unlisted tag \(z\) carries the private tag whose payload names the
+whole variant \(x\). Here \(h(k)\) denotes an object when entry \(k\)
+has role \(d\) and decoding its saved span (or field-span map) under
+the recorded source layout yields that object.
+\end{definition}
+
+Induction on the paired walk gives related inputs
+(Lemmas~\ref{lem:fits} and~\ref{lem:prefix}). A handle can recur
+arbitrarily often in its prescribed role.
+
+Count the entry as a call. At depth zero a call gives
+\(\wait\), meaning that the bound was exhausted. The settled outcomes
+are \(\ok x\) for a result \(x\) and \(\Kundef\) for termination
+without a value.
+At depth \(n+1\) evaluate the body with nested calls at depth \(n\).
+Siblings receive the same bound. A composition or product stops at the
+first \(\Kundef\) or \(\wait\). Choice proceeds only on \(\Kundef\).
+Lift \(\Rel d\) to outcomes by relating \(\ok x\) to \(\ok z\) when
+\(x\Rel d z\), and by relating each of \(\Kundef,\wait\) only to itself.
+
+\begin{lemma}[Transport]\label{lem:transport}
+At every depth, source and closed executions on related inputs give
+related outcomes at the output port.
+\end{lemma}
+\noindent\emph{Proof idea.}
+Induct on the depth bound and then on the expression. Projections
+find their fields by \(\Fit\). Tag tests and injections preserve
+\(\Rel d\). Products and choices stop or retry together. Calls use
+the induction hypothesis at the smaller bound (Appendix~\ref{app:proofs}).
+
+\paragraph{Restoration.}
+At each node \(d\) of \(B\) the writer reads under \(\Clo(d)\) and
+writes under \(t_d\). At a variable or private tag, it decodes the
+named span under its saved layout and recodes the value under \(t_d\).
+At a listed tag it writes the destination index and restores the child.
+At a product it restores fields in destination order, leaving gaps for
+extra fields. The trailing remainder handle lets it fill these gaps.
+A stack associates the gaps with their enclosing products.
+
+For \K{?\{X left, X right\} .left}, let the two fields have open
+unions with tags \(\{\K{b},\K{z}\}\) and \(\{\K{a},\K{y}\}\), respectively,
+all with unit payloads. Unification gives \(X\) the tags \K{a}, \K{b},
+\K{y}, \K{z}. Although \K{.left} discards the right field, its pattern
+changes the index of \K{z} from \(1\) to \(3\), recoding \K{1} as \K{11}.
+
+\begin{proof}[Proof of Theorem~\ref{thm:factor}]
+For related outputs, induction on the representation shows that
+restoration writes exactly the source value under \(T\). Lookup
+recovers each named object. At a product the two field sets are
+disjoint and cover the destination. At a variant exactly the source
+tag is recovered. Fitting ensures writability by Lemma~\ref{lem:fits}.
+The retained binding supplies the entire header, including unvisited
+alternatives. Lemma~\ref{lem:transport} therefore proves both
+directions of~\eqref{eq:factor} for every settled success.
+
+Order outcomes with \(\wait\) below every settled result and no
+other strict comparisons. Each operation is monotone. In particular
+a pending first arm prevents choice from committing to a later arm.
+The unfoldings thus increase with depth. Once settled, an outcome
+persists. Divergence means pending at every depth. The
+transport lemma preserves and reflects all three possibilities.
+\end{proof}
+
+\section{Simple Functions for the Two Traversals}\label{sec:simple}
+
+The reader and writer each work in two steps. A grammar generates
+a word of instructions. An interpreter executes them using the table.
+A simple grammar with output~\cite{csm,esf} uses disjoint finite
+alphabets of input letters, output letters, and nonterminals. For
+a nonterminal \(Z\) and an input letter \(a\) there is at most one
+rule \(Z\xrightarrow{a}\alpha\), with \(\alpha\) a word of output
+letters and nonterminals. Each input letter rewrites the leftmost
+nonterminal. Exact consumption leaving only output letters defines
+a \emph{simple function}. We allow a fixed start word of output letters
+and nonterminals. Equivalently, prefix every input with a fresh marker
+whose rule expands the start symbol to that word. This convention
+covers zero-bit inputs.
+
+\subsection{Which Products Does the Input Visit?}
+
+Reading a recursive layout may require a stack. For fixed \(P\), the
+information needed from this traversal to determine the binding is finite.
+
+\begin{lemma}[Finite choice of bindings]\label{lem:visit}
+If \(P\) contains \(m\) open product nodes, a simple function followed
+by a finite-state scan identifies the subset visited by the input.
+For fixed \(\Sigma\) each of the at most \(2^m\) subsets determines
+rejection or one binding and output pattern \(T\).
+\end{lemma}
+\noindent\emph{Proof idea.}
+A product field or the sole edge of a singleton union is
+\emph{compulsory}. No finite value can follow a cycle of compulsory
+edges. Replace nodes on such cycles, empty unions and variables by
+\(\bot\), a nonterminal with no rules. The remaining compulsory edges
+form a directed acyclic graph (DAG). Expand them bottom-up, stopping
+at unions with several tags. There a binary decision tree reads the
+tag index. Each open product emits its own mark. Recording which marks
+occur takes \(m\) bits (Appendix~\ref{app:proofs}).
+
+The bound is attained even by identity. Take a closed product of
+\(m\) fields. Field \(i\) has a binary choice between unit and an
+open product with one unit field labeled \(p_i\). Use distinct \(p_i\)
+so that the product nodes remain distinct. The \(m\) choice bits
+select any subset of these products. In the output header of identity,
+exactly the selected products become closed, giving \(2^m\) distinct
+headers. A reader can collect the marks and replay the retained input
+with the chosen binding.
+
+\subsection{Describing a Span by Two Actions}
+
+In the reader's instruction word, \(\Bact\) reserves a handle and
+records the current offset. Its matching \(\Eact\) closes the span.
+The action
+\(\tau\) advances the cursor one bit and \(\bar a\) emits bit \(a\).
+For \K{list[X]}, let \(L\) be the list nonterminal and \(X_\tau\)
+the grammar word that scans one element, producing one \(\tau\) per
+bit. The two rules for \(L\) are
+\[
+ L\xrightarrow{0}\tau\,\bar 0\,\Bact\,X_\tau\,\Eact\,L,
+ \qquad L\xrightarrow{1}\tau\,\bar 1 .
+\]
+In the example of Sect.~\ref{sec:prepare} the list starts at offset two.
+The instruction word is
+\[
+ \tau\,\bar 0\,\Bact\,\tau\,\Eact\quad
+ \tau\,\bar 0\,\Bact\,\tau\,\Eact\quad \tau\,\bar 1 .
+\]
+Starting at offset \(i\), we reach \(i+|w|_\tau\) after a prefix \(w\),
+where \(|w|_\tau\) counts its \(\tau\)'s. The two pairs delimit \([3,4)\)
+and \([5,6)\). A unit element gives adjacent actions at the same offset
+and still receives its own name.
+
+For a given binding, the reader's interpreter \(\mathsf{allocate}\)
+emits the prepared payload and builds \(E\). The writer's interpreter
+\(\mathsf{resolve}\) looks up handles and emits the restored envelope.
+
+\begin{theorem}[Instruction words]\label{thm:simple}
+Fix \(P,\Sigma,H\) and a successful binding from Lemma~\ref{lem:visit}.
+There are simple functions \(p,q\) such that for every input yielding
+this binding and every corresponding successful closed result,
+\[
+ \pre(P,b)=\mathsf{allocate}(b,p(b)),\qquad
+ \post(\hat c,E)=\mathsf{resolve}(q(\hat c),E).
+\]
+The grammars are independent of the number of entries and their contents.
+\end{theorem}
+\noindent\emph{Proof idea.}
+Use the construction of Lemma~\ref{lem:visit} on pairs \((s,d)\)
+for \(p\) and \((d,t_d)\) for \(q\). The reader consumes bits under
+\(s\) and the writer under \(\Clo(d)\). The reader emits
+literal bits, cursor advances and delimiters for spans, maps and
+fields. The writer emits destination tag indices, handle bits, lookup
+delimiters and gaps for extra fields. Only nodes and labels of the
+fixed graphs parameterize these instructions (Appendix~\ref{app:proofs}).
+
+\section{From Instructions to Bits}\label{sec:size}
+
+A simple function with start word of length \(c\) and right-hand sides
+of length at most \(r\) produces at most \(c+r|w|\) letters on input
+\(w\). Each consumed letter causes one substitution. For the grammars
+of Theorem~\ref{thm:simple} this bounds the instruction words. How much
+can their interpretation add?
+
+\paragraph{Distinct names.}
+A list of \(n\) units takes \(n+1\) bits. Its grammar emits \(4n+2\)
+letters, and preparation writes \(n\) distinct handle codes. Because
+fewer than \(2^k\) binary strings have length \(<k\), at least half the
+names have length \(\ge\lfloor\log_2 n\rfloor-1\) for \(n\ge 2\), so
+the prepared payload needs \(\Omega(n\log n)\) bits (attained by the
+binary naming scheme of Sect.~\ref{sec:prepare}).
+
+If each nonterminal \(Z\) always allocates the same number \(c(Z)\)
+of entries, indices can be assigned statically. Let \(\#_{\rm res}(\alpha)\)
+count span reservations and remainder allocations in \(\alpha\). Require
+\(c(Z)=\#_{\rm res}(\alpha)+\sum_{Y\in\alpha}c(Y)\) for every rule
+\(Z\xrightarrow{a}\alpha\), counting each nonterminal occurrence
+separately. Annotate occurrences with their first available index
+by summing the counts to their left. The start word's count bounds
+these indices. This finite annotation permits literal handle codes
+while the table still records the spans for restoration.
+
+\paragraph{Repeated lookup.}
+Using the patterns of Sect.~\ref{sec:intro}, \K{copies} builds a list
+of \(n\) copies of \K{x}. At zero it returns \K{nil}. Otherwise it
+adds one \K{cons} cell and recurses on the predecessor.
+\begin{Kcode}
+copies = ?{ index[] n, X x } <
+  .n /here \nil,
+  { .x car, { .n /next n, .x x } copies cdr } \cons
+> ?list[X];
+\end{Kcode}
+Use the unary index \(n\) for both fields, with \(X=\K{index[]}\)
+and the handle code of Sect.~\ref{sec:prepare}.
+The source payload has \(2(n+1)\) bits. There is one saved span.
+The closed result has \(3n+1\) bits, one cell bit and the two-bit
+name of entry zero per copy, then the final \K{nil} bit. Restoration
+writes \(n(n+1)+n+1=(n+1)^2\) bits. With binary offsets the retained
+record occupies \(O(n)\) bits. Thus a single simple function on the
+closed payload and this record cannot produce all the restored
+payloads. The instruction grammar handles every \(n\).
+
+\begin{proposition}[Fixed record]\label{prop:fixed}
+Fix \(\Sigma,H\) and a record \(E\) produced by the reader. One simple
+function of the closed result bits alone restores the payload for
+every program of Theorem~\ref{thm:factor} with this signature that
+succeeds on the corresponding input.
+\end{proposition}
+\noindent\emph{Proof idea.}
+For fixed \(E\), every reachable variable or open-union role \(d\) has
+a finite prefix code of saved handle codes, so a binary decision tree
+emits each recoded value under \(t_d\). Because open products can only
+be forwarded intact from input occurrences, their complete prepared
+subwords at role \(d\) likewise form a finite prefix code whose leaves
+emit the complete restored product under \(t_d\) (full proof in
+Appendix~\ref{app:proofs}).
+
+\section{Implementation in kTVM}\label{sec:implementation}
+
+\paragraph{Compilation.}
+The standalone kTVM compiler~\cite{artifact} builds the finite call graph of
+Sect.~\ref{sec:closed} and checks the constraints in Table~\ref{tab:typing}.
+It closes each instance's graph and translates the program to kTVM.
+After optimization, it checks both port layouts.
+
+\paragraph{Building the grammars.}
+Each binding determines one reader grammar and one writer grammar
+(Theorem~\ref{thm:simple}). For a fully closed signature the compiler
+precomputes both rule tables for the normalized header of \(A\).
+The runtime reuses them on an exact header match. Otherwise it builds
+both tables from the binding, first scanning for visited open products
+if necessary (Lemma~\ref{lem:visit}).
+
+\paragraph{Execution.}
+At a union with \(r>0\) tags, the C runtime reads
+\(\lceil\log_2 r\rceil\) bits and uses the resulting tag index to
+choose a branch. The reader records spans and encodes the input
+under \(\Clo(A)\). If the closed computation yields \(\Kundef\),
+the runtime skips the writer and produces no output document.
+On success the writer emits \(T\), recodes saved spans by label and
+fills any gaps left for extra fields.
+
+\paragraph{Reusing the closed computation.}
+The command \K{k-factorize} exports the closed computation and
+the two grammars of Theorem~\ref{thm:simple} for a given relation
+and input envelope. For example, replace the two elements of
+\([1,0]\) in Sect.~\ref{sec:prepare} by units. The reader grammar
+changes, but each unit still receives
+a handle even though it occupies no bits. The prepared payload is
+unchanged, so the same closed computation of \K{nth} selects the
+second handle.
+
+Even the identity with signature \(D\to D\) may require recoding,
+where \(D=\K{<\{\} 0, \{\} 1>}\) as in Sect.~\ref{sec:prepare}.
+Under \(P_1=\K{<\{\} 1, ...>}\), tag \K{1} is the only listed tag
+and takes no bits. Under \(D\) it takes one bit. The reader therefore
+converts the empty payload of \((P_1,\varepsilon)\) to \K{1}, and the
+writer returns \((D,\K{1})\).
+
+We tested the implementation on recursive K relations.
+
+\clearpage
+\section{Conclusion}
+
+The signature determines which parts of a tree a program can inspect.
+The input pattern tells the reader where to find them. One closed
+computation therefore serves many layouts. The writer uses the binding
+to recover the full output pattern, including alternatives absent
+from the result. For each binding, simple functions generate the
+instructions for both traversals. Assigning distinct handles and
+copying a saved subtree repeatedly can make the output grow faster
+than the instruction stream.
+
+\paragraph{Acknowledgments.}
+OpenAI Codex assisted with drafting and revising the manuscript,
+checking proof arguments against the implementation, running tests
+and preparing the \LaTeX{} sources.
+
+\paragraph{Disclosure of Interests.}
+The author has no competing interests relevant to this article.
+
+\bibliographystyle{plainnat}
+\bibliography{factorization}
+
+\clearpage
+\appendix
+\section{Omitted Proofs}\label{app:proofs}
+
+\begin{proof}[Proof of Lemma~\ref{lem:fits}]
+Induct on the finite subtree \(y\) decoded at \(i\) in \(P\).
+Each listed edge \((i,l,j)\) maps to \((u(i),l,u(j))\). At a product,
+decoding reads exactly the listed fields. Since \(i\) was visited,
+\(u(i)\) is a closed product with exactly these labels. By induction
+each field fits its target. At a variant the tag index selects a listed
+edge. Unification preserves the edge even if the index changes, and
+the payload fits the new target by induction. These are all possible
+decoding steps, proving \(\Fit(U,u(i),y)\). Finally, for any
+\(G\) and \(\Fit(G,i,y)\), the same structural recursion on \(y\)
+constructs \(\enc{G,i}(y)\), concatenating field encodings in wire
+order at closed products and emitting the \(\lceil\log_2 r\rceil\)-bit
+tag index followed by the child encoding at listed union edges.
+\end{proof}
+
+\begin{proof}[Proof of Lemma~\ref{lem:prefix}]
+First prove the consumption claim for a scan of the source alone by
+induction on the finite value. Products concatenate scans and the
+tag index determines the selected child of a union. For the
+paired walk, \(u(s)=u(d)\) ensures compatible node kinds. The variable
+and unlisted variant use precisely such a scan, with \(d\) open at an
+unlisted tag. At a product, \(s\) is closed or visited, so unification
+guarantees that every listed field of \(d\) occurs once in \(s\) (and
+extra fields occur only if \(d\) is open), with their relative wire
+order unchanged. Apply induction to each child with the following
+fields included in its suffix. This also locates every extra field,
+while the private remainder field sorts last. At a listed tag use
+induction after reading the index. Descent is on strict subtrees even when
+no bit is consumed at the parent.
+\end{proof}
+
+\begin{proof}[Proof of Lemma~\ref{lem:transport}]
+Induct on call depth for all instances and all identifications of
+their ports with the caller's ports. At depth zero both calls give
+\(\wait\). At positive depth induct on the body. Identity
+and checked filters retain the input. Empty choice gives \(\Kundef\) on both
+sides. A projection finds its field by the fitting judgment and
+returns related children. A listed tag test succeeds on both sides
+exactly at that tag. Injection constructs related variants along a
+listed edge.
+
+Product branches receive related inputs and stop together in the
+same order. On success their fields give precisely the required closed
+product, including unit for zero branches. In composition the common
+port supplies the hypothesis for the next expression. Choice retries
+on both sides exactly when the first arm gives \(\Kundef\). At a call
+the signature match preserves both the caller's roles and the sharing
+between ports. Apply the depth hypothesis to this copy of the target.
+This proves the fitting and role requirements simultaneously.
+\end{proof}
+
+\begin{proof}[Proof of Lemma~\ref{lem:visit}]
+Call a directed edge of \(P\) \emph{compulsory} if it is a listed field
+edge of a product or the sole edge of a singleton union (unlike edges
+of a multi-way union with \(r\ge 2\) tags). No node on a cycle of
+compulsory edges admits a finite value, since traversing the cycle
+descends to a strictly smaller subtree at every step, even if sibling
+fields consume bits. Replace every such node, empty union, and free
+variable by a dead nonterminal \(\bot\) with no rules. The remaining
+compulsory edges form a finite DAG.
+
+Build a parsing word bottom-up on this DAG. For a multi-way union with
+\(r\ge 2\) tags, introduce a root nonterminal and a binary decision
+tree of height \(\lceil\log_2 r\rceil\ge 1\). Internal vertices have
+rules for valid next bits, indices \(\ge r\) have no rule, and valid
+leaves continue with the selected child's word. A singleton union takes
+its child's word. A product concatenates its children's words in wire
+order (\(\varepsilon\) for unit), prefixed by a distinct mark when open.
+Since compulsory edges are acyclic and multi-way unions stop expansion
+at their roots, every node gets a finite word and every grammar cycle
+consumes at least one bit before returning. This extends the
+simple-language construction for fixed layouts~\cite{slang,ktvm} with
+finitely many output marks.
+
+Induction on the decoded value gives one mark per visited open product
+occurrence, including those inside future spans. Taking their union
+needs \(m\) bits of finite-state memory (\(2^m\) states). These marks
+determine which field sets to fix when unifying \(P\) with \(A\).
+\end{proof}
+
+\begin{proof}[Proof of Theorem~\ref{thm:simple}]
+Apply the construction of Lemma~\ref{lem:visit} to node pairs.
+Compulsory edges and tag widths come from the pattern being read,
+namely \(P\) for \(p\) and \(\Clo(B)\) for \(q\). Replace compulsory
+cycles by \(\bot\). In \(p\) a reachable pair \((s,d)\) satisfies
+\(u(s)=u(d)\). In \(q\) a reachable pair \((d,t)\) satisfies \(t=t_d\).
+Neither \(s\) nor \(t\) can be a free variable or an empty union.
+An open product at \(s\) must have been visited, and a product at \(t\)
+must be closed by Theorem~\ref{thm:factor}. Assign \(\bot\) to pairs
+violating these conditions. Write \(s[l]\) and \(t[l]\) for the targets
+of edges labeled \(l\). Since all graphs are finite, so are the
+instruction alphabets \(\Gamma_p,\Gamma_q\).
+
+Let \(\Gamma_p\) contain \(\bar 0\), \(\bar 1\), \(\tau\), span delimiters
+\(\Bact(d,s)\) and \(\Eact\), map delimiters \(\mathsf{open}(d)\) and
+\(\mathsf{close}(d)\), and field delimiters \(\mathsf{fbegin}(l,s[l])\)
+and \(\mathsf{fend}(l)\). At a variable \((s,d)\), emit
+\(\Bact(d,s)\,X_{\tau,s}\,\Eact\), where \(X_{\tau,s}\) scans \(s\)
+emitting one \(\tau\) per bit. At a union \((s,d)\) with \(k\) source
+tag bits, defer \(\tau^k\) to the decision-tree leaves. A listed tag
+emits \(\tau^k\) and its index in \(\Clo(d)\), then continues at the child
+pair. An unlisted tag emits the index of the private tag followed by
+\(\Bact(d,s)\,\tau^k X_{\tau,s[a]}\,\Eact\), where \(a\) is the tag
+read at \(s\). Thus the span starts before the tag bits.
+At a product \((s,d)\) with \(s\) closed or visited, walk \(s\)'s
+fields in wire order, recursing on listed fields and wrapping each
+extra field \(l\) as
+\(\mathsf{fbegin}(l,s[l])\,X_{\tau,s[l]}\,\mathsf{fend}(l)\). If \(d\) is
+open, enclose the word in \(\mathsf{open}(d)\cdots\mathsf{close}(d)\).
+In one pass over \(p(b)\), \(\mathsf{allocate}\) maintains the cursor,
+next index, entry table, and a map stack (\(\Bact/\Eact\) and field
+delimiters only bracket pure \(\tau\)-scans and never nest). Each
+\(\Bact(d,s)\) reserves an index, records the cursor, and emits its
+\(H\)-code. The action \(\mathsf{close}(d)\) pops the top map, reserves an index
+for it, and emits its \(H\)-code. Retaining \(b\) and the binding in
+\(E\) and counting \(\tau\)'s proves agreement with
+Lemma~\ref{lem:prefix}.
+
+Let \(\Gamma_q\) contain \(\bar 0\), \(\bar 1\), handle copy bits
+\(\tilde 0\), \(\tilde 1\), lookup delimiters \(\mathsf{lookup}(d,t)\)
+and \(\mathsf{end\_lookup}\), and product delimiters
+\(\mathsf{popen}(d,t)\), \(\mathsf{gap}(l,t[l])\), \(\mathsf{pclose}(d)\),
+and \(\mathsf{end\_prod}\). Let \(H_{\rm copy}\) copy a fitting
+\(H\)-code using \(\tilde 0,\tilde 1\) (by Lemma~\ref{lem:visit}). For
+\(q\) on \((d,t)\), emit the destination tag bits at listed tags and
+recurse. At a variable or private tag emit
+\(\mathsf{lookup}(d,t)\,H_{\rm copy}\,\mathsf{end\_lookup}\). At a
+closed product concatenate child words. At an open product \((d,t)\)
+with \(t\) closed in \(T\), emit \(\mathsf{popen}(d,t)\), walk the
+fields \(l\) of \(t\) in wire order---inserting the child word for
+listed \(l\) and the zero-input letter \(\mathsf{gap}(l,t[l])\) for
+extra \(l\)---and finish with
+\(\mathsf{pclose}(d)\,H_{\rm copy}\,\mathsf{end\_prod}\). Since
+\(\mathsf{gap}\) consumes no input, the nonterminals read listed fields
+and then the trailing \(H\)-code in \(\Clo(d)\)'s exact wire order.
+In one pass over \(q(\hat c)\), \(\mathsf{resolve}\) keeps a stack of
+product frames. The action \(\mathsf{end\_lookup}\) decodes the handle, checks
+role \(d\), and recodes its span to \(t\). The action \(\mathsf{end\_prod}\)
+decodes the remainder handle, fills each \(\mathsf{gap}(l,t[l])\) in the
+top frame by recoding the saved span for \(l\) to \(t[l]\), and flushes
+the frame to its parent. Induction on the closed result, using
+Lemma~\ref{lem:transport}, gives the restoration of
+Sect.~\ref{sec:proof}.
+\end{proof}
+
+\begin{proof}[Proof of Proposition~\ref{prop:fixed}]
+Each role \(d\) reachable from \(B\) has a unique destination node
+\(t_d\) in \(T\). Recode a saved value at \(t_d\) and each extra field
+\(\ell\) of a remainder at \(t_d[\ell]\).
+The map \(k\mapsto\enc H(h(k))\) injects \(\mathbb{N}\)
+into the prefix-free payload language of \(H\). Thus that language is
+infinite and cannot contain the empty word, so every handle code
+\(\enc H(h(k))\) has length at least one bit.
+
+For each variable or open-union role \(d\), build a finite binary
+decision tree over its saved handle codes in \(E\), emitting the
+corresponding recoded value under \(t_d\) at each leaf. Use \(\bot\)
+if no entry has role \(d\).
+
+For an open product \(d\), an extra field may have to be emitted
+before the trailing remainder handle is read. Every open-product
+occurrence in a reachable output is transported
+intact from the input. Strengthen the induction in Lemma~\ref{lem:transport}
+by requiring each such pair of values to come from the same input
+occurrence at role \(d\). The reader establishes this property.
+Product construction targets only closed products. Injection wraps a
+related value, and the other operations only select or pass on values.
+Thus the property persists. Use the complete prepared subwords of
+the finitely many input occurrences at role \(d\) as keys,
+reconstructible from the retained envelope in \(E\). Decoding under
+\(\Clo(d)\) uniquely identifies the trailing remainder handle, which
+differs for each occurrence. Thus the keys are distinct and prefix-free.
+At each leaf emit the complete restored product under \(t_d\).
+Expand compulsory edges as in Lemma~\ref{lem:visit}. At a listed tag
+recode the tag index and continue at the child. At a private tag
+use the decision tree for the whole saved variant.
+Induction on the closed result
+proves agreement. The construction uses only \(\Sigma,H,E\), so the
+same function works for every such program.
+\end{proof}
+\end{document}
